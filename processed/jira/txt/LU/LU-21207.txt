@@ -3,12 +3,14 @@ Summary:    deadlock in the Lustre client write cache with container CGROUP conf
 Link:       https://jira.whamcloud.com/browse/LU-21207
 Type:       Bug
 Priority:   Medium
-Status:     Open
-Resolution: Unresolved
+Status:     Resolved
+Resolution: Duplicate
 Assignee:   Qian Yingjin
 Reporter:   Qian Yingjin
 Created:    Fri, 13 Nov 2026 09:14:48 +0000
-Updated:    Fri, 13 Nov 2026 09:27:56 +0000
+Updated:    Sun, 29 Nov 2026 01:45:23 +0000
+Resolved:   Sun, 29 Nov 2026 01:45:24 +0000
+Links:      Duplicate: duplicates LU-19709
 
 --- Description ---
 [Fri Oct 16 07:30:09 2026]  ? sched_clock+0xd/0x20
@@ -40,3 +42,18 @@ When a container is over its memory cgroup dirty-page limit, Lustre writeback ta
  
 
 fixes: small and client-only: osc_queue_async_io releases its page batch before waiting on an extent.
+
+--- Comment (adilger, Sun, 29 Nov 2026 01:45:16 +0000) ---
+This is a duplicate of = chunksize + cli->cl_grant_extent_tax ) " class="issue-link" data-issue-key="LU-19709">LU-19709. The fix is https://review.whamcloud.com/71052 ("= chunksize + cli->cl_grant_extent_tax ) " class="issue-link" data-issue-key="LU-19709">LU-19709 osc: reserve grant again on extent restart").
+
+Writeback that runs with IO_PRIO_DIRTY_EXCEEDED for a memory-limited cgroup can take over an OES_ACTIVE extent that a writer is still filling. This was added by c413d2ede5df ("LU-19014 memcg: fix client hang in balance_dirty_pages()"). If it happens while the writer is adding a page to that extent, osc_queue_async_io() takes the extent restart path and waits in osc_extent_wait() while it still holds the locks of the pages in its commit batch. osc_extent_make_ready() for the same extent waits for one of those page locks, so neither thread can continue.
+
+This is the same restart path that hits the osc_extent_find() grant assertion in = chunksize + cli->cl_grant_extent_tax ) " class="issue-link" data-issue-key="LU-19709">LU-19709. 71052 fixes both problems: it reserves grant again on restart, and it commits the page batch before it waits.
+
+Tested on a rocky10 6.12 client, with 4 writers in a cgroup v2 container (memory.high=128M) and low dirty ratios:
+
+	master, with a short debug delay added in the race window: hung within seconds. The writeback stack matches the one above (wb_workfn -> ll_writepages -> osc_cache_writeback_range -> osc_extent_make_ready -> cl_page_make_ready -> folio_lock), and the writer is in osc_extent_wait().
+
+	71052 with the same delay: no stall in 10 minutes.
+
+	sanity test_64l from 71052 hangs without the batch commit and passes 32/32 with it.

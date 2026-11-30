@@ -1,5 +1,5 @@
 Change:     70758
-Subject:    LU-21197 llite: pin length-only unaligned DIO pages
+Subject:    LU-21197 llite: avoid DIO buffer for length-only unaligned I/O
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/70758
 Change-Id:  I28bbe0018efc1918c652e9122508902cccc96fbb
 Project:    fs/lustre-release
@@ -7,64 +7,78 @@ Branch:     master
 Status:     NEW
 Owner:      Keguang Xu
 Created:    2026-11-12 06:31:04.000000000
-Updated:    2026-11-25 02:15:16.000000000
-Patch Set:  6
-Insertions: +271
-Deletions:  -48
-Comments:   46 (13 unresolved)
+Updated:    2026-11-29 03:22:29.000000000
+Patch Set:  9
+Insertions: +373
+Deletions:  -71
+Comments:   62 (3 unresolved)
+Hashtags:   pw_shepherd
 
 --- Labels ---
-  Code-Review: Patrick Farrell: -1
-  Verified: Maloo: -1; jenkins: +1
+  Code-Review: (no votes)
+  Verified: Maloo: +1; jenkins: +1
 
 --- Reviewers ---
   CC: Marc Vef, Gerrit AI review for Lustre, patrick bot
   REVIEWER: Lai Siyao, Zhenyu Xu, Andreas Dilger, Patrick Farrell
 
 --- Commit Message ---
-LU-21197 llite: pin length-only unaligned DIO pages
+LU-21197 llite: avoid DIO buffer for length-only unaligned I/O
 
 Unaligned DIO used one flag for both "needs an internal DIO
 buffer" and "sends a partial-page BRW". When only the I/O length
 is not page-aligned, user pages already map 1:1 onto file pages,
 so copying the whole range is unnecessary.
 
-Add ll_dio_can_pin() and split unaligned (feature/BRW) from
-use_dio_buf (internal copy). Pin when the file offset and every
-user segment start on a page boundary and only the last segment
-ends mid-page. With page-aligned bases and offset 0:
+Add ll_dio_needs_buf() and split unaligned (feature/BRW) from
+use_dio_buf (internal copy). Use the caller's pages when the file
+offset and every user segment start on a page boundary and only
+the last segment ends mid-page. Non user-backed iterators and
+encrypted files keep the old rule and need a buffer unless fully
+aligned. Unaligned AIO and DIO-buffer AIO are still refused.
 
-  iovec           before this patch   after
-  [4096, 2000]    use_dio_buf         pin (short-tail, no loop)
-  [2000, 4096]    use_dio_buf         loop: pin, then use_dio_buf
-  [1024]          use_dio_buf         pin (short-tail)
+Against an OST without unaligned DIO, send the page-aligned
+prefix as DIO and return a short count so VFS buffers only the
+partial tail. Wait for parallel DIO with
+cl_sync_io_wait_recycle() before that positive return, so O_SYNC
+and i_size see a completed prefix. Cap vui_written by the VFS
+written count in vvp_io_write_start() so a failed buffered tail
+is not reported as success.
 
-A short non-final segment still makes ll_file_*_iter() loop.  That
-segment can pin at a page-aligned file offset; the next segment
-uses the buffer because it starts mid file page.  Non user-backed
-iterators and encrypted files keep the old rule and pin only fully
-aligned I/O.
+Also fix designated-mirror partial-tail: clear unaligned when the
+I/O does not need a buffer (or is an encrypted page-aligned
+partial tail), so the mirror does not fall back into the page
+cache.
 
-Partial last pages still require the unaligned_dio OST feature
-and the llite.unaligned_dio switch, and unaligned AIO is still
-refused.
+is_unaligned_directio() loops per segment when a buffer is needed
+or when unaligned DIO is disabled and only the last page is
+partial, so aligned prefixes still go as DIO.
 
-Also fix designated-mirror short-tail.  ll_file_*_iter() no longer
-splits a multi-segment iovec when it can pin, so a combined
-[PAGE, short] iter fails ll_iov_iter_starts_on_page() and stays
-unaligned.  Against an OST without unaligned DIO that falls back
-to page cache and leaves the mirror's pages cached.  Accept the
-pinable multi-segment short-tail shape when clearing unaligned
-for designated mirrors.
+Single client VM (1 MDT, 2 OSTs), fio psync O_DIRECT, 1 process,
+1-stripe file, median of 10 x 10s runs, baseline and patched
+alternated:
+
+  16 MiB + 512 B I/O          baseline  patched
+  read MB/s                       2913     3984  (+37%)
+  write MB/s                       767      834  (+9%)
+  DIO buffer pool accesses        1821        0
+  no unaligned DIO server:
+    write MB/s                    1043     1405  (+35%)
+    page cache pages after I/O    4097        1
+  aligned 16 MiB control: read +3%, write 0%
+
+Reads gain most as the buffer copy is gone.  Writes are bound by
+the VM disk, so 2-stripe, 1 MiB and 4-process writes stay within
+2%.  Against the old server the baseline buffered whole reads,
+so later reads hit the page cache and are not comparable.
 
 Add OBD_FAIL_OSC_NO_UNALIGNED_DIO so tests can force
-ci_allow_unaligned_dio off.  sanity/119ra checks pin vs use_dio_buf;
-sanity/119r keeps the copy fail_loc path; sanity-flr/214 covers
-designated-mirror multi-segment short-tail.
+ci_allow_unaligned_dio off. sanity/119C checks length-only I/O
+omits use_dio_buf; sanity/119r keeps the copy fail_loc path;
+sanity-flr/220 covers designated-mirror multi-segment
+partial-tail.
 
-Test-Parameters: testlist=sanity env=ONLY=119
-Test-Parameters: testlist=sanity-flr env=ONLY=214
-Assisted-by: Augment:opus-5-5
+Assisted-by: Augment:opus-5-5/gemini-4-neon
 Signed-off-by: Keguang Xu <kxu@ddn.com>
 Change-Id: I28bbe0018efc1918c652e9122508902cccc96fbb
 
@@ -365,3 +379,80 @@ Patch Set 6:
 AI code review results below, please doublecheck
 
 Mostly good, one behavior question inline. The other points were raised on patchset 5 and still apply; they can ride along on the next refresh.
+
+--- Message (Keguang Xu, 2026-11-28 06:16:19.000000000) ---
+Uploaded patch set 7.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-11-28 06:16:57.000000000) ---
+Patch Set 7:
+
+Looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-11-28 06:18:53.000000000) ---
+Patch Set 7:
+
+Code-wise looks good to me.
+
+--- Message (Keguang Xu, 2026-11-28 06:24:38.000000000) ---
+Uploaded patch set 8: Commit message was updated.
+
+--- Message (Keguang Xu, 2026-11-28 06:27:09.000000000) ---
+Patch Set 8:
+
+(13 comments)
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-11-28 06:27:27.000000000) ---
+Patch Set 8:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-11-28 06:32:31.000000000) ---
+Patch Set 8:
+
+Looks good to me.
+
+--- Message (wc-checkpatch, 2026-11-28 08:50:41.000000000) ---
+Patch Set 8: Code-Review-1
+
+This change cannot be cherry-picked to master.
+Please rebase the change locally and upload the rebased commit for review.
+
+--- Message (Keguang Xu, 2026-11-28 10:14:19.000000000) ---
+Uploaded patch set 9.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-11-28 10:17:36.000000000) ---
+Patch Set 9:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-11-28 10:21:18.000000000) ---
+Patch Set 9:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-11-28 10:37:33.000000000) ---
+Patch Set 9: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/138046/ : SUCCESS
+
+--- Message (patrick bot, 2026-11-29 03:19:50.000000000) ---
+Hashtag added: pw_shepherd
+
+--- Message (Gerrit AI review for Lustre, 2026-11-29 03:22:29.000000000) ---
+Patch Set 9:
+
+(3 comments)
+
+AI code review results below, please doublecheck
+
+Mostly good. The length-only pinned path looks correct. There is one design question about the old-server tail split, a missing Fixes: tag, and one comment that doesn't match what happens. See inline.

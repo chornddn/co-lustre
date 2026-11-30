@@ -1,0 +1,139 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21358] Pingless clients are evicted when one client does not cancel the IR lock</title>
+                <link>https://jira.whamcloud.com/browse/LU-21358</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h2&gt;&lt;a name="Problem"&gt;&lt;/a&gt;Problem&lt;/h2&gt;
+
+&lt;p&gt;With &lt;tt&gt;suppress_pings=1&lt;/tt&gt;, one client that does not cancel its IR lock can cause the eviction of healthy clients. After a target restart, the MGS revokes the IR lock on all clients and holds the new NID table until each client cancels. One client that never cancels holds the notice for about 160 s, until the MGS evicts that client. This time is longer than the 150 s IR recovery window of the target. A healthy idle client finds the restarted target only through IR, so the target evicts the healthy client too.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Environment"&gt;&lt;/a&gt;Environment&lt;/h2&gt;
+
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;Item&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;Value&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt; Branch &lt;/td&gt;
+&lt;td class='confluenceTd'&gt; master at 834440df45 &lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt; Nodes &lt;/td&gt;
+&lt;td class='confluenceTd'&gt; 1 MGS and MDS, 1 OSS, 3 clients (VMs) &lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt; Tunables &lt;/td&gt;
+&lt;td class='confluenceTd'&gt; &lt;tt&gt;suppress_pings=1&lt;/tt&gt;, &lt;tt&gt;timeout=100&lt;/tt&gt;, &lt;tt&gt;at_min=5&lt;/tt&gt;, &lt;tt&gt;at_max=600&lt;/tt&gt;, &lt;tt&gt;ldlm_enqueue_min=100&lt;/tt&gt; &lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt; Fault &lt;/td&gt;
+&lt;td class='confluenceTd'&gt; One client drops all blocking ASTs &lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;h2&gt;&lt;a name="Reproduction"&gt;&lt;/a&gt;Reproduction&lt;/h2&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;Mount the file system on 3 clients with &lt;tt&gt;suppress_pings=1&lt;/tt&gt; on all nodes.&lt;/li&gt;
+	&lt;li&gt;On client c2, drop all blocking ASTs.&lt;/li&gt;
+	&lt;li&gt;Restart OST0000.&lt;/li&gt;
+	&lt;li&gt;Read &lt;tt&gt;recovery_status&lt;/tt&gt; of OST0000 after the recovery ends.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;Result on master: OST0000 evicts 2 of 3 clients in 3 of 3 runs. The healthy client c1 gets the IR notice only at about +160 s.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Analysis"&gt;&lt;/a&gt;Analysis&lt;/h2&gt;
+
+&lt;p&gt;The client reads the IR log only after the grant of its new CR lock. The grant comes only after all clients cancel. Thus, one faulty client delays the IR notice for all clients.&lt;/p&gt;
+
+&lt;p&gt;&lt;tt&gt;mgs_config_read()&lt;/tt&gt; does not check the IR lock. The MGS also writes the new IR entries before it revokes the lock. Thus, a client can read the new entries before its enqueue.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Proposedfix"&gt;&lt;/a&gt;Proposed fix&lt;/h2&gt;
+
+&lt;p&gt;The MGC reads the IR log once before it enqueues the IR lock. The read after the grant stays, and it gets only the entries that the MGS adds later. The early read does not wait for an import that is not FULL, and it does not resend. A new module parameter, &lt;tt&gt;mgc_ir_early_read&lt;/tt&gt; (default 1), turns the early read off.&lt;/p&gt;
+
+&lt;p&gt;A series of 3 patches in &lt;tt&gt;lustre/mgc/mgc_request.c&lt;/tt&gt; implements the fix. The third patch does the early read for each recover log. A client with two mounts and an MDS node with a client mount need this patch. New tests &lt;tt&gt;recovery-small&lt;/tt&gt; 109a and 109b check the fix.&lt;/p&gt;
+
+&lt;p&gt;Results on VMs, tip against the parent commit with the same tunables:&lt;/p&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;The tip evicts only the faulty client (1 of 3) in 3 of 3 runs. The healthy client reconnects at +6 to +10 s.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;recovery-small&lt;/tt&gt; 100, 101a, 101b, 102, 104 and 105 pass on both commits. Test 103 did not run, because it needs a separate MGS.&lt;/li&gt;
+	&lt;li&gt;109a and 109b fail on the parent and pass on the tip.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;Limits:&lt;/p&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;The fix prevents the eviction of the healthy clients. It does not shorten the recovery of the target.&lt;/li&gt;
+	&lt;li&gt;Only clients with the fix gain.&lt;/li&gt;
+	&lt;li&gt;The early read gets only the entries of the targets that registered before it, about 5 to 10 s after the first revoke.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;The wire protocol does not change. The series also changes &lt;tt&gt;mgc_process_log()&lt;/tt&gt;, as does &lt;a href="https://review.whamcloud.com/64203" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/64203&lt;/a&gt; (&lt;a href="https://jira.whamcloud.com/browse/LU-19917" title="FTM: MGS replica imperative recovery support" class="issue-link" data-issue-key="LU-19917"&gt;LU-19917&lt;/a&gt;).&lt;/p&gt;</description>
+                <environment />
+        <key id="101082">LU-21358</key>
+            <summary>Pingless clients are evicted when one client does not cancel the IR lock</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="hornc">Chris Horn</reporter>
+                        <labels>
+                    </labels>
+                <created>Sun, 29 Nov 2026 18:35:19 +0000</created>
+                <updated>Sun, 29 Nov 2026 18:35:26 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="95917">LU-19917</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i0747b:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

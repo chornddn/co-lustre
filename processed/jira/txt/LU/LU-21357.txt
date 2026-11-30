@@ -1,0 +1,29 @@
+Key:        LU-21357
+Summary:    class_handle_hash() serializes all handle creation on a global lock
+Link:       https://jira.whamcloud.com/browse/LU-21357
+Type:       Improvement
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Tim Day
+Reporter:   Andreas Dilger
+Created:    Sun, 29 Nov 2026 16:41:11 +0000
+Updated:    Sun, 29 Nov 2026 17:43:33 +0000
+Links:      Related: is related to  LU-3242
+
+--- Description ---
+Every Lustre handle (export, lock, open file, and similar) is assigned a cookie by class_handle_hash() when it is created. The cookie is taken from a single global counter that is advanced under handle_base_lock, so every handle creation on the node serializes on that one spinlock, no matter which hash bucket the handle ends up in.
+
+On a large server with many cores, a high rate of handle creation (client connections, lock enqueues, file opens) contends on this single global lock, while the per-bucket locks it feeds into stay lightly used. The global counter and its lock are a node-wide serialization point in a path that is otherwise per-bucket.
+
+Generate the cookie without the global counter and lock, and ensure it is unique under the existing per-bucket lock, so handle creation no longer serializes on a single node-wide lock.
+
+--- Comment (adilger, Sun, 29 Nov 2026 17:28:25 +0000) ---
+Micro-benchmark of cookie generation plus bucket insert (userspace model of class_handle_hash(), 2^18 buckets, ~1M live handles, 10 cores). Throughput in million operations per second by thread count:
+
+ threads           1     2     4     8    10
+ current          41    17     7   2.8   2.3
+ random cookie    34    56    74    87   104
+ atomic add       42    23    25    19    19
+
+The current scheme takes each cookie from a global counter under a single lock, so all handle creation on the node serializes on that lock and throughput drops as threads are added. Generating the cookie locally (per-CPU) removes the shared lock and scales with the core count; a single shared atomic counter avoids the lock but still contends on one cache line.

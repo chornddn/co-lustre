@@ -1,0 +1,76 @@
+Key:        LU-21358
+Summary:    Pingless clients are evicted when one client does not cancel the IR lock
+Link:       https://jira.whamcloud.com/browse/LU-21358
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Chris Horn
+Created:    Sun, 29 Nov 2026 18:35:19 +0000
+Updated:    Sun, 29 Nov 2026 18:35:26 +0000
+Links:      Related: is related to  LU-19917
+
+--- Description ---
+Problem
+
+With suppress_pings=1, one client that does not cancel its IR lock can cause the eviction of healthy clients. After a target restart, the MGS revokes the IR lock on all clients and holds the new NID table until each client cancels. One client that never cancels holds the notice for about 160 s, until the MGS evicts that client. This time is longer than the 150 s IR recovery window of the target. A healthy idle client finds the restarted target only through IR, so the target evicts the healthy client too.
+
+Environment
+
+Item
+Value
+
+ Branch 
+ master at 834440df45 
+
+ Nodes 
+ 1 MGS and MDS, 1 OSS, 3 clients (VMs) 
+
+ Tunables 
+ suppress_pings=1, timeout=100, at_min=5, at_max=600, ldlm_enqueue_min=100 
+
+ Fault 
+ One client drops all blocking ASTs 
+
+Reproduction
+
+	Mount the file system on 3 clients with suppress_pings=1 on all nodes.
+
+	On client c2, drop all blocking ASTs.
+
+	Restart OST0000.
+
+	Read recovery_status of OST0000 after the recovery ends.
+
+Result on master: OST0000 evicts 2 of 3 clients in 3 of 3 runs. The healthy client c1 gets the IR notice only at about +160 s.
+
+Analysis
+
+The client reads the IR log only after the grant of its new CR lock. The grant comes only after all clients cancel. Thus, one faulty client delays the IR notice for all clients.
+
+mgs_config_read() does not check the IR lock. The MGS also writes the new IR entries before it revokes the lock. Thus, a client can read the new entries before its enqueue.
+
+Proposed fix
+
+The MGC reads the IR log once before it enqueues the IR lock. The read after the grant stays, and it gets only the entries that the MGS adds later. The early read does not wait for an import that is not FULL, and it does not resend. A new module parameter, mgc_ir_early_read (default 1), turns the early read off.
+
+A series of 3 patches in lustre/mgc/mgc_request.c implements the fix. The third patch does the early read for each recover log. A client with two mounts and an MDS node with a client mount need this patch. New tests recovery-small 109a and 109b check the fix.
+
+Results on VMs, tip against the parent commit with the same tunables:
+
+	The tip evicts only the faulty client (1 of 3) in 3 of 3 runs. The healthy client reconnects at +6 to +10 s.
+
+	recovery-small 100, 101a, 101b, 102, 104 and 105 pass on both commits. Test 103 did not run, because it needs a separate MGS.
+
+	109a and 109b fail on the parent and pass on the tip.
+
+Limits:
+
+	The fix prevents the eviction of the healthy clients. It does not shorten the recovery of the target.
+
+	Only clients with the fix gain.
+
+	The early read gets only the entries of the targets that registered before it, about 5 to 10 s after the first revoke.
+
+The wire protocol does not change. The series also changes mgc_process_log(), as does https://review.whamcloud.com/64203 (LU-19917).

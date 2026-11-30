@@ -7,15 +7,15 @@ Branch:     master
 Status:     NEW
 Owner:      Lai Siyao
 Created:    2026-04-21 14:56:05.000000000
-Updated:    2026-11-25 07:07:33.000000000
-Patch Set:  11
-Insertions: +355
-Deletions:  -645
+Updated:    2026-11-30 14:51:34.000000000
+Patch Set:  12
+Insertions: +400
+Deletions:  -808
 Comments:   51 (18 unresolved)
 
 --- Labels ---
-  Code-Review: wc-checkpatch: -1; patrick bot: -1
-  Verified: Maloo: -1; jenkins: +1
+  Code-Review: (no votes)
+  Verified: (no votes)
 
 --- Reviewers ---
   CC: Nikitas Angelinas, Janitor Bot, Lustre RISC-V Builder, Gerrit AI review for Lustre
@@ -37,7 +37,7 @@ Remove the priority OI scrub path and simplify the scrub bookkeeping:
    file at mount, and an RPC hitting a FID whose OI mapping is
    missing, stale, or inconsistent.
 
-2. Drop osd_ldiskfs_consistency_check() from osd_ea_rec_lookup() and
+2. Drop osd_ldiskfs_consistency_check() from osd_ea_lookup_rec() and
    the OI check in do_osd_stripe_dir_filldir().  They duplicate the
    check in osd_fid_lookup() with subtly different semantics, which
    is racy and confusing; doing the check in osd_fid_lookup() alone
@@ -45,30 +45,31 @@ Remove the priority OI scrub path and simplify the scrub bookkeeping:
    be used for OI scrub, starts the scrub with SS_RESET, and only
    looks up the remote parent for MD operative FIDs.
 
-3. Do not remove the OI mapping in osd_object_init() in osd-zfs after
-   an LMA check failure: it can race with the OI scrub thread.  The
-   ldiskfs osd_fid_lookup() keeps its stale mapping as well, so that
-   the FID queued by osd_scrub_oi_insert() carries a mapping the
-   scrub can verify and repair, and the object stays reachable until
-   then.
-
-4. Move a FID that could not be fixed into the stale list in
+3. Move a FID that could not be fixed into the stale list in
    osd_scrub_check_update(), which is also where the
    OBD_FAIL_OSD_SCRUB_STALE fault injection point is checked now,
    in addition to the iget-failure check in osd_fid_lookup().
 
-5. Queue the FID and hold the scrub write lock across the OI mapping
+4. Queue the FID and hold the scrub write lock across the OI mapping
    re-check in osd_scrub_oi_insert(), so the running scrub cannot
-   drain it in between; skip the re-check for an object found via
-   REMOTE_PARENT_DIR, whose inode never matches the OI mapping; and
-   restore a stale-listed FID whose OI lookup still succeeds, so it
-   is not reported -ESTALE until unmount.
+   drain it in between.  Re-check the mapping with the same
+   OI_CHECK_FLD flags the caller used and compare it against the OI
+   value the caller looked up, not against @id, which the
+   remote-parent lookup may have overwritten with the agent inode.
+   Skip the re-check for an object found via REMOTE_PARENT_DIR, whose
+   inode never matches the OI mapping, and restore a stale-listed FID
+   whose OI lookup still succeeds, so it is not reported -ESTALE
+   until unmount.
 
-6. Small fixes found while running the tests: reset the
+   When auto_scrub is disabled, do not queue the FID at all: it
+   must not be recorded as stale, otherwise re-enabling auto_scrub,
+   or a manual lfsck_start, could no longer repair the mapping.
+
+5. Small fixes found while running the tests: reset the
    prior_updated counter unconditionally and move leftover
    inconsistent items to the stale list when the scrub completes.
 
-7. Update sanity-scrub.sh for the one-pass OI scrub: create a 10 level
+6. Update sanity-scrub.sh for the one-pass OI scrub: create a 10 level
    deep directory, so that the bottom directories are scrubbed after
    the upper ones, which makes the tests more reliable; add a
    scrub_start_running() helper that starts the OI scrub on the MDTs
@@ -81,14 +82,21 @@ Remove the priority OI scrub path and simplify the scrub bookkeeping:
    the 'scanning' state, which it can leave before the status is
    polled because it resumes from its last checkpoint.
 
-   In test_6, handle a zero OI scrub checkpoint, which ZFS reports as
-   N/A: the scrub writes no checkpoint until it has checked at least
-   one object, and when there is none it restarts from the beginning
-   of the device, so that position is 0 and the position the scrub
-   resumes from is start.  Also check that the scrub resumed from its
-   last checkpoint only while there still is one: the OI scrub file is
-   reset when the OI files are recreated at mount, and then the scrub
-   legitimately restarts from the beginning.
+   In test_6, handle a zero OI scrub checkpoint, which is reported
+   as N/A: the scrub writes no checkpoint until it has checked at
+   least one object, and when there is none it restarts from the
+   beginning of the device, whose position depends on the backend:
+   it is LDISKFS_FIRST_INO + 1 on ldiskfs and 1 on ZFS, so skip
+   the resume-position check in that case instead of comparing it
+   against a single value.  Also check that the scrub resumed from
+   its last checkpoint only while there still is one: the OI scrub
+   file is reset when the OI files are recreated at mount, and
+   then the scrub legitimately restarts from the beginning.
+
+   In test_7, do not check the recreated/inconsistent/auto flags:
+   the one-pass OI scrub may have completed and cleared them before
+   the status is polled, in which case only the scrub state is
+   checked, not the flags.
 
    In test_10a, where the scrub has to be one that is resumed rather
    than stopped when the MDT goes down, restart the MDTs with the OI
@@ -98,6 +106,25 @@ Remove the priority OI scrub path and simplify the scrub bookkeeping:
    with itself and leave the status 'stopped' rather than the 'paused'
    this test checks -- which is what scrub_start_running() would have
    started.
+
+   Remove the full_scrub_ratio() and full_scrub_threshold_rate()
+   helpers, the calls to them, and the prior_updated comparisons
+   guarded by prio_scrub_supported() in test_4a, test_4b and test_4c:
+   the priority scrub they configure and count is gone, so the
+   comparisons have nothing left to check.
+
+7. Fix the OBD_FAIL_OSD_SCRUB_DELAY fault injection, which stopped
+   slowing the scan down when the loop was rewritten: the wait
+   woke up at once on the non-empty inconsistent list, which an
+   RPC-triggered scrub always has because it queues its FID before
+   starting the scrub.  Wait only for the scrub thread to be
+   stopped and let the timeout do the delaying.
+
+   Now that the fault delays the whole one-pass scan, set it only
+   where a test needs the scrub to still be running, that is after
+   the reads that need it to run to completion, in test_5, test_6,
+   test_7 and test_10a.  It was set before those reads, which was
+   harmless only as long as it did not work.
 
 Signed-off-by: Lai Siyao <lai.siyao@whamcloud.com>
 Change-Id: I981b39e2f87b520e90418cd8d2df03b47a1edced
@@ -3445,3 +3472,20 @@ Patch Set 11: Code-Review-1
 
 This change cannot be cherry-picked to master.
 Please rebase the change locally and upload the rebased commit for review.
+
+--- Message (Lai Siyao, 2026-11-30 14:47:23.000000000) ---
+Uploaded patch set 12.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Lai Siyao, 2026-11-30 14:48:18.000000000) ---
+Patch Set 12:
+
+@Patrickbot your analysis is right, and patch set 12 fixes it: osd_scrub_next() no longer wakes the OBD_FAIL_OSD_SCRUB_DELAY wait up on a non-empty os_inconsistent_items list, so fail_loc=0x190 delays the whole one-pass scan again. test_5, test_6 and test_10a now arm that fault only after the reads that need the scrub to run to completion, that is where they need it still running.  I also removed the full_scrub_ratio() and full_scrub_threshold_rate() helpers and the prior_updated comparisons that used them, since the priority scrub they configure and count is gone.  Patch set 12 is rebased on current master too, and drops the osd-zfs OI mapping hunk, since LU-20277 landed the same lock-protected removal of the stale mapping.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-11-30 14:51:34.000000000) ---
+Patch Set 12:
+
+Code-wise looks good to me.

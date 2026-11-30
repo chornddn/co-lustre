@@ -1,0 +1,115 @@
+Change:     71726
+Subject:    LU-18657 pcc: return clear text from encrypted PCC-RO files
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/71726
+Change-Id:  If1db264cbe752e8e8d0ab0e5e27357db153ebbe5
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      Andreas Dilger
+Created:    2026-11-29 17:28:55.000000000
+Updated:    2026-11-30 03:34:33.000000000
+Patch Set:  1
+Insertions: +513
+Deletions:  -121
+Comments:   3 (3 unresolved)
+Hashtags:   pw_shepherd
+
+--- Labels ---
+  Code-Review: (no votes)
+  Verified: Maloo: +1; jenkins: +1
+
+--- Reviewers ---
+  CC: Gerrit AI review for Lustre
+
+--- Commit Message ---
+LU-18657 pcc: return clear text from encrypted PCC-RO files
+
+The PCC copy of an encrypted file holds its ciphertext.
+pcc_file_read_iter() decrypted it in place, in the page cache of the
+PCC backend filesystem, and marked those folios with PG_private_2,
+which it never cleared.  The MM takes PG_private_2 as private data, so
+reclaim of such a folio, as by drop_caches or memory pressure, would
+crash in jbd2_journal_try_to_free_buffers() from ext4_release_folio()
+on a folio without buffers, and truncating them, as pcc_inode_put()
+did, freed them with PG_private_2 set ("BUG: Bad page state").
+Other reads of a PCC-RO attached encrypted file returned ciphertext:
+- pcc_file_mmap() gave the Lustre file mapping the a_ops of the PCC
+  copy, so page faults mapped the data as the PCC backend read it.
+- pcc_file_splice_read() spliced the PCC copy directly.
+- An O_DIRECT read went to the PCC copy on disk.
+- pcc_copy_data() read the Lustre file for the attach with S_PCCCOPY
+  set, which stayed set until a close, and left the ciphertext in the
+  Lustre page cache.  Reads on the Lustre IO path, such as on a file
+  descriptor opened before the attach or a PCC-RO read that fell back
+  after an error, and mmap() faults then returned it.
+Also, an attach that did not change the layout, as after a detach,
+copied clear text that was cached into the PCC copy, so PCC reads of
+the file returned garbage.
+
+Add pcc_file_read_decrypt() to read the pages that hold the
+requested bytes, up to 1 MiB at a time and no more than the iterator
+can take, with ->read_iter of the PCC copy into bounce pages, decrypt
+them there, and copy the clear text to the iterator, up to the clear
+text size.
+pcc_copy_open() opens the PCC copy of an encrypted file with O_DIRECT
+if the backend supports it, so that the ciphertext is not cached
+either.  The page cache of the PCC copy never holds clear text, so
+pcc_inode_put() no longer truncates it, and pcc_attach_data_archive()
+no longer opens the PCC copy with O_SYNC.  A decryption error after a
+partial read returns the bytes read.
+
+mmap() encrypted files on the Lustre IO path, which decrypts the data
+from the OSTs, rather than through the PCC copy.  Splice the Lustre
+file, so that pcc_file_read_iter() decrypts the PCC copy.  Leave
+direct IO with O_CIPHERTEXT, as used by lfs migrate, on the Lustre IO
+path, which reads the ciphertext of whole encryption units from the
+OSTs.  Drop the clean pages of the Lustre page cache before and after
+the attach copy, and clear S_PCCCOPY and restore the clear text size
+once the copy is done.
+
+Change sanity-pcc test_21j to check that the PCC copy keeps its
+ciphertext after PCC reads.  Add test_110 to read encrypted PCC-RO
+files in each way and to check that lfs migrate of an attached file
+keeps its data, and test_115 to read encrypted files through PCC, with
+a hole and with reads larger than 1 MiB, drop the page cache and read
+them again.
+
+Test-Parameters: testlist=sanity-pcc env=ONLY="110 115",ONLY_MINUTES=30
+Fixes: 9e37963fa05b ("LU-10499 sec: support of PCC-RO for encrypted files")
+Signed-off-by: Andreas Dilger <adilger@thelustrecollective.com>
+Assisted-by: ClaudeCode:claude-opus-5-5 ltvm llm_code_and_review_tools
+Change-Id: If1db264cbe752e8e8d0ab0e5e27357db153ebbe5
+
+--- Review History ---
+
+--- Message (Andreas Dilger, 2026-11-29 17:28:55.000000000) ---
+Uploaded patch set 1.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-11-29 17:32:16.000000000) ---
+Patch Set 1:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-11-29 17:44:04.000000000) ---
+Patch Set 1:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-11-29 17:58:07.000000000) ---
+Patch Set 1: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/138105/ : SUCCESS
+
+--- Message (patrick bot, 2026-11-30 03:30:47.000000000) ---
+Hashtag added: pw_shepherd
+
+--- Message (Gerrit AI review for Lustre, 2026-11-30 03:34:33.000000000) ---
+Patch Set 1:
+
+(3 comments)
+
+AI code review results below, please doublecheck
+
+Mostly good: this fixes the PG_private_2 crash and the ciphertext leaks through mmap, splice and O_DIRECT. Some questions are inline: one about a remaining window where concurrent readers see ciphertext during the attach copy, and one about the performance trade-off of reading the PCC copy with O_DIRECT. Neither looks like a reason to re-spin on its own.

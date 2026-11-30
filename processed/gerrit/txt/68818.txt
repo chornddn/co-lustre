@@ -1,5 +1,5 @@
 Change:     68818
-Subject:    LU-20730 llapi: llapi_scan_mount(), a scan from a client
+Subject:    LU-20730 llapi: read a mount's MDTs as an LFU stream
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/68818
 Change-Id:  I605d76903c01841e963ff4216ec23e2aa33dff39
 Project:    fs/lustre-release
@@ -7,10 +7,10 @@ Branch:     master
 Status:     NEW
 Owner:      Hiroshi Nishida
 Created:    2026-09-10 22:16:44.000000000
-Updated:    2026-11-13 04:48:05.000000000
-Patch Set:  4
-Insertions: +778
-Deletions:  -104
+Updated:    2026-11-27 05:12:36.000000000
+Patch Set:  5
+Insertions: +604
+Deletions:  -111
 Comments:   8 (0 unresolved)
 Hashtags:   lfu
 
@@ -22,57 +22,38 @@ Hashtags:   lfu
   CC: Andreas Dilger, Lustre RISC-V Builder
 
 --- Commit Message ---
-LU-20730 llapi: llapi_scan_mount(), a scan from a client
+LU-20730 llapi: read a mount's MDTs as an LFU stream
 
-The transport landed with no way to reach it but an ioctl, so the 30x
-was real and unavailable.  This is the entry point: every MDT of a
-mounted filesystem scanned by the server that holds it, records
-streamed back, one callback per object.
+Add LFU_SOURCE_OSD to llapi_scan_open(): every MDT of the filesystem
+a directory is in, each scanned by its own server and sent to the
+client over OBD_IDX_READ. The client walks no namespace and pays no
+round trip per object.
 
-It is a fourth scan backend rather than a fourth thing that looks like
-one.  The unit of work is an MDT instead of a slice of a target, so
-tt_chunks is the MDT count and a chunk index selects one; the scan
-core already shards chunks across workers, so N MDTs are scanned in
-parallel with nothing added for it.  Only the record knows which MDT
-answered -- one llapi_scan_tgt covers many -- so llapi_scan_obj gains
-so_mdt_index and the core prefers it to the target's when set.
+It is a new backend of the device stream. Its unit is an MDT index,
+so stream shards split the MDTs, and an index the filesystem lacks is
+an empty unit: a cursor keeps its meaning when MDTs are added. The
+MDTs are listed from the target_obd of this mount's own lmv, which
+names their indices: they need not be contiguous, and
+llapi_get_obd_count() gives the array size, not the count. An MDT
+that is not active is refused, since a stream that skipped it would
+look complete.
 
-The record becomes an object in one place now.  libscan_kernel.c had
-that translation and libscan_client.c needs the same one; with plugins
-the kernel backend is dlopen'ed and cannot call back into
-liblustreapi, so the choice was one inline in a header or two copies
-that drift.  lustreapi_lfu_rec.h holds it, and the kernel backend was
-moved onto it.
+A stream stops a read when its buffer is full and resumes at the next
+object. The server resumes from an object id, so the backend asks it
+to start at the first object the stream still wants. Records must
+come in increasing id order within an MDT; a stream that breaks this
+is refused with -EPROTO.
 
-Enumerating the MDTs is not llapi_get_obd_count().  That answers the
-size of the descriptor array -- 64 on a filesystem with one MDT -- so
-chunks 1 through 63 asked for targets that do not exist and the scan
-delivered every record and then returned -ENODEV.  lmv.*.target_obd
-lists the indices themselves, which is also what makes a sparse
-filesystem work: MDT0000 and MDT0003 with nothing between is a real
-configuration, and a count cannot express it.  A target that is not
-ACTIVE is refused at open rather than scanned around, because a scan
-that skipped one would return a short answer that reads exactly like a
-complete one.
+The record becomes an object in lustreapi_lfu_rec.h, shared with the
+kernel backend, which is a plugin and cannot call into liblustreapi.
 
-Measured against a scan of the target itself, on the 88k filesystem:
+The target has no single MDT index; a record's FID names its MDT.
+Its label is the fsname, which the lsop_fsname check now accepts.
 
-                    llapi_scan_mount   the ring   diff
-  visible                     87961      87961      0
-  --internal                  88051      88051      0
-
-and from a client that is not the server, 87961 = 87961, diff 0, with
-87957 of those records carrying a name and parent FID rebuilt from the
-linkea that crossed the ring and then the wire.
-
-What this is not: it scans the whole filesystem whatever directory
-names it, since a target has no subtree, so it is for a filesystem
-sweep and not for looking through one directory.  The manual page says
-so, and choosing between this and llapi_scan_namespace() by that rule
-is design-llapi-scan.md's business, not this change's.
+llapi_scan_device_test -m <dir> runs the stream tests on a mount.
 
 Signed-off-by: Hiroshi Nishida <hnishida@thelustrecollective.com>
-Assisted-by: ClaudeCode:Opus-5 llm_code_and_review_tools
+Assisted-by: ClaudeCode:Opus-5.5 llm_code_and_review_tools
 Test-Parameters: ignore
 Change-Id: I605d76903c01841e963ff4216ec23e2aa33dff39
 
@@ -192,3 +173,21 @@ Patch Set 4: Verified-1
 Build Failed 
 
 https://build.whamcloud.com/job/lustre-reviews/136126/ : FAILURE
+
+--- Message (Hiroshi Nishida, 2026-11-27 02:59:24.000000000) ---
+Uploaded patch set 5.
+
+Outdated Votes:
+* Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-11-27 03:21:52.000000000) ---
+Patch Set 5:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-11-27 05:12:36.000000000) ---
+Patch Set 5: Verified-1
+
+No Builds Executed 
+
+https://build.whamcloud.com/job/lustre-reviews/137998/ : NOT_BUILT

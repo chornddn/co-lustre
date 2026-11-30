@@ -1,5 +1,5 @@
 Change:     69162
-Subject:    LU-20818 osc: spread RPC builds over the submitting node
+Subject:    LU-20818 osc: spread RPC builds over the submitter's CPT
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/69162
 Change-Id:  I70dd11726cd1fd3e05ba04ad402de6ac19144e01
 Project:    fs/lustre-release
@@ -7,49 +7,45 @@ Branch:     master
 Status:     NEW
 Owner:      Patrick Farrell
 Created:    2026-09-23 21:57:55.000000000
-Updated:    2026-11-05 19:29:53.000000000
-Patch Set:  2
-Insertions: +73
-Deletions:  -4
-Comments:   22 (6 unresolved)
+Updated:    2026-11-28 22:53:40.000000000
+Patch Set:  3
+Insertions: +129
+Deletions:  -30
+Comments:   31 (3 unresolved)
 Hashtags:   pw_watch
 
 --- Labels ---
-  Code-Review: Andreas Dilger: -1
-  Verified: jenkins: +1; Maloo: +1
+  Code-Review: Andreas Dilger: +1
+  Verified: Maloo: -1; jenkins: +1
 
 --- Reviewers ---
   CC: Xiao Yang, Gerrit AI review for Lustre, patrick bot
   REVIEWER: Zhenyu Xu, Andreas Dilger, Shaun Tancheff, Timothy Day
 
 --- Commit Message ---
-LU-20818 osc: spread RPC builds over the submitting node
+LU-20818 osc: spread RPC builds over the submitter's CPT
 
-An unbound workqueue runs work in the affinity pod of the CPU
-it was queued on, and since Linux 6.6 the default pod is the
-last level cache; RHEL 9 carries that change.  From 7.1 the
-default is an 8 core shard of the cache instead.  Where the pod
-is one CCD of 8 CPUs, every OSC's RPC build still runs in the
-submitter's CCD, and a single thread's striped IO gains little
-over the system workqueue.  A module cannot change a
-workqueue's scope.
+The OSC writeback and LRU work runs on an unbound workqueue of the
+submitter's CPT.  An unbound workqueue runs work in the affinity
+pod of the CPU it was queued on, and since Linux 6.5 the default
+pod is the last level cache; RHEL 9 carries that change.  With the
+default cpu_pattern=N a CPT is a whole NUMA node, but all OSC work
+of one thread still runs in the submitting CPU's cache, which is
+e.g. 8 of the node's CPUs on AMD EPYC.  So a single thread's IO to
+a striped file, including the user copy of unaligned (hybrid) DIO,
+is built on those few CPUs.
 
-Queue each OSC's writeback work at a core of the submitting
-thread's node, in bit reversed order of the device index, so
-consecutive OSCs are far apart in the node's core order.  Only
-the first thread of each core is used: SMT siblings share a
-cache, so a second OSC landing on one would build in the
-first's pod.  Core order is not pod order, so this spreads the
-OSCs well rather than perfectly.
+Queue each OSC's work at a core of the submitter's CPT, chosen by
+the OST index bit reversed, so consecutive OSTs are far apart in
+the CPT's core order.  The work never leaves the submitter's CPT.
+On kernels before 6.5 the pod is the NUMA node, so with the default
+cpu_pattern nothing changes there.  The cores of each CPT are
+listed at module load, so the pick costs only a multiply on the
+hot path.
 
-An unplug is queued on every extent release and RPC completion,
-so the chosen CPU is kept on the client rather than walking the
-node's CPU mask each time.  There is one slot, so an OSC whose
-unplugs arrive from two nodes recomputes whenever the node
-changes; it is the single node case that the walk cost hurts.
-
-Assisted-by: ClaudeCode:claude-opus-5
 Signed-off-by: Patrick Farrell <patrick@thelustrecollective.com>
+Signed-off-by: Andreas Dilger <adilger@thelustrecollective.com>
+Assisted-by: ClaudeCode:claude-opus-5-5 ltvm llm_code_and_review_tools
 Change-Id: I70dd11726cd1fd3e05ba04ad402de6ac19144e01
 
 --- Review History ---
@@ -558,3 +554,164 @@ Patch Set 2:
 AI review (review-core): no correctness bugs found; queue_work_on() with offline/racing CPUs on an unbound queue, the WORK_CPU_UNBOUND fallback, CPU-less nodes and workqueue lifetime are all fine.  This is a performance change with no numbers in the commit message; please add the workload, layout and results (69161 alone vs with 69162), ideally including an x86 SMT client and a pre-6.6 kernel where it is effectively a no-op.  Also, since 69161 adds WQ_SYSFS, an admin can set osc_brw/affinity_scope (or workqueue.default_affinity_scope=): with numa/system this pick does nothing, with cpu/smt it pins each OSC to one core; and the work is queued at, not necessarily run on, the chosen node (e.g. Intel SNC with an LLC spanning nodes).  The commit message statement that a module cannot change the scope should mention this.
 
 Note PS2 is based on 69161 PS1, while 69161 is at PS2.
+
+--- Message (Andreas Dilger, 2026-11-26 22:55:38.000000000) ---
+Uploaded patch set 3.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Andreas Dilger, 2026-11-26 22:56:11.000000000) ---
+Patch Set 2:
+
+(6 comments)
+
+--- Message (Andreas Dilger, 2026-11-26 22:58:52.000000000) ---
+Patch Set 3: Code-Review+1
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-11-26 22:59:25.000000000) ---
+Patch Set 3:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-11-26 23:02:21.000000000) ---
+Patch Set 3:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-11-27 05:00:01.000000000) ---
+Patch Set 3: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/137980/ : SUCCESS
+
+--- Message (Maloo, 2026-11-27 05:01:15.000000000) ---
+Patch Set 3:
+
+#### The following sessions will be run for Build 137980 (patch #3):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=137980&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=137980#redirect
+
+--- Message (Maloo, 2026-11-28 15:25:56.000000000) ---
+Patch Set 3:
+
+Failed enforced test review-zfs on RHEL 8.10 / x86_64 uploaded by Trevis Autotest 2 from trevis-153vm183: https://testing.whamcloud.com/test_sessions/637697a9-a678-4db5-b4c4-fee308b10766 ran 8 tests.  1 tests failed: sanity-quota.
+
+--- Message (Maloo, 2026-11-28 16:03:58.000000000) ---
+Patch Set 3:
+
+Failed enforced test review-dne-zfs-part-4 on RHEL 10.2 / x86_64 uploaded by Onyx Autotest 2 from onyx-158vm62: https://testing.whamcloud.com/test_sessions/a33656bd-951e-4a8c-9f64-d02c378adb2f ran 5 tests.  1 tests failed: sanity-pcc.
+
+--- Message (Maloo, 2026-11-28 22:45:57.000000000) ---
+Patch Set 3: Verified-1
+
+Passed enforced test review-ldiskfs-arm on RHEL 8.10 / x86_64, Rocky 9.8 / aarch64 uploaded by Onyx Autotest 2 from onyx-154vm6: https://testing.whamcloud.com/test_sessions/59272713-744c-42f1-b050-5d806b009b78 ran 6 tests.
+
+--- Message (Gerrit AI review for Lustre, 2026-11-28 22:53:40.000000000) ---
+Patch Set 3:
+
+(3 comments)
+
+AI code review results below, please doublecheck
+
+Looks good; no correctness problems found. A couple of optional nits inline for whenever the patch is next refreshed — no need to re-spin for them.

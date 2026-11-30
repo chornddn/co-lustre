@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   WC Triage
 Reporter:   Andreas Dilger
 Created:    Fri, 6 Nov 2026 17:56:22 +0000
-Updated:    Fri, 6 Nov 2026 17:56:22 +0000
+Updated:    Sat, 28 Nov 2026 17:57:00 +0000
 Labels:     FLR-EC-backlog
 
 --- Description ---
@@ -26,3 +26,44 @@ setfattr -n lustre.lov -v $v /mnt/lustre/ec.copy
 Bytes 40-47 of the first (data) entry are 0000020002010000 in the source (lcme_dstripe_count 2, lcme_cstripe_count 1) and all zero in the copy; the parity entries are kept.
 
 The likely cause is lod_layout_scrub(), which keeps a data component's link id and stripe counts only while a parity component links to mirror_id_of(comp->llc_id).  For a layout copied from a user, lod_qos_parse_config() runs it before the copied components get their new ids in lod_striped_create(), so no data component matches its parity.  'lfs mirror extend --ec' and 'lfs setstripe --ec' are not affected, since llapi sends those with LCME_FL_IS_LINK_ID, which lod_bind_data_parity() resolves at create.  'lfs migrate' and 'lfs setstripe --copy' of an EC file would hit the same path once the copied layout reaches the MDS (they currently fail earlier, see LU-21130).
+
+--- Comment (JIRAUSER19440, Fri, 27 Nov 2026 05:02:03 +0000) ---
+I looked into this a bit further based on your analysis. Since lod_qos_parse_config() does not copy lcme_id from the user layout, lod_layout_scrub() cannot find the matching parity components and clears the link IDs and EC stripe counts of the data components.
+
+I also noticed that the parity component retains the source mirror ID. If that ID matches its own mirror ID in the copied layout, the parity ends up linking to itself, and "lfs mirror resync" fails with -EINVAL.
+
+On current master, "lfs migrate" without a new layout and "lfs setstripe --copy" no longer fail early, since commit 843178515c (" k" class="issue-link" data-issue-key="LU-20690">LU-20690 ec: store EC parity like RAID10", included in v2_17_62) added the parity case to llapi_pattern_to_lov(). I've confirmed that both now reach the MDS and hit the same issue. This also causes the post-migration resync proposed in LU-21130 to fail on affected files.
+
+One possible fix would be to convert the data/parity pairs to use LCME_FL_IS_LINK_ID before the scrub, so that lod_bind_data_parity() can bind them to the new mirror IDs.
+
+I've tried this approach and added sanity-ec test_43b to cover the setfattr, "--copy", and "lfs migrate" cases. I tested it on master 834440df45 (v2_17_62-62) with no other patches, using a 4-MDS/12-OST ZFS cluster. The test fails on master and passes with the proposed fix.
+
+I also ran sanity-ec, sanity-pfl, and sanity-flr, and tested replay of the copy operation across an MDT failover. I found no failures attributable to the patch. The failures were either reproducible on master, related to the test environment, or due to a test bug in sanity-ec test_40a, which looks up the OST index in decimal while the device name uses hexadecimal, so it fails only when it picks an OST index of 10 or more.
+
+I'll push the patch for review shortly.
+
+--- Comment (gerrit, Fri, 27 Nov 2026 05:03:07 +0000) ---
+"Sunghwan Kim " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71556
+
+Subject: LU-21143 lod: preserve EC pairing in copied layouts
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 152f591a8168afb150682ed52da805b239bbe3de
+
+--- Comment (gerrit, Sat, 28 Nov 2026 17:57:00 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71642
+
+Subject: LU-21143 lod: bind EC pairs of a copied directory default
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: ba04b5785e7148d92e286c4a23ee4b3ac20f95cf

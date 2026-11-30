@@ -1,0 +1,39 @@
+Key:        LU-21364
+Summary:    FLR-ECRO: lfs migrate group lock blocks on EC file with unavailable OST
+Link:       https://jira.whamcloud.com/browse/LU-21364
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Andreas Dilger
+Created:    Sun, 29 Nov 2026 22:04:21 +0000
+Updated:    Sun, 29 Nov 2026 22:04:30 +0000
+Labels:     FLR-EC, FLR-EC-RO
+Links:      Related: is related to  LU-20961; Related: is related to  LU-20212
+
+--- Description ---
+[Claude] Blocking lfs migrate (without -n) of an EC file in the RDONLY state does not finish while the OST of one of its data stripes is unavailable. It also leaves the file harder to read than before.
+
+migrate_block() takes a group lock on the source file before it copies the data. On an FLR file, cl_get_grouplock() first sends a write intent, so the MDT moves the file to WRITE_PENDING and marks the parity stale, although no data was written. The group lock enqueue to the unavailable OST then waits until the OST returns.
+
+After this, while the OST is still down:
+
+	reads of the stripe on that OST fail with -EIO, because the stale parity can no longer rebuild it;
+
+	lfs data_version waits for the OST, because the file is no longer RDONLY (LU-20961);
+
+	the file needs lfs mirror resync once the OST is back.
+
+Reproducer, on a single-node VM with 1 MDT and 8 OSTs:
+
+lctl set_param llite.*.enable_erasure_coding=1
+LFS_EC_OK=yes lfs setstripe -E eof -S 1M -c 4 --ec 4+2 /mnt/lustre/f
+dd if=/dev/urandom of=/mnt/lustre/f bs=1M count=8
+lfs mirror resync /mnt/lustre/f
+# stop the OST of data stripe 0, one that holds no parity
+lfs migrate -c 1 -i  /mnt/lustre/f    # waits for the OST
+
+With 64086 (LU-20958) and the LU-20960 patch, lfs migrate -n of the same file, which takes no group lock, moved it off the unavailable OST in 0.13s with the data intact.
+
+Expected: a group lock should not make a file stale when its data has not changed, or migrate of an RDONLY file should not need a group lock, so that data can be moved off a failed OST.

@@ -3,13 +3,12 @@ Summary:    (qmt_handler.c:58:qmt_get()) ASSERTION( !is_default || id->qid_uid =
 Link:       https://jira.whamcloud.com/browse/LU-18859
 Type:       Bug
 Priority:   Minor
-Status:     Resolved
-Resolution: Fixed
+Status:     Reopened
+Resolution: Unresolved
 Assignee:   Sergey Cheremencev
 Reporter:   Sergey Cheremencev
 Created:    Thu, 27 Mar 2025 20:34:48 +0000
-Updated:    Wed, 25 Nov 2026 15:02:20 +0000
-Resolved:   Thu, 10 Apr 2025 12:57:54 +0000
+Updated:    Sat, 28 Nov 2026 19:58:15 +0000
 
 --- Description ---
 LustreError: 379653:0:(qmt_handler.c:58:qmt_get()) ASSERTION( !is_default || id->qid_uid == 0 ) failed:
@@ -214,3 +213,26 @@ Branch: master
 Current Patch Set: 
 
 Commit: 762bbf3b8fa5351b2fd173a0385929b1aa48b28c
+
+--- Comment (panda, Sat, 28 Nov 2026 11:53:21 +0000) ---
+cleanup_lqes(), added to sanity-quota.sh by this ticket (7e5a5855ca), leaves the client evicted, and the next step of the test cleanup can fail on that.
+
+It restarts the MDT with stop mds1 -f / start mds1. umount -f on a server is the non-failover stop: server_umount_begin() clears LSI_UMOUNT_FAILOVER, so the exports are not OBD_OPT_FAILOVER and tgt_client_del() erases the client records from last_rcvd. The restarted MDT therefore does not know the client and evicts it when it reconnects. clients_up || true after the restart does not wait for that, so the eviction lands on whatever touches the MDT next.
+
+In test_87 (test_87a in current master) the next thing is cleanup_quota_test() from setup_quota_test(): its rm -rf $DIR/$tdir hits the eviction and the test fails in cleanup, after all its checks have passed:
+
+Stopping /mnt/lustre-mds1 (opts:-f) on testbed
+Start mds1: mount -t lustre_tgt -o localrecov  /dev/mapper/mds1_flakey /mnt/lustre-mds1
+Started lustre-MDT0000
+Delete files...
+rm: cannot remove '/mnt/lustre/d87a.sanity-quota': Is a directory
+test_87a returned 1
+
+with, on the client, about one second after the MDT start:
+
+LustreError: lustre-MDT0000-mdc-ffff92326074a000: This client was evicted by lustre-MDT0000; in progress operations using this service will fail.
+LustreError: 271372:0:(file.c:6534:ll_inode_revalidate_fini()) lustre: revalidate FID [0x200000007:0x1:0x0] error: rc = -108
+
+LU-19328 (sanity-quota test_94 "Can't cleanup user 100000", lfs setquota: quotactl failed: Input/output error right after "Started lustre-MDT0000") looks like the same mechanism: test_94 stacks two cleanup_lqes calls, and the second one's lfs setquota runs on the client the first restart evicted.
+
+It is timing dependent. On a single-node setup (client and servers on one host, el9.6 kernel, master 7c3c9f8814 plus a quota patch that does not touch test_87a or this cleanup path) test_87a failed 5 of 5 runs today, while the same base passed two weeks ago. With fail mds1 instead of stop mds1 -f / start mds1 in cleanup_lqes() (failover umount, so the client recovers instead of being evicted; fail also waits for the client imports) test_87a passed 2 of 2 on the same tree. The MDT is still unmounted and remounted, so the lqes should be dropped the same way, but I have not checked that separately.
