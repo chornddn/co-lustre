@@ -3,12 +3,13 @@ Summary:    Single OST quotas out of sync (with hung I/O) and acquire quota fail
 Link:       https://jira.whamcloud.com/browse/LU-14764
 Type:       Bug
 Priority:   Major
-Status:     Open
-Resolution: Unresolved
+Status:     Closed
+Resolution: Fixed
 Assignee:   Hongchao Zhang
 Reporter:   Stephane Thiell
 Created:    Tue, 15 Jun 2021 23:52:51 +0000
-Updated:    Wed, 23 Nov 2022 15:50:15 +0000
+Updated:    Wed, 2 Dec 2026 13:51:40 +0000
+Resolved:   Wed, 2 Dec 2026 13:51:41 +0000
 Attachments: oak-MDT0000-oak-io6-s2-export.txt, oak-OST0135_quota_issue.log.gz, oak-io6-s2-LU-14764-sysrq-t.log, oak-md1-s2-dk+quota+trace.log.gz
 
 --- Environment ---
@@ -99,53 +100,94 @@ We can see some -115 EINPROGRESS errors in the logs:
 
 Please let me know if you have any idea of what could be wrong, help troubleshoot, and/or if there is a way to force a resync in a different way. Otherwise, I'm going to restart this OST at a scheduled maintenance. Thanks!
 
---- Comment (sergey, Wed, 23 Nov 2022 15:50:15 +0000) ---
-If you had pool quotas here, this looks similar with LU-16339.
+--- Comment (pjones, Wed, 16 Jun 2021 17:33:54 +0000) ---
+Hongchao
 
---- Comment (hongchao.zhang, Fri, 25 Jun 2021 15:17:25 +0000) ---
-I have looked the code lines related to LWP, but can't find the way to reconnect forcibly yet, sorry!
+Could you please advise
 
-Does the dmesg log at OST0135 have any logs related to the reconnection? normally, there will be logs if the connection is lost.
+Thanks
+
+Peter
+
+--- Comment (hongchao.zhang, Thu, 17 Jun 2021 04:33:57 +0000) ---
+Hi,
+
+Could you please collect the debug log at MDT0000? the QMT device is resided at MDT0000, which handles the quota requests
+
+from MDTs & OSTs, and the error -115 was returned by QMT.
 
 Thanks!
 
---- Comment (sthiell, Thu, 24 Jun 2021 16:23:05 +0000) ---
-Also, the osp between MDT0000 and OST0135 seems initialized, unlike the LWP:
-
-[root@oak-md1-s2 ~]# cat /sys/fs/lustre/osp/oak-OST0135-osc-MDT0000/active 
-1
-[root@oak-md1-s2 ~]# cat /sys/fs/lustre/osp/oak-OST0135-osc-MDT0000/uuid 
-oak-MDT0000-mdtlov_UUID
-
-It seems like this could be a consequence of a config llog problem we have been having that I reported in LU-14695.
-
---- Comment (sthiell, Thu, 24 Jun 2021 16:02:21 +0000) ---
+--- Comment (sthiell, Fri, 18 Jun 2021 01:31:27 +0000) ---
 Hi Hongchao,
 
-Ah, that's interesting indeed! I can't find OST0135 in /proc/fs/lustre/mdt/oak-MDT0000/exports/10.0.2.104@o2ib5/export (NID of OSS for this OST is 10.0.2.104@o2ib5). Attaching the output as  oak-MDT0000-oak-io6-s2-export.txt 
+Thanks! OK. I've tried, but I don't think I was able to capture the error. I'm not sure why, I don't see any error -115 on the QMT, nor even mention of OST0135 itself. I used +quota and +trace debug options on MDT0 and create a file on OST index 309 (OST0135) and started a dd to write data to it. I also used lfs quota -v during that time.  I can see many other OSTs being queried like:
 
-This filesystem has 6 MDTs, index 0 to 5. We can see that for the other MDTs, the OST is connected:
+lookup slave index file for oak-MDT0000-lwp-OST006b_UUID
 
-# clush -w @mds 'grep -H OST0135 /proc/fs/lustre/mdt/oak-MDT*/exports/10.0.2.104@o2ib5/export'
-oak-md1-s2: /proc/fs/lustre/mdt/oak-MDT0003/exports/10.0.2.104@o2ib5/export:oak-MDT0003-lwp-OST0135_UUID:
-oak-md1-s1: /proc/fs/lustre/mdt/oak-MDT0001/exports/10.0.2.104@o2ib5/export:oak-MDT0001-lwp-OST0135_UUID:
-oak-md1-s1: /proc/fs/lustre/mdt/oak-MDT0002/exports/10.0.2.104@o2ib5/export:oak-MDT0002-lwp-OST0135_UUID:
-oak-md2-s2: /proc/fs/lustre/mdt/oak-MDT0005/exports/10.0.2.104@o2ib5/export:oak-MDT0005-lwp-OST0135_UUID:
-oak-md2-s1: /proc/fs/lustre/mdt/oak-MDT0004/exports/10.0.2.104@o2ib5/export:oak-MDT0004-lwp-OST0135_UUID:
+but I can't find OST0135...
 
-For example, that is the export with MDT0001:
+Just in case, I'm attaching the logs as oak-md1-s2-dk+quota+trace.log.gz.
 
-oak-MDT0001-lwp-OST0135_UUID:
-    name: oak-MDT0001
-    client: 10.0.2.104@o2ib5
-    connect_flags: [ version, adaptive_timeouts, lru_resize, fid_is_enabled, full20, lvb_type, lightweight_conn, lfsck, bulk_mbits ]
-    connect_data:
-       flags: 0x2041401043000020
-       instance: 47
-       target_version: 2.12.6.0
-    export_flags: [  ]
+--- Comment (sthiell, Fri, 18 Jun 2021 04:17:59 +0000) ---
+Hongchao,
 
-Is there something more we could do to help troubleshoot this, without having to restart the OST for example, perhaps there is a way to reset the LWP between MDT0000 and OST0135 somehow? Thanks again for taking the time to look at this!
+Are you sure the -115 comes from the QMT?  For example in quota/qsd_handler.c function qsd_ready() returns -115 when reintegration is still in progress:
+
+ 111         /* In most case, reintegration must have been triggered (when enable
+ 112          * quota or on OST start), however, in rare race condition (enabling
+ 113          * quota when starting OSTs), we might miss triggering reintegration
+ 114          * for some qqi.
+ 115          *
+ 116          * If the previous reintegration failed for some reason, we'll
+ 117          * re-trigger it here as well. */
+ 118         if (!qqi->qqi_glb_uptodate || !qqi->qqi_slv_uptodate) {
+ 119                 read_unlock(&qsd->qsd_lock);
+ 120                 LQUOTA_DEBUG(lqe, "not up-to-date, dropping request and "
+ 121                              "kicking off reintegration");
+ 122                 qsd_start_reint_thread(qqi);
+ 123                 RETURN(-EINPROGRESS);
+ 124         }
+
+which generated:
+
+00040000:04000000:46.0:1623797919.334316:0:107324:0:(qsd_handler.c:121:qsd_ready()) $$$ not up-to-date, dropping request and kicking off reintegration qsd:oak-OST0135 qtype:grp id:8663 enforced:1 granted: 119761748 pending:0 waiting:12 req:0 usage: 119769696 qunit:0 qtune:0 edquot:0 default:no
+
+--- Comment (hongchao.zhang, Tue, 22 Jun 2021 15:14:46 +0000) ---
+Hi Stephane,
+
+Sorry!
+
+Yes, the error -EINPROGRESS(-115) can be caused by the in QSD because the QSD is not in sync with QMT.
+
+At OSS hosting OST0135, is there a process with name "qsd_rein_2.oak-OST0135”? this should be the kernel thread
+
+to re-integrate with QMT, "cat /proc//stack" could dump the stack to show where it was stuck?
+
+Thanks!
+
+--- Comment (sthiell, Tue, 22 Jun 2021 16:33:18 +0000) ---
+Thanks Hongchao! I've attached a dump of all kernel tasks of the OSS as oak-io6-s2-LU-14764-sysrq-t.log
+
+I can see this task:
+
+[2021-06-22T08:56:09-07:00] [1031942.051787] qsd_reint_1.oak S ffff8b6f1a37e300     0 88577      2 0x00000080
+[2021-06-22T08:56:09-07:00] [1031942.059042] Call Trace:
+[2021-06-22T08:56:09-07:00] [1031942.061663]  [] schedule+0x29/0x70
+[2021-06-22T08:56:09-07:00] [1031942.066788]  [] schedule_timeout+0x168/0x2d0
+[2021-06-22T08:56:09-07:00] [1031942.072782]  [] ? __internal_add_timer+0x130/0x130
+[2021-06-22T08:56:09-07:00] [1031942.079314]  [] ? ptlrpc_init_rq_pool+0x110/0x110 [ptlrpc]
+[2021-06-22T08:56:09-07:00] [1031942.086542]  [] ptlrpc_set_wait+0x480/0x790 [ptlrpc]
+[2021-06-22T08:56:09-07:00] [1031942.093228]  [] ? wake_up_state+0x20/0x20
+[2021-06-22T08:56:09-07:00] [1031942.098983]  [] ptlrpc_queue_wait+0x83/0x230 [ptlrpc]
+[2021-06-22T08:56:09-07:00] [1031942.105764]  [] qsd_fetch_index+0x175/0x490 [lquota]
+[2021-06-22T08:56:09-07:00] [1031942.112451]  [] qsd_reint_index+0x5c8/0x15d0 [lquota]
+[2021-06-22T08:56:09-07:00] [1031942.119228]  [] qsd_reint_main+0x902/0xe90 [lquota]
+[2021-06-22T08:56:09-07:00] [1031942.125834]  [] ? qsd_reconciliation+0xaf0/0xaf0 [lquota]
+[2021-06-22T08:56:09-07:00] [1031942.132955]  [] kthread+0xd1/0xe0
+[2021-06-22T08:56:09-07:00] [1031942.137996]  [] ? insert_kthread_work+0x40/0x40
+[2021-06-22T08:56:09-07:00] [1031942.144245]  [] ret_from_fork_nospec_begin+0x7/0x21
+[2021-06-22T08:56:09-07:00] [1031942.150845]  [] ? insert_kthread_work+0x40/0x40
 
 --- Comment (hongchao.zhang, Thu, 24 Jun 2021 12:17:26 +0000) ---
 it seems the reintegration thread was stuck
@@ -278,91 +320,53 @@ Could you please get the value "cat /proc/fs/lustre/mdt/oak-MDT0000/exports/xxx/
 
 Thanks!
 
---- Comment (sthiell, Tue, 22 Jun 2021 16:33:18 +0000) ---
-Thanks Hongchao! I've attached a dump of all kernel tasks of the OSS as oak-io6-s2-LU-14764-sysrq-t.log
-
-I can see this task:
-
-[2021-06-22T08:56:09-07:00] [1031942.051787] qsd_reint_1.oak S ffff8b6f1a37e300     0 88577      2 0x00000080
-[2021-06-22T08:56:09-07:00] [1031942.059042] Call Trace:
-[2021-06-22T08:56:09-07:00] [1031942.061663]  [] schedule+0x29/0x70
-[2021-06-22T08:56:09-07:00] [1031942.066788]  [] schedule_timeout+0x168/0x2d0
-[2021-06-22T08:56:09-07:00] [1031942.072782]  [] ? __internal_add_timer+0x130/0x130
-[2021-06-22T08:56:09-07:00] [1031942.079314]  [] ? ptlrpc_init_rq_pool+0x110/0x110 [ptlrpc]
-[2021-06-22T08:56:09-07:00] [1031942.086542]  [] ptlrpc_set_wait+0x480/0x790 [ptlrpc]
-[2021-06-22T08:56:09-07:00] [1031942.093228]  [] ? wake_up_state+0x20/0x20
-[2021-06-22T08:56:09-07:00] [1031942.098983]  [] ptlrpc_queue_wait+0x83/0x230 [ptlrpc]
-[2021-06-22T08:56:09-07:00] [1031942.105764]  [] qsd_fetch_index+0x175/0x490 [lquota]
-[2021-06-22T08:56:09-07:00] [1031942.112451]  [] qsd_reint_index+0x5c8/0x15d0 [lquota]
-[2021-06-22T08:56:09-07:00] [1031942.119228]  [] qsd_reint_main+0x902/0xe90 [lquota]
-[2021-06-22T08:56:09-07:00] [1031942.125834]  [] ? qsd_reconciliation+0xaf0/0xaf0 [lquota]
-[2021-06-22T08:56:09-07:00] [1031942.132955]  [] kthread+0xd1/0xe0
-[2021-06-22T08:56:09-07:00] [1031942.137996]  [] ? insert_kthread_work+0x40/0x40
-[2021-06-22T08:56:09-07:00] [1031942.144245]  [] ret_from_fork_nospec_begin+0x7/0x21
-[2021-06-22T08:56:09-07:00] [1031942.150845]  [] ? insert_kthread_work+0x40/0x40
-
---- Comment (hongchao.zhang, Tue, 22 Jun 2021 15:14:46 +0000) ---
-Hi Stephane,
-
-Sorry!
-
-Yes, the error -EINPROGRESS(-115) can be caused by the in QSD because the QSD is not in sync with QMT.
-
-At OSS hosting OST0135, is there a process with name "qsd_rein_2.oak-OST0135”? this should be the kernel thread
-
-to re-integrate with QMT, "cat /proc//stack" could dump the stack to show where it was stuck?
-
-Thanks!
-
---- Comment (sthiell, Fri, 18 Jun 2021 04:17:59 +0000) ---
-Hongchao,
-
-Are you sure the -115 comes from the QMT?  For example in quota/qsd_handler.c function qsd_ready() returns -115 when reintegration is still in progress:
-
- 111         /* In most case, reintegration must have been triggered (when enable
- 112          * quota or on OST start), however, in rare race condition (enabling
- 113          * quota when starting OSTs), we might miss triggering reintegration
- 114          * for some qqi.
- 115          *
- 116          * If the previous reintegration failed for some reason, we'll
- 117          * re-trigger it here as well. */
- 118         if (!qqi->qqi_glb_uptodate || !qqi->qqi_slv_uptodate) {
- 119                 read_unlock(&qsd->qsd_lock);
- 120                 LQUOTA_DEBUG(lqe, "not up-to-date, dropping request and "
- 121                              "kicking off reintegration");
- 122                 qsd_start_reint_thread(qqi);
- 123                 RETURN(-EINPROGRESS);
- 124         }
-
-which generated:
-
-00040000:04000000:46.0:1623797919.334316:0:107324:0:(qsd_handler.c:121:qsd_ready()) $$$ not up-to-date, dropping request and kicking off reintegration qsd:oak-OST0135 qtype:grp id:8663 enforced:1 granted: 119761748 pending:0 waiting:12 req:0 usage: 119769696 qunit:0 qtune:0 edquot:0 default:no
-
---- Comment (sthiell, Fri, 18 Jun 2021 01:31:27 +0000) ---
+--- Comment (sthiell, Thu, 24 Jun 2021 16:02:21 +0000) ---
 Hi Hongchao,
 
-Thanks! OK. I've tried, but I don't think I was able to capture the error. I'm not sure why, I don't see any error -115 on the QMT, nor even mention of OST0135 itself. I used +quota and +trace debug options on MDT0 and create a file on OST index 309 (OST0135) and started a dd to write data to it. I also used lfs quota -v during that time.  I can see many other OSTs being queried like:
+Ah, that's interesting indeed! I can't find OST0135 in /proc/fs/lustre/mdt/oak-MDT0000/exports/10.0.2.104@o2ib5/export (NID of OSS for this OST is 10.0.2.104@o2ib5). Attaching the output as  oak-MDT0000-oak-io6-s2-export.txt 
 
-lookup slave index file for oak-MDT0000-lwp-OST006b_UUID
+This filesystem has 6 MDTs, index 0 to 5. We can see that for the other MDTs, the OST is connected:
 
-but I can't find OST0135...
+# clush -w @mds 'grep -H OST0135 /proc/fs/lustre/mdt/oak-MDT*/exports/10.0.2.104@o2ib5/export'
+oak-md1-s2: /proc/fs/lustre/mdt/oak-MDT0003/exports/10.0.2.104@o2ib5/export:oak-MDT0003-lwp-OST0135_UUID:
+oak-md1-s1: /proc/fs/lustre/mdt/oak-MDT0001/exports/10.0.2.104@o2ib5/export:oak-MDT0001-lwp-OST0135_UUID:
+oak-md1-s1: /proc/fs/lustre/mdt/oak-MDT0002/exports/10.0.2.104@o2ib5/export:oak-MDT0002-lwp-OST0135_UUID:
+oak-md2-s2: /proc/fs/lustre/mdt/oak-MDT0005/exports/10.0.2.104@o2ib5/export:oak-MDT0005-lwp-OST0135_UUID:
+oak-md2-s1: /proc/fs/lustre/mdt/oak-MDT0004/exports/10.0.2.104@o2ib5/export:oak-MDT0004-lwp-OST0135_UUID:
 
-Just in case, I'm attaching the logs as oak-md1-s2-dk+quota+trace.log.gz.
+For example, that is the export with MDT0001:
 
---- Comment (hongchao.zhang, Thu, 17 Jun 2021 04:33:57 +0000) ---
-Hi,
+oak-MDT0001-lwp-OST0135_UUID:
+    name: oak-MDT0001
+    client: 10.0.2.104@o2ib5
+    connect_flags: [ version, adaptive_timeouts, lru_resize, fid_is_enabled, full20, lvb_type, lightweight_conn, lfsck, bulk_mbits ]
+    connect_data:
+       flags: 0x2041401043000020
+       instance: 47
+       target_version: 2.12.6.0
+    export_flags: [  ]
 
-Could you please collect the debug log at MDT0000? the QMT device is resided at MDT0000, which handles the quota requests
+Is there something more we could do to help troubleshoot this, without having to restart the OST for example, perhaps there is a way to reset the LWP between MDT0000 and OST0135 somehow? Thanks again for taking the time to look at this!
 
-from MDTs & OSTs, and the error -115 was returned by QMT.
+--- Comment (sthiell, Thu, 24 Jun 2021 16:23:05 +0000) ---
+Also, the osp between MDT0000 and OST0135 seems initialized, unlike the LWP:
+
+[root@oak-md1-s2 ~]# cat /sys/fs/lustre/osp/oak-OST0135-osc-MDT0000/active 
+1
+[root@oak-md1-s2 ~]# cat /sys/fs/lustre/osp/oak-OST0135-osc-MDT0000/uuid 
+oak-MDT0000-mdtlov_UUID
+
+It seems like this could be a consequence of a config llog problem we have been having that I reported in LU-14695.
+
+--- Comment (hongchao.zhang, Fri, 25 Jun 2021 15:17:25 +0000) ---
+I have looked the code lines related to LWP, but can't find the way to reconnect forcibly yet, sorry!
+
+Does the dmesg log at OST0135 have any logs related to the reconnection? normally, there will be logs if the connection is lost.
 
 Thanks!
 
---- Comment (pjones, Wed, 16 Jun 2021 17:33:54 +0000) ---
-Hongchao
+--- Comment (sergey, Wed, 23 Nov 2022 15:50:15 +0000) ---
+If you had pool quotas here, this looks similar with LU-16339.
 
-Could you please advise
-
-Thanks
-
-Peter
+--- Comment (hongchao.zhang, Wed, 2 Dec 2026 13:51:38 +0000) ---
+Closing as Fixed by LU-16339 (qmt bug that can hang clients in cl_sync_io_wait, fixed 2026-11-11), which was already suspected to be the same problem. Reopen with new logs if it is seen again.

@@ -1,0 +1,69 @@
+Key:        LU-21385
+Summary:    e2fsck -n clears s_errno in the journal superblock and writes it
+Link:       https://jira.whamcloud.com/browse/LU-21385
+Type:       Bug
+Priority:   Minor
+Status:     Open
+Resolution: Unresolved
+Assignee:   Alexander Zarochentsev
+Reporter:   Alexander Zarochentsev
+Created:    Tue, 1 Dec 2026 21:07:10 +0000
+Updated:    Tue, 1 Dec 2026 21:52:52 +0000
+Labels:     e2fsprogs
+
+--- Description ---
+e2fsck -n can report "FILE SYSTEM WAS MODIFIED" and really writes to an external journal device.
+
+In e2fsck_check_ext3_journal() (e2fsck/journal.c):
+
+if (!ext2fs_has_feature_journal_needs_recovery(sb) &&
+    journal->j_superblock->s_errno) {
+	ctx->fs->super->s_state |= EXT2_ERROR_FS;
+	ext2fs_mark_super_dirty(ctx->fs);
+	journal->j_superblock->s_errno = 0;
+	e2fsck_journal_sb_csum_set(journal, journal->j_superblock);
+	mark_buffer_dirty(journal->j_sb_buffer);
+}
+
+There is no prompt and no E2F_OPT_READONLY check:
+
+	ext2fs_mark_super_dirty() sets EXT2_FLAG_CHANGED, so e2fsck prints "FILE SYSTEM WAS MODIFIED".
+
+	The external journal is opened with IO_FLAG_RW even with -n, so releasing the dirty journal superblock writes it with s_errno cleared. Only s_errno changes; s_start and s_sequence are kept, so committed transactions are not lost.
+
+	At exit, ext2fs_close2() tries to flush the dirty superblock and group descriptors through the read-only device: "Error writing block 1 (Bad file descriptor). Ignore error? no". Without upstream commit 09ce957be71b ("libext2fs: fix deadlocks when writing back the unix_io cache fails") that write-back error then deadlocks in flush_cached_blocks() and e2fsck hangs.
+
+The kernel sets s_errno when it aborts the journal (jbd2_journal_abort() -> jbd2_journal_update_sb_errno()), e.g. after an I/O error with errors=panic, so a read-only check after such a crash erases the journal error. With a backup superblock (-b), whose needs_recovery flag is usually clear, this path is taken even when the journal still has data.
+
+Reproducer: external journal with s_errno = -5, then e2fsck -fn -j  : prints "FILE SYSTEM WAS MODIFIED", the journal file changes, then "Error writing block 1 (Bad file descriptor)" and a hang in ext2fs_close2().
+
+Fix: with -n, only flag the error in memory, and open an external journal read-only. New test j_ext_journal_errno.
+
+--- Comment (gerrit, Tue, 1 Dec 2026 21:07:32 +0000) ---
+"Alexander Zarochentsev " uploaded a new patch: https://review.whamcloud.com/c/tools/e2fsprogs/+/71931
+
+Subject: LU-21385 e2fsck: do not modify the journal with -n
+
+Project: tools/e2fsprogs
+
+Branch: master-lustre
+
+Current Patch Set: 1
+
+Commit: e9c0735dad44dcfec64a4a389002040b981a22e2
+
+--- Comment (gerrit, Tue, 1 Dec 2026 21:20:05 +0000) ---
+"Alexander Zarochentsev " uploaded a new patch: https://review.whamcloud.com/c/tools/e2fsprogs/+/71932
+
+Subject: LU-21385 libext2fs: fix unix_io cache write-back deadlocks
+
+Project: tools/e2fsprogs
+
+Branch: master-lustre
+
+Current Patch Set: 1
+
+Commit: 97c5081c9a0b81f123f2a233a9aee15fc73cd8f3
+
+--- Comment (zam, Tue, 1 Dec 2026 21:52:52 +0000) ---
+I have to port "libext2fs: fix unix_io cache write-back deadlocks" to get e2fsck tests pass.

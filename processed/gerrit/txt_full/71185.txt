@@ -7,71 +7,68 @@ Branch:     master
 Status:     NEW
 Owner:      Shriram Pore
 Created:    2026-11-19 12:32:31.000000000
-Updated:    2026-11-30 06:56:57.000000000
-Patch Set:  7
-Insertions: +1029
+Updated:    2026-12-02 13:16:35.000000000
+Patch Set:  8
+Insertions: +1036
 Deletions:  -6
-Comments:   46 (0 unresolved)
-Hashtags:   pw_shepherd
+Comments:   51 (0 unresolved)
 
 --- Labels ---
-  Code-Review: (no votes)
-  Verified: Maloo: +1; jenkins: +1
+  Code-Review: patrick bot: -1
+  Verified: jenkins: +1
 
 --- Reviewers ---
-  CC: Gerrit AI review for Lustre, patrick bot
-  REVIEWER: Andreas Dilger, Mikhail Pershin, Alex Zhuravlev, Keguang Xu
+  CC: Gerrit AI review for Lustre
+  REVIEWER: Andreas Dilger, Mikhail Pershin, Alex Zhuravlev, Keguang Xu, patrick bot
 
 --- Commit Message ---
 LU-21253 ofd: skip forced commit for DIO overwrite
 
 `ofd_commitrw_write()` forces a journal commit for every write whose
 pages lack OBD_BRW_ASYNC, so each O_DIRECT write waits for a jbd2
-commit even when it only overwrites blocks that are already
-allocated, written and committed.
+commit even when it only overwrites committed blocks.
 
-Add `obdfilter.*.dio_overwrite_nosync` (default 0).  When set, such
-a write skips the commit if osd-ldiskfs reports th_overwrite, the
-object has no uncommitted replayable change (ofo_dirty_transno, set
-after write, punch, fallocate and truncate), no attribute had to be
-set for the write, and the request is neither retried nor replayed
-and the target is not in recovery.  The write is made a local
-transaction, so the client keeps no request to replay from pages it
-has returned to the application, and the object version is advanced
-with the new `tgt_obj_version_bump()` so data_version still changes.
-If the OST crashes before the next commit, the timestamps of such a
-write and its object version can fall back to older values although
-the data is new, so the tunable must not be enabled on a file system
-that uses HSM.  With this patch alone the timestamps can roll back
-after an OST crash when the tunable is enabled; the following patch
-keeps the commit for a write that changes a timestamp.
-The client sends no OST_SYNC after an O_DIRECT write, also with
-O_SYNC (`ll_direct_IO()` returns -EIOCBQUEUED, so
-`vvp_io_write_start()` skips `generic_write_sync()`), so
-O_DIRECT|O_SYNC writes get fdatasync semantics in this mode;
-fsync() still commits.  With the tunable at 0 (the default) the
-write path is unchanged apart from the in-memory ofo_dirty_transno
-bookkeeping.
+Add `obdfilter.*.dio_overwrite_nosync` (default 0).  When set, such a
+write that is neither retried nor replayed, outside recovery, keeps
+th_sync and sets th_may_skip_sync: its version update need not be
+committed, so the OSD drops the commit if the transaction is
+otherwise empty.  The write is made local right after its
+transaction started, as the client cannot replay a write whose
+pages it has returned, so it gets no transno and no last_rcvd
+update whether the commit is kept or not.  The new
+`tgt_obj_version_bump()` gives the object a new version so that
+data_version still changes.  OFD withdraws the bit from a failed
+write and from one whose version cannot be bumped, which then also
+takes a transno.
 
-`tgt_obj_version_bump()` takes the version from lut_last_transno, so
-no later transno can reuse it: after every restart
-`tgt_boot_epoch_update()` moves lut_last_transno past the epoch of
-every transno restored from disk, which includes the boot epoch
-start and the last committed transno, before any new transno is
-assigned.  A version above both the boot epoch and the epoch of the
-last committed transno keeps its commit; the first such forced write
-commits a transno in the new epoch and re-enables the skip.  A
-refused bump consumes no transno.
+Such a write sets the timestamps only if one advances, and then keeps
+the commit, as the OSD sees the change.  OST timestamps are whole
+seconds from the client, so this is normally the first write to an
+object in a second; an older mtime or ctime from a client whose clock
+lags is not stored.  As a write does, a setattr now records the atime
+it stores, so a later write with the same timestamps does not set
+them.  O_SYNC writes, also buffered ones sent as direct I/O by hybrid
+I/O, keep their semantics for data, size and timestamps without a
+protocol change, and fsync() still commits.  Only the object version
+can roll back in an OST crash; a later patch keeps the commit after a
+data version read.  Do not enable it with HSM.
 
-The dirty mark of a write or fallocate is set at the end of the
-request, also when a restarted pass failed or the write failed after
-a nosync decision.  A request without transno marks the object dirty
-until a later transno commits, as its handle may commit after the
-last assigned transno.  A newly cached object starts the same way.
+`tgt_obj_version_bump()` takes the version from lut_last_transno.  No
+later transno can reuse it: after every restart
+`tgt_boot_epoch_update()` moves lut_last_transno past the epochs of
+the boot epoch start and of the last committed transno.  A version in
+an epoch above both keeps the commit (the version epoch check).  For
+the same reason a write in recovery keeps the commit: the version
+bump is valid only after the boot epoch update.
 
-Add `dio_overwrite_nosync_count` and `dio_overwrite_sync_count`, and
-the obdfilter.dio_overwrite_nosync(4) man page.
-Add sanity 398w, 398x and replay-ost-single 14.
+An earlier version of this series, on a VM with loop devices
+(indicative only), gave about 1.7-2.4x the IOPS of 4KiB O_DIRECT
+overwrites with the tunable set and 1.1-1.2x at 1MiB, and with 0
+matched the base within noise.
+
+Add `dio_overwrite_sync_count` for the writes that keep the commit
+before the OSD check, man pages, sanity 398w, 398x and
+replay-ost-single 14.
 
 Test-Parameters: testlist=sanity env=ONLY="398w 398x"
 Test-Parameters: testlist=replay-ost-single env=ONLY=14
@@ -1327,3 +1324,199 @@ Patch Set 7:
 Patch Set 7:
 
 (1 comment)
+
+--- Message (Shriram Pore, 2026-12-01 23:48:05.000000000) ---
+Uploaded patch set 8.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-01 23:56:19.000000000) ---
+Patch Set 8:
+
+Looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-01 23:57:28.000000000) ---
+Patch Set 8:
+
+(2 comments)
+
+2 code warning(s).
+If you believe the warnings are incorrect, please leave a comment with your explanations as a reply to the warning.
+
+--- Message (Shriram Pore, 2026-12-02 00:20:39.000000000) ---
+Patch Set 8:
+
+(2 comments)
+
+--- Message (jenkins, 2026-12-02 02:14:33.000000000) ---
+Patch Set 8: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/138398/ : SUCCESS
+
+--- Message (Maloo, 2026-12-02 02:16:08.000000000) ---
+Patch Set 8:
+
+#### The following sessions will be run for Build 138398 (patch #8):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=138398&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=138398#redirect
+
+--- Message (Maloo, 2026-12-02 12:05:42.000000000) ---
+Patch Set 8:
+
+Failed enforced test review-dne-selinux-ssk-part-1 on RHEL 8.10 / x86_64 uploaded by Trevis Autotest 2 from trevis-153vm231: https://testing.whamcloud.com/test_sessions/f515e226-be45-4e8d-b0d4-a139e18d8151 ran 3 tests.  1 tests failed: sanity.
+%% THIS TEST SESSION CRASHED %%
+
+--- Message (Maloo, 2026-12-02 12:08:39.000000000) ---
+Patch Set 8:
+
+Failed enforced test review-dne-part-1 on RHEL 10.2 / x86_64 uploaded by Onyx Autotest 2 from onyx-158vm5: https://testing.whamcloud.com/test_sessions/61741a0b-156d-4e07-8728-72ad7311f720 ran 3 tests.  1 tests failed: sanity.
+%% THIS TEST SESSION CRASHED %%
+
+--- Message (patrick bot, 2026-12-02 12:30:34.000000000) ---
+Patch Set 8: Code-Review-1
+
+(1 comment)
+
+--- Message (patrick bot, 2026-12-02 12:41:21.000000000) ---
+Hashtag removed: pw_shepherd
+
+--- Message (Maloo, 2026-12-02 12:53:13.000000000) ---
+Patch Set 8:
+
+Failed enforced test review-ldiskfs on RHEL 8.10 / x86_64 uploaded by Onyx Autotest 2 from onyx-155vm230: https://testing.whamcloud.com/test_sessions/8eb235ce-67c6-467d-a2b4-207eca877fa3 ran 7 tests.  1 tests failed: sanity.
+%% THIS TEST SESSION CRASHED %%
+
+--- Message (Maloo, 2026-12-02 12:54:45.000000000) ---
+Patch Set 8:
+
+Failed enforced test review-ldiskfs on RHEL 8.10 / x86_64, RHEL 9.8 / x86_64 uploaded by Trevis Autotest 2 from trevis-152vm22: https://testing.whamcloud.com/test_sessions/1c977145-2696-4a4f-a11c-45de81d48df4 ran 7 tests.  1 tests failed: sanity.
+%% THIS TEST SESSION CRASHED %%
+
+--- Message (Maloo, 2026-12-02 12:57:50.000000000) ---
+Patch Set 8:
+
+Failed enforced test review-ldiskfs on RHEL 8.10 / x86_64, RHEL 10.2 / x86_64 uploaded by Trevis Autotest 2 from trevis-155vm9: https://testing.whamcloud.com/test_sessions/4383d291-b80c-45ca-ae66-3cb74a9f6768 ran 7 tests.  1 tests failed: sanity.
+%% THIS TEST SESSION CRASHED %%
+
+--- Message (Maloo, 2026-12-02 13:16:35.000000000) ---
+Patch Set 8:
+
+Failed enforced test review-dne-part-2 on RHEL 9.7 / x86_64 uploaded by Onyx Autotest 2 from onyx-156vm270: https://testing.whamcloud.com/test_sessions/c1fbb0f8-f0ec-4651-a08e-fc53214ed6f5 ran 13 tests.  1 tests failed: sanityn.
+%% THIS TEST SESSION CRASHED %%

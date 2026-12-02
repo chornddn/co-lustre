@@ -1,0 +1,50 @@
+Key:        LU-21376
+Summary:    o2iblnd: kiblnd_fmr_pool_map() uses an FMR pool as FastReg after a map failure
+Link:       https://jira.whamcloud.com/browse/LU-21376
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Chris Horn
+Created:    Mon, 30 Nov 2026 21:16:00 +0000
+Updated:    Mon, 30 Nov 2026 21:59:02 +0000
+Links:      Related: is related to  LU-19179
+
+--- Description ---
+When ib_fmr_pool_map_phys() fails, kiblnd_fmr_pool_map() continues at the no_fmr label without fps_lock. The code then uses the FMR pool as a FastReg pool.
+
+This failure path has 3 errors:
+
+	fpo->fmr and fpo->fast_reg are in one union. On an FMR pool, list_empty(&fpo->fast_reg.fpo_pool_list) reads the ib_fmr_pool pointer as the list head, and gets false. The code then does list_del() on data in the ib_fmr_pool, and uses that data as a kib_fast_reg_descriptor.
+
+	Both exits after the label call spin_unlock(&fps->fps_lock), but the thread does not hold the lock.
+
+	fpo_map_count keeps the reference that the loop took, so the pool never becomes idle.
+
+ib_fmr_pool_map_phys() returns -EAGAIN when the pool has no free FMR. Thus a node under load can corrupt memory or oops.
+
+Cause
+
+Commit 448e123218 ("LU-19179 o2iblnd: remove pre 5.0 kernel support") changed the FMR if/else into goto no_fmr. Before that change, an FMR failure went to a shared tail. That tail took fps_lock again, decremented fpo_map_count, returned the error if it was not -EAGAIN, and tried again if fps_version changed. The change removed that tail from the FMR path. The first tag with the bug is 2.17.53.
+
+Scope
+
+Only builds with HAVE_OFED_FMR_POOL_API compile this path. Linux 5.8 removed the FMR pool API. The pool must also be an FMR pool (fpo_is_fmr), which in practice means an mlx4-class HCA. Builds without the FMR pool API do not have the bug.
+
+Fix
+
+On an FMR map failure, take fps_lock, decrement fpo_map_count, and return the error if it is not -EAGAIN. On -EAGAIN, go to again if fps_version changed. Otherwise, go to the next pool. This sequence is the same as before LU-19179.
+
+--- Comment (gerrit, Mon, 30 Nov 2026 21:59:02 +0000) ---
+"Chris Horn " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71856
+
+Subject: LU-21376 o2iblnd: relock fps_lock after an FMR map failure
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 88eef0d58a5b53ea7dccf4ef376d8bbca42f9f9a

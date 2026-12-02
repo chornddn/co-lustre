@@ -1,0 +1,61 @@
+Key:        LU-21394
+Summary:    quota: lfs reset of one ID zeroes granted of its LQA
+Link:       https://jira.whamcloud.com/browse/LU-21394
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Sergey Cheremencev
+Reporter:   Sergey Cheremencev
+Created:    Wed, 2 Dec 2026 12:44:41 +0000
+Updated:    Wed, 2 Dec 2026 12:44:41 +0000
+
+--- Description ---
+lfs setquota -u  --reset on an id inside an LQA range resets the LQA's granted to 0, not only that id's share. Usage by the other ids in the LQA is lost from the count, so they can write past the LQA hard limit.                                 
+
+                                                                                                                                                                                                                                                         
+
+qmt_reset_qid() sets lqe_is_reset on the id's global lqe and clears its grants on the master and the slaves. While lfs_reset_quota() waits for the slaves, each quota request for the id goes to the lqe_is_reset branch of qmt_dqacq0(), where         
+
+qmt_rel_lqes(..., reset=true) sets granted = 0 on every lqe in the array. For global and pool lqes this is correct, since those are kept per id and the slave adds the id's usage back afterwards. An LQA has one lqe (QMT_LQA_QID) shared by all ids   
+
+ in its ranges, so this also wipes the other ids' grants, and only the reset id's usage is added back. Later, when the other ids give space back, the master can refuse with "Release too much!". The count stays wrong until the targets are remounted. 
+
+                                                                                                                                                                                                                                                         
+
+ Reproducer (no nodemap needed):                  
+
+[root@vm4 tests]# lctl lqa new --fsname lustre --name "lqa1"
+[root@vm4 tests]# lctl lqa add --fsname lustre --name "lqa1" 1000-2000
+add range of quota IDs to the named LQA
+usage: lqa add --fsname FSNAME --name LQANAME --range ID_RANGE
+
+[root@vm4 tests]# lctl lqa add --fsname lustre --name "lqa1" --range 1000-2000
+[root@vm4 tests]# lfs setquota -U -B100M /mnt/lustre
+[root@vm4 tests]# lfs setquota -U --lqa lqa1 -B50M /mnt/lustre
+[root@vm4 tests]# chmod 777 /mnt/lustre
+[root@vm4 tests]# ./runas -u quota_usr dd if=/dev/urandom of=/mnt/lustre/f1 bs=1M count=20
+running as uid/gid/euid/egid 1000/1000/1000/1000, groups: 1000
+ [dd] [if=/dev/urandom] [of=/mnt/lustre/f1] [bs=1M] [count=20]
+20+0 records in
+20+0 records out
+20971520 bytes (21 MB, 20 MiB) copied, 0.866593 s, 24.2 MB/s
+[root@vm4 tests]# ./runas -u quota_2usr dd if=/dev/urandom of=/mnt/lustre/f2 bs=1M count=20
+running as uid/gid/euid/egid 1001/1001/1001/1001, groups: 1001
+ [dd] [if=/dev/urandom] [of=/mnt/lustre/f2] [bs=1M] [count=20]
+20+0 records in
+20+0 records out
+20971520 bytes (21 MB, 20 MiB) copied, 0.85599 s, 24.5 MB/s
+[root@vm4 tests]# lfs quota -U --lqa lqa1 -h
+Disk usr quotas for LQA:lqa1
+      Filesystem    used   bquota  blimit  bgrace   files   iquota  ilimit  igrace
+     /mnt/lustre     53M*      0k     50M       -       0*       0       0       -
+[root@vm4 tests]# lfs setquota --reset -u quota_usr /mnt/lustre
+[root@vm4 tests]# lfs quota -U --lqa lqa1 -h
+Disk usr quotas for LQA:lqa1
+      Filesystem    used   bquota  blimit  bgrace   files   iquota  ilimit  igrace
+     /mnt/lustre      0k       0k     50M       -       0        0       0       -           
+
+ Expected: the LQA's granted goes down only by the reset id's share, and its hard limit is unchanged.                                                                         
+
+ Possible fix: don't zero LQA lqes in qmt_rel_lqes() on reset. Instead, subtract the id's old lqe_granted from each LQA lqe that contains the id in qmt_reset_qid(), before it is cleared.

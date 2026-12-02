@@ -1,0 +1,135 @@
+Key:        LU-21372
+Summary:    WBC: reserve space and inodes for files cached by WBC
+Link:       https://jira.whamcloud.com/browse/LU-21372
+Type:       New Feature
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Di Wang
+Reporter:   Di Wang
+Created:    Mon, 30 Nov 2026 18:07:37 +0000
+Updated:    Mon, 30 Nov 2026 21:02:29 +0000
+Links:      Related: is related to  LU-13047
+
+--- Description ---
+WBC creates files in the client cache (MemFS) and keeps their data there. It sends them to the servers only when it flushes them, long after the application was told that the create or write succeeded. Nothing is reserved on the servers in the meantime:
+
+	Data: cached pages hold no grant. If the OSTs (or the MDT, for Data-on-MDT) fill up before the flush, the commit fails with -ENOSPC or -EDQUOT after write() has returned. wbc_commit_data_lustre() then drops the pages, and the data is lost.
+
+	Inodes: a file created in the cache holds no inode on its MDT. If the MDT runs out of inodes before the flush, the flush create fails with -ENOSPC. The mdt_iavail_low check only looks at statfs and reserves nothing.
+
+Design:
+
+Data grant. A MemFS page is a dirty page with no OSC yet, because the file has no layout until it is committed. So WBC checks grant in two places:
+
+	an admission reservation when the page enters MemFS, which decides whether the data may be cached;
+
+	the normal per-OST charge in osc_enter_cache() at commit, once the layout is known.
+
+The reservation uses the two grant parameters each target reports at connect (OBD_CONNECT_GRANT_PARAM):
+
+	chunk = 1 : the target's allocation unit, which is the filesystem block size (ZFS: the recordsize), and at least one page. Grant is charged in whole chunks.
+
+	tax = ocd_grant_tax_kb : the worst-case metadata cost of adding one extent to an object (ldiskfs: 6 blocks; ZFS: osd_blk_insert_cost()). The OSC charges it once per osc_extent.
+
+	DoM or OST page. The file uses the default layout of its WBC root to decide. If that layout starts with a Data-on-MDT component, pages below its end are DoM pages and the rest are OST pages. The file counts the two kinds separately, along with the grant it holds for each.
+
+	Size. For each kind, the file needs round_up(pages * PAGE_SIZE, chunk) + tax, which assumes one contiguous extent.
+	
+		OST pages: chunk and tax are the largest over all active OSTs (asked for once, through LOV), so the chunk and tax used are never smaller than any one OST's.
+
+		DoM pages: chunk and tax come from the MDC of the file's MDT.
+
+	
+	
+
+	Reserve the increment. A new page asks only for the difference between that size and what the file already holds. That's 0 for a page in a chunk already paid for, one chunk for a page that starts a new chunk, and the tax on the file's first page.
+	
+		OST increments: LOV tries the OSCs round-robin and takes the whole increment from the first OSC whose cl_avail_grant covers it, moving the bytes into a new per-OSC cl_wbc_grant. Increments land on different OSCs, so a file's reservation spreads over them, and only the total counts.
+
+		DoM increments: these come from the MDC of the file's MDT.
+
+	
+	
+
+	No grant. If no OSC (or the MDC) can cover an increment, the page isn't cached. memfs_write_begin() commits the file into Lustre during write(), and the normal OSC path applies: wait for grant, write synchronously, or return ENOSPC.
+
+	Release. Truncate, unlink, eviction, or data moving to PCC give back what the file no longer needs. Releases are taken from the OSCs that hold the most cl_wbc_grant.
+
+	Commit. First create the layout. Then release all of the file's reservation, and only then call cl_io_commit_async(), which charges each page on its real OSC in osc_enter_cache(), counting the real extents. Releasing first means the real OSC usually finds the grant. If it doesn't, the pages are written synchronously.
+
+	What's guaranteed, and what's an estimate. The reservation guarantees that the OSTs as a whole had room for the cached data. It doesn't guarantee that the OSTs the MDT later picks have room. It is also an estimate, because the real charge can be larger:
+	
+		a sparse file has several extents, and pays the tax for each;
+
+		a striped file has at least one extent per stripe object;
+
+		an extent longer than ocd_grant_max_blks is split, and each part pays the tax;
+
+		the DoM split comes from the root's default layout, not the file's final one;
+
+		an OST eviction drops the grant WBC held there (counted in wbc_grant_lost_bytes).
+
+The charge at commit covers all of these. Fixing the layout at the first write would remove the gap, but it costs a synchronous MDT create per file, which defeats WBC.
+
+	
+	
+
+	No protocol change for data grant. The OSC counts cl_wbc_grant as held grant in o_grant and adds it to o_undirty, so the OST keeps giving grant for normal writes. It asks for the grant again on reconnect, and sets it to 0 on eviction.
+
+Inode grant. The MDT grants inodes the way the OST grants space. This is separate from data grant, with its own protocol.
+
+	Server: tgt_igrant_* in tgt_grant.c, with per-export ted_igrant and a total tgd_tot_igranted. Inodes left = os_ffree − tgd_tot_igranted − 0.1%.
+	
+		A create flagged MDS_WBC_IGRANT is charged to the client's grant.
+
+		Any other create may only use inodes no client holds. While nobody holds inode grant, creates behave as today.
+
+		Replays and resends are not charged again, and a failed create gives its inode back.
+
+	
+	
+
+	Client: a create in the cache reserves one inode on the child's MDT, and its flush create uses it.
+	
+		More grant comes in create replies (cr_igrant_want/mbo_igrant), or from MDS_GET_INFO KEY_IGRANT_GET when the grant runs out. Only one such request per MDC is in flight at a time, and it asks for a total held, so a resend can't lose grant.
+
+		With no inode available, the create goes to the MDT at once.
+
+		Unlinking a file that was never flushed gives its inode back. Disabling WBC returns the unused grant.
+
+	
+	
+
+	Lifetime: grant lives in the export only. Disconnect or eviction drops it. After a restart, clients report what they hold in ocd_igrant.
+
+	Compatibility: all of this is behind OBD_CONNECT2_WBC_IGRANT. Without it, mdt_iavail_low stays. On ZFS the grant is best effort, because os_ffree is an estimate there.
+
+--- Comment (JIRAUSER24000, Mon, 30 Nov 2026 18:08:47 +0000) ---
+qian_wc adilger Please comment. Thanks.
+
+--- Comment (gerrit, Mon, 30 Nov 2026 21:02:29 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71847
+
+Subject: LU-21372 wbc: reserve grant for data cached in MemFS
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 473595176ddde408ff69a1f2f936e0eb8d43b507
+
+--- Comment (gerrit, Mon, 30 Nov 2026 21:02:29 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71848
+
+Subject: LU-21372 wbc: grant MDT inodes for files created in the cache
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 1661a003d19527d8cef34c2fd986a8194534d566

@@ -1,0 +1,119 @@
+Key:        LU-21373
+Summary:    WBC: keep files cached by WBC within quota
+Link:       https://jira.whamcloud.com/browse/LU-21373
+Type:       New Feature
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Di Wang
+Reporter:   Di Wang
+Created:    Mon, 30 Nov 2026 18:32:35 +0000
+Updated:    Tue, 1 Dec 2026 21:36:47 +0000
+Links:      Related: is related to  LU-13047
+
+--- Description ---
+The servers enforce quota on a file cached by WBC only when it is flushed, long after the application was told that its create or write succeeded:
+
+	Inode quota: the MDT checks the owner's inode quota only when the flush create arrives. A user over the limit can keep creating files in the cache, and the flush then fails with -EDQUOT.
+
+	Block quota: cached data reaches the OSTs (or the MDT, for DoM) only at commit. A user over the limit can keep writing into MemFS, and the commit fails with -EDQUOT.
+
+	Flush errors:
+	
+		A flush that failed with -EDQUOT or -ENOSPC was treated as final: the file was marked WBC_STATE_FL_ERROR and never written back again, but never dropped either, so it stayed pinned until unmount.
+
+		memfs_fsync() overwrote the flush error, so fsync() returned 0 for a file that never reached the MDT.
+
+		The lockless create callback parsed the reply of a failed create, and that parsing error replaced the server's -EDQUOT.
+
+	
+	
+
+	Capabilities: a flush create carries the capabilities of the thread that flushes. When a root thread flushes another user's file, CAP_SYS_RESOURCE makes the MDT skip the owner's quota.
+
+Design:
+
+Quota can't be reserved like grant: the client doesn't know the limits, and they are shared by all clients. So WBC needs no new quota request or release, and there's no server change. It uses the hints the servers already give clients about IDs that are out of quota, and stops caching for a flagged ID, so the next write or create goes to the servers and gets -EDQUOT at once, as it would without WBC. A flush that still hits the limit is retried for a while, then reported and discarded, as Lustre does with a failed async write.
+
+	Block quota (data).  Before a page enters MemFS, WBC asks LOV, or the MDC for a DoM page, whether the file's uid, gid or project is flagged as out of quota (KEY_WBC_GRANT, op WBC_GRANT_QUOTA).
+	
+		Each OSC answers from its existing per-ID list, osc_quota_chkdq(). The servers set that list in BRW replies when an ID can't get more quota on that target.
+
+		LOV checks every OST, because the data can land on any of them: if one OST has flagged the ID, that's enough.
+
+		If an ID is flagged, the page isn't cached. The file is committed into Lustre during write(), whose I/O then gets -EDQUOT.
+
+		To fix: today the check runs inside the grant reservation, so it is skipped when the grant option is off, when a target hands out no grant, and for a page in a chunk the file already paid for. Without WBC the OSC checks every page whatever the grant. The check must move ahead of the grant code and run for every new page.
+
+	
+	
+
+	Inode quota (creates). The servers send clients no hint about inode quota, so WBC keeps its own: wbcs_qhint, an xarray keyed by ID with one bit per quota type.
+	
+		When a create gets -EDQUOT, at flush or on the MDT, its uid, gid and project are added. A later successful create of that ID clears them. ID 0 is never added, because root and "no project" have no limit, and creates with CAP_SYS_RESOURCE don't clear a flag.
+
+		A create in the cache whose owner's IDs are flagged isn't cached. It goes to the MDT at once and gets -EDQUOT, and the parent leaves the complete state, as when MemFS runs out of inodes.
+
+	
+	
+
+	Project ID.  A file created in the cache gets the project ID the MDT will give it: the parent's, if the parent has PROJINHERIT. Without it, these checks would test project 0.
+
+	Capabilities. The flush create of a file root doesn't own drops CAP_SYS_RESOURCE (wbc_flush_cap()), so it is limited as the owner's own create would be. Changes of owner or group aren't cached: memfs_setattr() sends them to the MDT at once as the caller, so the MDT checks quota as it would without WBC.
+
+	Flush errors.
+	
+		Proposed:
+		
+			A flush that gets -EDQUOT or -ENOSPC is recoverable: the file stays dirty and is retried at the next writeback, without a console error each time.
+
+			fsync() returns the error.
+
+			The lockless create callback keeps the server's error.
+
+		
+		
+
+		Further thoughts: the retry needs a limit. Today, if the owner never frees space or gets more quota, the file is retried forever: its MemFS pages, inode, grant and dentry stay held, and its WBC root can't be fully flushed. Without WBC, a failed async write is reported once and discarded. So:
+
+	
+	
+
+	a) Retry for a bounded time. Use a new wbc.conf tunable flush_error_timeout, defaulting to about one minute, a few writeback periods. That's long enough for a quota change or freed space.
+
+	b) Report the error. fsync() returns it already. Save it on the mapping too, so close() and syncfs() also return it, as for a failed async write in Lustre.
+
+	c) Then discard, through the eviction path (wbc_lock_evict_file()): drop the file's pages, release its data and inode grant, unpin its dentry, and count it in a new flush_discard stat with a console message naming the file and the error. For a file whose create never succeeded, the file disappears, as for a create lost to an eviction.
+
+	d) Don't wait when waiting can't help. Discard at once on unmount, and when another client revokes the WBC lock, so its access isn't held up by a flush that can't succeed.
+
+--- Comment (JIRAUSER24000, Mon, 30 Nov 2026 18:34:19 +0000) ---
+qian_wc adilger thoughts?
+
+--- Comment (gerrit, Mon, 30 Nov 2026 21:02:31 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71849
+
+Subject: LU-21373 wbc: keep files cached by WBC within quota
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: d7f5e225a209405470510cdf11a4bb1542ff69ae
+
+--- Comment (adilger, Tue, 1 Dec 2026 07:03:32 +0000) ---
+I'm not a big fan of this approach. It means that WBC clients could potentially have unlimited quota overflow on clients and then suffer data loss without any real way to notice it. 
+
+My preference would be for WBC clients to fetch the quota usage/limit for their ID at the start of write, and either track qunits like targets or per-ID grants to keep some estimate of how much space is available and how much more can be written.
+
+--- Comment (JIRAUSER24000, Tue, 1 Dec 2026 19:36:08 +0000) ---
+>I'm not a big fan of this approach. It means that WBC clients could potentially have unlimited quota overflow on clients and then suffer data loss without any real way to notice it.
+
+Thanks for the comment. Andreas. You are right. I was trying to match the design with existing quota code. Hmm, WBC may cache the dirty data much longer than OSC cache data,  so it does make sense for client to request quota in advance. Let me update the design. Thanks
+
+--- Comment (adilger, Tue, 1 Dec 2026 21:36:47 +0000) ---
+WBC may cache the dirty data much longer than OSC cache data
+
+There will still be time limits on how long WBC data can be cached on the client, I expect < 5s for metadata and <30s for data, to follow normal kernel behavior.  Ideally, once the inodes + layouts are created on the MDT for the files then the client would aggressively flush data to the OSTs (if not small DoM files already sent to the MDT with the initial inode creation).

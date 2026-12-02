@@ -1,0 +1,65 @@
+Key:        LU-21371
+Summary:    ll_get_link() dereferences a NULL dentry with vfstrace debugging
+Link:       https://jira.whamcloud.com/browse/LU-21371
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Di Wang
+Reporter:   Di Wang
+Created:    Mon, 30 Nov 2026 17:20:29 +0000
+Updated:    Mon, 30 Nov 2026 17:33:02 +0000
+
+--- Description ---
+During an RCU path walk the VFS calls ->get_link() with a NULL dentry. The callee must return -ECHILD so that the walk retries in ref-walk mode.
+
+ll_get_link() in lustre/llite/symlink.c checks for the NULL dentry, but only after its D_VFSTRACE debug message:
+
+CDEBUG(D_VFSTRACE, "VFS Op:name="DNAME", inode="DFID"(%p)\n", encode_fn_dentry(dentry), PFID(ll_inode2fid(inode)), inode);
+if (!dentry)
+	RETURN(ERR_PTR(-ECHILD));
+
+ 
+
+encode_fn_dentry(dentry) reads the dentry name. When vfstrace debugging is enabled and a symlink is followed in an RCU walk, this dereferences NULL and the node crashes.
+
+The CDEBUG moved above the check in commit 04add979f3be ("LU-18810 llite: apply filename encoding to llite/*").
+
+We hit this in sanity test_103a with vfstrace debugging enabled. setfacl called getxattr() on a path through a symlink, and the lookup crashed in ll_get_link(). That run used the WBC client cache, but the bug doesn't depend on WBC: any RCU-walk symlink lookup with vfstrace enabled reaches the same code.
+
+[ 1331.264974] Lustre: DEBUG MARKER: == sanity test 103a: acl test == 22:49:17 (1795992557)
+[ 1332.899524] Unable to handle kernel NULL pointer dereference at virtual address 0000000000000028
+[ 1332.902063] Internal error: Oops: 0000000096000004 [#1] SMP
+[ 1332.904211] CPU: 0 PID: 85761 Comm: setfacl Kdump: loaded Tainted: G           OE      ------  ---  5.14.0-611.55.1.el9_7_lustre #1
+[ 1332.905119] pc : ll_get_link+0x90/0x32c [lustre]
+[ 1332.905320] lr : ll_get_link+0x1e0/0x32c [lustre]
+[ 1332.908481] Call trace:
+[ 1332.908580]  ll_get_link+0x90/0x32c [lustre]
+[ 1332.908762]  pick_link+0x254/0x3d0
+[ 1332.908900]  step_into+0x1a4/0x340
+[ 1332.909037]  walk_component+0x70/0x1c0
+[ 1332.909185]  path_lookupat+0x7c/0x1bc
+[ 1332.909329]  filename_lookup+0x9c/0x1a0
+[ 1332.909535]  user_path_at_empty+0x50/0x7c
+[ 1332.909700]  path_getxattr+0x58/0xd4
+[ 1332.909847]  __arm64_sys_getxattr+0x24/0x2c
+[ 1332.910017]  invoke_syscall.constprop.0+0x7c/0xd0
+[ 1332.910218]  do_el0_svc+0x44/0xc0
+[ 1332.910354]  el0_svc+0x40/0x1d0
+
+ 
+
+The fault address 0x28 is a field offset from a NULL dentry. The faulting instruction, ll_get_link+0x90, comes before the NULL check.
+
+--- Comment (gerrit, Mon, 30 Nov 2026 17:33:02 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71829
+
+Subject: LU-21371 llite: check the dentry first in ll_get_link()
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 2dc0aa22b8f0deb01ebcb1ab80ab21ee0c566079

@@ -1,0 +1,124 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21386] lnetctl net show fails with -ENOMEM on a node with many NIs</title>
+                <link>https://jira.whamcloud.com/browse/LU-21386</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;&lt;tt&gt;lnetctl net show&lt;/tt&gt; fails with &lt;tt&gt;errno: -12 "Out of memory"&lt;/tt&gt; when a node has many NIs. The failure occurs on every call, not only under memory pressure. &lt;tt&gt;lnetctl export --backup&lt;/tt&gt; then returns 0 with no nets in the output.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Reproducer"&gt;&lt;/a&gt;Reproducer&lt;/h2&gt;
+
+&lt;p&gt;Import 2600 tcp nets on one interface, then dump them:&lt;/p&gt;
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;# lnetctl import &amp;lt; nets-2600.yaml
+# lctl get_param -n nis | grep -c @
+2601
+# lnetctl net show
+---
+show:
+-     net:
+      errno: -12
+      descr: ! "Out of memory"
+...
+# lnetctl export --backup | grep -c "net type:"
+0
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;On a rocky9 aarch64 VM with 4 KiB pages, 2501 NIs work and 2601 NIs fail. On x86_64 the limit is lower, about 635 NIs.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Rootcause"&gt;&lt;/a&gt;Root cause&lt;/h2&gt;
+
+&lt;p&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-20221" title="LNet: lnet_net_show_dump NULL pointer dereference during multi-skb netlink dumps" class="issue-link" data-issue-key="LU-20221"&gt;&lt;del&gt;LU-20221&lt;/del&gt;&lt;/a&gt; sets &lt;tt&gt;cb-&amp;gt;min_dump_alloc&lt;/tt&gt; in &lt;tt&gt;lnet_net_show_start()&lt;/tt&gt; to the size of the whole dump. That size is 6594 bytes for each NI, plus 3480 bytes for each LND type. &lt;a href="https://jira.whamcloud.com/browse/LU-20980" title="lnetctl net show dump size wraps u16 min_dump_alloc with 8+ NIs" class="issue-link" data-issue-key="LU-20980"&gt;&lt;del&gt;LU-20980&lt;/del&gt;&lt;/a&gt; clamps the value only where the field is a u16. On a kernel with a u32 field the clamp has no effect.&lt;/p&gt;
+
+&lt;p&gt;&lt;tt&gt;netlink_dump()&lt;/tt&gt; then calls &lt;tt&gt;alloc_skb()&lt;/tt&gt; with this size. An allocation above &lt;tt&gt;KMALLOC_MAX_SIZE&lt;/tt&gt; always fails. The kernel then returns &lt;tt&gt;-ENOBUFS&lt;/tt&gt;. &lt;tt&gt;KMALLOC_MAX_SIZE&lt;/tt&gt; is 4 MiB on x86_64 and 16 MiB on the rocky9 aarch64 kernel. libnl maps &lt;tt&gt;ENOBUFS&lt;/tt&gt; to &lt;tt&gt;NLE_NOMEM&lt;/tt&gt;, so lnetctl prints "Out of memory".&lt;/p&gt;
+
+&lt;p&gt;&lt;tt&gt;lnet_net_show_dump()&lt;/tt&gt; cannot continue a dump in a new skb. Thus the skb must hold all nets.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Samedefectinotherdumps"&gt;&lt;/a&gt;Same defect in other dumps&lt;/h2&gt;
+
+&lt;p&gt;Other LNet dumps put entries until the skb is full, but they do not resume correctly:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;tt&gt;lnet_cpt_of_nid_show_dump()&lt;/tt&gt;: &lt;tt&gt;lnetctl cpt-of-nid&lt;/tt&gt; with 600 NIDs returns 0 but prints 203 entries.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;lnet_route_show_dump()&lt;/tt&gt;, &lt;tt&gt;lnet_peer_dist_show_dump()&lt;/tt&gt; and &lt;tt&gt;lnet_fault_show_dump()&lt;/tt&gt; skip an entry that did not fit. They also do not keep the index of a partly sent dump.&lt;/li&gt;
+	&lt;li&gt;The LND &lt;tt&gt;lnd_nl_get()&lt;/tt&gt; callbacks ignore the result of &lt;tt&gt;nla_put()&lt;/tt&gt;, so a full skb can drop the LND tunables of an NI without an error.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h2&gt;&lt;a name="Proposedfix"&gt;&lt;/a&gt;Proposed fix&lt;/h2&gt;
+
+&lt;p&gt;Put each dump entry into the skb as complete messages. If an entry does not fit, remove it from the skb and return the skb length. The next &lt;tt&gt;&lt;del&gt;&amp;gt;dumpit()&lt;/tt&gt; call then puts the entry again. Then &lt;tt&gt;&lt;/del&gt;&amp;gt;start()&lt;/tt&gt; needs to size the skb only for the largest entry. The peer dump already works this way (&lt;a href="https://jira.whamcloud.com/browse/LU-20587" title="lnetctl peer show -v 2&amp;#xA0;causes kernel oops" class="issue-link" data-issue-key="LU-20587"&gt;LU-20587&lt;/a&gt;). A shared helper can make all LNet dumps follow the same rules.&lt;/p&gt;</description>
+                <environment />
+        <key id="101116">LU-21386</key>
+            <summary>lnetctl net show fails with -ENOMEM on a node with many NIs</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="hornc">Chris Horn</reporter>
+                        <labels>
+                    </labels>
+                <created>Wed, 2 Dec 2026 04:51:21 +0000</created>
+                <updated>Wed, 2 Dec 2026 05:35:02 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="507574" author="gerrit" created="Wed, 2 Dec 2026 05:34:59 +0000">&lt;p&gt;"Chris Horn &amp;lt;chorn@ddn.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/71948" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/71948&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21386" title="lnetctl net show fails with -ENOMEM on a node with many NIs" class="issue-link" data-issue-key="LU-21386"&gt;LU-21386&lt;/a&gt; lnetctl: fix abort in fault show&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: d9909d7f47a98e6ec7df2e5641e234ca0459c3e4&lt;/p&gt;</comment>
+                            <comment id="507575" author="gerrit" created="Wed, 2 Dec 2026 05:35:00 +0000">&lt;p&gt;"Chris Horn &amp;lt;chorn@ddn.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/71949" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/71949&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21386" title="lnetctl net show fails with -ENOMEM on a node with many NIs" class="issue-link" data-issue-key="LU-21386"&gt;LU-21386&lt;/a&gt; lnd: report a full skb in lnd_nl_get()&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 00057d7b734b336bfa94bbf1aef2c5bc0522345e&lt;/p&gt;</comment>
+                            <comment id="507576" author="gerrit" created="Wed, 2 Dec 2026 05:35:01 +0000">&lt;p&gt;"Chris Horn &amp;lt;chorn@ddn.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/71950" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/71950&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21386" title="lnetctl net show fails with -ENOMEM on a node with many NIs" class="issue-link" data-issue-key="LU-21386"&gt;LU-21386&lt;/a&gt; lnet: send the net show dump in more skbs&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: c706d7a5b56e750d37d3b4bd83cad62560f2eadb&lt;/p&gt;</comment>
+                            <comment id="507577" author="gerrit" created="Wed, 2 Dec 2026 05:35:02 +0000">&lt;p&gt;"Chris Horn &amp;lt;chorn@ddn.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/71951" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/71951&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21386" title="lnetctl net show fails with -ENOMEM on a node with many NIs" class="issue-link" data-issue-key="LU-21386"&gt;LU-21386&lt;/a&gt; lnet: resume route, fault and other dumps&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 164600a264db4d1c50ba7176ddc01524846cc56b&lt;/p&gt;</comment>
+                    </comments>
+                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i074ev:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

@@ -1,0 +1,139 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21373] WBC: keep files cached by WBC within quota</title>
+                <link>https://jira.whamcloud.com/browse/LU-21373</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;The servers enforce quota on a file cached by WBC only when it is flushed, long after the application was told that its create or write succeeded:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;Inode quota:&lt;/b&gt; the MDT checks the owner's inode quota only when the flush create arrives. A user over the limit can keep creating files in the cache, and the flush then fails with -EDQUOT.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Block quota:&lt;/b&gt; cached data reaches the OSTs (or the MDT, for DoM) only at commit. A user over the limit can keep writing into MemFS, and the commit fails with -EDQUOT.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Flush errors:&lt;/b&gt;
+	&lt;ul&gt;
+		&lt;li&gt;A flush that failed with -EDQUOT or -ENOSPC was treated as final: the file was marked &lt;tt&gt;WBC_STATE_FL_ERROR&lt;/tt&gt; and never written back again, but never dropped either, so it stayed pinned until unmount.&lt;/li&gt;
+		&lt;li&gt;&lt;tt&gt;memfs_fsync()&lt;/tt&gt; overwrote the flush error, so &lt;tt&gt;fsync()&lt;/tt&gt; returned 0 for a file that never reached the MDT.&lt;/li&gt;
+		&lt;li&gt;The lockless create callback parsed the reply of a failed create, and that parsing error replaced the server's -EDQUOT.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Capabilities:&lt;/b&gt; a flush create carries the capabilities of the thread that flushes. When a root thread flushes another user's file, &lt;tt&gt;CAP_SYS_RESOURCE&lt;/tt&gt; makes the MDT skip the owner's quota.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;&lt;b&gt;Design:&lt;/b&gt;&lt;/p&gt;
+
+&lt;p&gt;Quota can't be reserved like grant: the client doesn't know the limits, and they are shared by all clients. So WBC needs no new quota request or release, and there's no server change. It uses the hints the servers already give clients about IDs that are out of quota, and stops caching for a flagged ID, so the next write or create goes to the servers and gets -EDQUOT at once, as it would without WBC. A flush that still hits the limit is retried for a while, then reported and discarded, as Lustre does with a failed async write.&lt;/p&gt;
+&lt;ol&gt;
+	&lt;li&gt;&lt;b&gt;Block quota (data).&lt;/b&gt;  Before a page enters MemFS, WBC asks LOV, or the MDC for a DoM page, whether the file's uid, gid or project is flagged as out of quota (&lt;tt&gt;KEY_WBC_GRANT&lt;/tt&gt;, op &lt;tt&gt;WBC_GRANT_QUOTA&lt;/tt&gt;).
+	&lt;ul&gt;
+		&lt;li&gt;Each OSC answers from its existing per-ID list, &lt;tt&gt;osc_quota_chkdq()&lt;/tt&gt;. The servers set that list in BRW replies when an ID can't get more quota on that target.&lt;/li&gt;
+		&lt;li&gt;LOV checks every OST, because the data can land on any of them: if one OST has flagged the ID, that's enough.&lt;/li&gt;
+		&lt;li&gt;If an ID is flagged, the page isn't cached. The file is committed into Lustre during &lt;tt&gt;write()&lt;/tt&gt;, whose I/O then gets -EDQUOT.&lt;/li&gt;
+		&lt;li&gt;&lt;em&gt;To fix:&lt;/em&gt; today the check runs inside the grant reservation, so it is skipped when the &lt;tt&gt;grant&lt;/tt&gt; option is off, when a target hands out no grant, and for a page in a chunk the file already paid for. Without WBC the OSC checks every page whatever the grant. The check must move ahead of the grant code and run for every new page.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Inode quota (creates).&lt;/b&gt; The servers send clients no hint about inode quota, so WBC keeps its own: &lt;tt&gt;wbcs_qhint&lt;/tt&gt;, an xarray keyed by ID with one bit per quota type.
+	&lt;ul&gt;
+		&lt;li&gt;When a create gets -EDQUOT, at flush or on the MDT, its uid, gid and project are added. A later successful create of that ID clears them. ID 0 is never added, because root and "no project" have no limit, and creates with &lt;tt&gt;CAP_SYS_RESOURCE&lt;/tt&gt; don't clear a flag.&lt;/li&gt;
+		&lt;li&gt;A create in the cache whose owner's IDs are flagged isn't cached. It goes to the MDT at once and gets -EDQUOT, and the parent leaves the complete state, as when MemFS runs out of inodes.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Project ID.&lt;/b&gt;  A file created in the cache gets the project ID the MDT will give it: the parent's, if the parent has PROJINHERIT. Without it, these checks would test project 0.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Capabilities.&lt;/b&gt; The flush create of a file root doesn't own drops &lt;tt&gt;CAP_SYS_RESOURCE&lt;/tt&gt; (&lt;tt&gt;wbc_flush_cap()&lt;/tt&gt;), so it is limited as the owner's own create would be. Changes of owner or group aren't cached: &lt;tt&gt;memfs_setattr()&lt;/tt&gt; sends them to the MDT at once as the caller, so the MDT checks quota as it would without WBC.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Flush errors.&lt;/b&gt;
+	&lt;ul&gt;
+		&lt;li&gt;&lt;em&gt;Proposed:&lt;/em&gt;
+		&lt;ul&gt;
+			&lt;li&gt;A flush that gets -EDQUOT or -ENOSPC is recoverable: the file stays dirty and is retried at the next writeback, without a console error each time.&lt;/li&gt;
+			&lt;li&gt;&lt;tt&gt;fsync()&lt;/tt&gt; returns the error.&lt;/li&gt;
+			&lt;li&gt;The lockless create callback keeps the server's error.&lt;/li&gt;
+		&lt;/ul&gt;
+		&lt;/li&gt;
+		&lt;li&gt;&lt;em&gt;Further thoughts:&lt;/em&gt; the retry needs a limit. Today, if the owner never frees space or gets more quota, the file is retried forever: its MemFS pages, inode, grant and dentry stay held, and its WBC root can't be fully flushed. Without WBC, a failed async write is reported once and discarded. So:&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;a) Retry for a bounded time.&lt;/b&gt; Use a new &lt;tt&gt;wbc.conf&lt;/tt&gt; tunable &lt;tt&gt;flush_error_timeout&lt;/tt&gt;, defaulting to about one minute, a few writeback periods. That's long enough for a quota change or freed space.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;b) Report the error.&lt;/b&gt; &lt;tt&gt;fsync()&lt;/tt&gt; returns it already. Save it on the mapping too, so &lt;tt&gt;close()&lt;/tt&gt; and &lt;tt&gt;syncfs()&lt;/tt&gt; also return it, as for a failed async write in Lustre.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;c) Then discard,&lt;/b&gt; through the eviction path (&lt;tt&gt;wbc_lock_evict_file()&lt;/tt&gt;): drop the file's pages, release its data and inode grant, unpin its dentry, and count it in a new &lt;tt&gt;flush_discard&lt;/tt&gt; stat with a console message naming the file and the error. For a file whose create never succeeded, the file disappears, as for a create lost to an eviction.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;d) Don't wait when waiting can't help.&lt;/b&gt; Discard at once on unmount, and when another client revokes the WBC lock, so its access isn't held up by a flush that can't succeed.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101097">LU-21373</key>
+            <summary>WBC: keep files cached by WBC within quota</summary>
+                <type id="2" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11311&amp;avatarType=issuetype">New Feature</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="diwa">Di Wang</assignee>
+                                    <reporter username="diwa">Di Wang</reporter>
+                        <labels>
+                    </labels>
+                <created>Mon, 30 Nov 2026 18:32:35 +0000</created>
+                <updated>Tue, 1 Dec 2026 21:36:47 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>3</watches>
+                                                                            <comments>
+                            <comment id="507441" author="JIRAUSER24000" created="Mon, 30 Nov 2026 18:34:19 +0000">&lt;p&gt;&lt;a href="https://jira.whamcloud.com/secure/ViewProfile.jspa?name=qian_wc" class="user-hover" rel="qian_wc"&gt;qian_wc&lt;/a&gt; &lt;a href="https://jira.whamcloud.com/secure/ViewProfile.jspa?name=adilger" class="user-hover" rel="adilger"&gt;adilger&lt;/a&gt; thoughts?&lt;/p&gt;</comment>
+                            <comment id="507456" author="gerrit" created="Mon, 30 Nov 2026 21:02:31 +0000">&lt;p&gt;"wangdi &amp;lt;diwa@nvidia.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/71849" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/71849&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21373" title="WBC: keep files cached by WBC within quota" class="issue-link" data-issue-key="LU-21373"&gt;LU-21373&lt;/a&gt; wbc: keep files cached by WBC within quota&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: d7f5e225a209405470510cdf11a4bb1542ff69ae&lt;/p&gt;</comment>
+                            <comment id="507491" author="adilger" created="Tue, 1 Dec 2026 07:03:32 +0000">&lt;p&gt;I'm not a big fan of this approach. It means that WBC clients could potentially have unlimited quota overflow on clients and then suffer data loss without any real way to notice it. &lt;/p&gt;
+
+&lt;p&gt;My preference would be for WBC clients to fetch the quota usage/limit for their ID at the start of write, and either track qunits like targets or per-ID grants to keep some estimate of how much space is available and how much more can be written. &lt;/p&gt;</comment>
+                            <comment id="507548" author="JIRAUSER24000" created="Tue, 1 Dec 2026 19:36:08 +0000">&lt;p&gt;&amp;gt;I'm not a big fan of this approach. It means that WBC clients could potentially have unlimited quota overflow on clients and then suffer data loss without any real way to notice it.&lt;/p&gt;
+
+&lt;p&gt;Thanks for the comment. Andreas. You are right. I was trying to match the design with existing quota code. Hmm, WBC may cache the dirty data much longer than OSC cache data,  so it does make sense for client to request quota in advance. Let me update the design. Thanks&lt;/p&gt;</comment>
+                            <comment id="507554" author="adilger" created="Tue, 1 Dec 2026 21:36:47 +0000">&lt;blockquote&gt;
+&lt;p&gt;WBC may cache the dirty data much longer than OSC cache data&lt;/p&gt;&lt;/blockquote&gt;
+&lt;p&gt;There will still be time limits on how long WBC data can be cached on the client, I expect &amp;lt; 5s for metadata and &amp;lt;30s for data, to follow normal kernel behavior.  Ideally, once the inodes + layouts are created on the MDT for the files then the client would aggressively flush data to the OSTs (if not small DoM files already sent to the MDT with the initial inode creation).&lt;/p&gt;</comment>
+                    </comments>
+                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="57540">LU-13047</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i074an:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

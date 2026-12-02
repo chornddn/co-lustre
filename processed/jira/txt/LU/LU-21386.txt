@@ -1,0 +1,96 @@
+Key:        LU-21386
+Summary:    lnetctl net show fails with -ENOMEM on a node with many NIs
+Link:       https://jira.whamcloud.com/browse/LU-21386
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Chris Horn
+Created:    Wed, 2 Dec 2026 04:51:21 +0000
+Updated:    Wed, 2 Dec 2026 05:35:02 +0000
+
+--- Description ---
+lnetctl net show fails with errno: -12 "Out of memory" when a node has many NIs. The failure occurs on every call, not only under memory pressure. lnetctl export --backup then returns 0 with no nets in the output.
+
+Reproducer
+
+Import 2600 tcp nets on one interface, then dump them:
+
+# lnetctl import 
+
+On a rocky9 aarch64 VM with 4 KiB pages, 2501 NIs work and 2601 NIs fail. On x86_64 the limit is lower, about 635 NIs.
+
+Root cause
+
+LU-20221 sets cb->min_dump_alloc in lnet_net_show_start() to the size of the whole dump. That size is 6594 bytes for each NI, plus 3480 bytes for each LND type. LU-20980 clamps the value only where the field is a u16. On a kernel with a u32 field the clamp has no effect.
+
+netlink_dump() then calls alloc_skb() with this size. An allocation above KMALLOC_MAX_SIZE always fails. The kernel then returns -ENOBUFS. KMALLOC_MAX_SIZE is 4 MiB on x86_64 and 16 MiB on the rocky9 aarch64 kernel. libnl maps ENOBUFS to NLE_NOMEM, so lnetctl prints "Out of memory".
+
+lnet_net_show_dump() cannot continue a dump in a new skb. Thus the skb must hold all nets.
+
+Same defect in other dumps
+
+Other LNet dumps put entries until the skb is full, but they do not resume correctly:
+
+	lnet_cpt_of_nid_show_dump(): lnetctl cpt-of-nid with 600 NIDs returns 0 but prints 203 entries.
+
+	lnet_route_show_dump(), lnet_peer_dist_show_dump() and lnet_fault_show_dump() skip an entry that did not fit. They also do not keep the index of a partly sent dump.
+
+	The LND lnd_nl_get() callbacks ignore the result of nla_put(), so a full skb can drop the LND tunables of an NI without an error.
+
+Proposed fix
+
+Put each dump entry into the skb as complete messages. If an entry does not fit, remove it from the skb and return the skb length. The next >dumpit() call then puts the entry again. Then >start() needs to size the skb only for the largest entry. The peer dump already works this way (LU-20587). A shared helper can make all LNet dumps follow the same rules.
+
+--- Comment (gerrit, Wed, 2 Dec 2026 05:34:59 +0000) ---
+"Chris Horn " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71948
+
+Subject: LU-21386 lnetctl: fix abort in fault show
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: d9909d7f47a98e6ec7df2e5641e234ca0459c3e4
+
+--- Comment (gerrit, Wed, 2 Dec 2026 05:35:00 +0000) ---
+"Chris Horn " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71949
+
+Subject: LU-21386 lnd: report a full skb in lnd_nl_get()
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 00057d7b734b336bfa94bbf1aef2c5bc0522345e
+
+--- Comment (gerrit, Wed, 2 Dec 2026 05:35:01 +0000) ---
+"Chris Horn " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71950
+
+Subject: LU-21386 lnet: send the net show dump in more skbs
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: c706d7a5b56e750d37d3b4bd83cad62560f2eadb
+
+--- Comment (gerrit, Wed, 2 Dec 2026 05:35:02 +0000) ---
+"Chris Horn " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71951
+
+Subject: LU-21386 lnet: resume route, fault and other dumps
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 164600a264db4d1c50ba7176ddc01524846cc56b

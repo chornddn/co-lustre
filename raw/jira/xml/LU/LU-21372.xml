@@ -1,0 +1,157 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21372] WBC: reserve space and inodes for files cached by WBC</title>
+                <link>https://jira.whamcloud.com/browse/LU-21372</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;WBC creates files in the client cache (MemFS) and keeps their data there. It sends them to the servers only when it flushes them, long after the application was told that the create or write succeeded. Nothing is reserved on the servers in the meantime:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;Data:&lt;/b&gt; cached pages hold no grant. If the OSTs (or the MDT, for Data-on-MDT) fill up before the flush, the commit fails with -ENOSPC or -EDQUOT after &lt;tt&gt;write()&lt;/tt&gt; has returned. &lt;tt&gt;wbc_commit_data_lustre()&lt;/tt&gt; then drops the pages, and the data is lost.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Inodes:&lt;/b&gt; a file created in the cache holds no inode on its MDT. If the MDT runs out of inodes before the flush, the flush create fails with -ENOSPC. The &lt;tt&gt;mdt_iavail_low&lt;/tt&gt; check only looks at statfs and reserves nothing.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;&lt;b&gt;Design:&lt;/b&gt;&lt;/p&gt;
+
+&lt;p&gt;&lt;b&gt;&lt;em&gt;Data grant.&lt;/em&gt;&lt;/b&gt; A MemFS page is a dirty page with no OSC yet, because the file has no layout until it is committed. So WBC checks grant in two places:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;an &lt;b&gt;admission reservation&lt;/b&gt; when the page enters MemFS, which decides whether the data may be cached;&lt;/li&gt;
+	&lt;li&gt;the &lt;b&gt;normal per-OST charge&lt;/b&gt; in &lt;tt&gt;osc_enter_cache()&lt;/tt&gt; at commit, once the layout is known.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;The reservation uses the two grant parameters each target reports at connect (&lt;tt&gt;OBD_CONNECT_GRANT_PARAM&lt;/tt&gt;):&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;chunk&lt;/b&gt; = &lt;tt&gt;1 &amp;lt;&amp;lt; max(PAGE_SHIFT, ocd_grant_blkbits)&lt;/tt&gt;: the target's allocation unit, which is the filesystem block size (ZFS: the recordsize), and at least one page. Grant is charged in whole chunks.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;tax&lt;/b&gt; = &lt;tt&gt;ocd_grant_tax_kb &amp;lt;&amp;lt; 10&lt;/tt&gt;: the worst-case metadata cost of adding one extent to an object (ldiskfs: 6 blocks; ZFS: &lt;tt&gt;osd_blk_insert_cost()&lt;/tt&gt;). The OSC charges it once per &lt;tt&gt;osc_extent&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;ol&gt;
+	&lt;li&gt;&lt;b&gt;DoM or OST page.&lt;/b&gt; The file uses the default layout of its WBC root to decide. If that layout starts with a Data-on-MDT component, pages below its end are DoM pages and the rest are OST pages. The file counts the two kinds separately, along with the grant it holds for each.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Size.&lt;/b&gt; For each kind, the file needs &lt;tt&gt;round_up(pages * PAGE_SIZE, chunk) + tax&lt;/tt&gt;, which assumes one contiguous extent.
+	&lt;ul&gt;
+		&lt;li&gt;&lt;b&gt;OST pages:&lt;/b&gt; &lt;tt&gt;chunk&lt;/tt&gt; and &lt;tt&gt;tax&lt;/tt&gt; are the largest over all active OSTs (asked for once, through LOV), so the chunk and tax used are never smaller than any one OST's.&lt;/li&gt;
+		&lt;li&gt;&lt;b&gt;DoM pages:&lt;/b&gt; &lt;tt&gt;chunk&lt;/tt&gt; and &lt;tt&gt;tax&lt;/tt&gt; come from the MDC of the file's MDT.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Reserve the increment.&lt;/b&gt; A new page asks only for the difference between that size and what the file already holds. That's 0 for a page in a chunk already paid for, one chunk for a page that starts a new chunk, and the tax on the file's first page.
+	&lt;ul&gt;
+		&lt;li&gt;&lt;b&gt;OST increments:&lt;/b&gt; LOV tries the OSCs round-robin and takes the whole increment from the first OSC whose &lt;tt&gt;cl_avail_grant&lt;/tt&gt; covers it, moving the bytes into a new per-OSC &lt;tt&gt;cl_wbc_grant&lt;/tt&gt;. Increments land on different OSCs, so a file's reservation spreads over them, and only the total counts.&lt;/li&gt;
+		&lt;li&gt;&lt;b&gt;DoM increments:&lt;/b&gt; these come from the MDC of the file's MDT.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;No grant.&lt;/b&gt; If no OSC (or the MDC) can cover an increment, the page isn't cached. &lt;tt&gt;memfs_write_begin()&lt;/tt&gt; commits the file into Lustre during &lt;tt&gt;write()&lt;/tt&gt;, and the normal OSC path applies: wait for grant, write synchronously, or return ENOSPC.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Release.&lt;/b&gt; Truncate, unlink, eviction, or data moving to PCC give back what the file no longer needs. Releases are taken from the OSCs that hold the most &lt;tt&gt;cl_wbc_grant&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Commit.&lt;/b&gt; First create the layout. Then release all of the file's reservation, and only then call &lt;tt&gt;cl_io_commit_async()&lt;/tt&gt;, which charges each page on its real OSC in &lt;tt&gt;osc_enter_cache()&lt;/tt&gt;, counting the real extents. Releasing first means the real OSC usually finds the grant. If it doesn't, the pages are written synchronously.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;What's guaranteed, and what's an estimate.&lt;/b&gt; The reservation guarantees that the OSTs as a whole had room for the cached data. It doesn't guarantee that the OSTs the MDT later picks have room. It is also an estimate, because the real charge can be larger:
+	&lt;ul&gt;
+		&lt;li&gt;a sparse file has several extents, and pays the tax for each;&lt;/li&gt;
+		&lt;li&gt;a striped file has at least one extent per stripe object;&lt;/li&gt;
+		&lt;li&gt;an extent longer than &lt;tt&gt;ocd_grant_max_blks&lt;/tt&gt; is split, and each part pays the tax;&lt;/li&gt;
+		&lt;li&gt;the DoM split comes from the root's default layout, not the file's final one;&lt;/li&gt;
+		&lt;li&gt;an OST eviction drops the grant WBC held there (counted in &lt;tt&gt;wbc_grant_lost_bytes&lt;/tt&gt;).&lt;br/&gt;
+The charge at commit covers all of these. Fixing the layout at the first write would remove the gap, but it costs a synchronous MDT create per file, which defeats WBC.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;ol&gt;
+	&lt;li&gt;&lt;b&gt;No protocol change for data grant.&lt;/b&gt; The OSC counts &lt;tt&gt;cl_wbc_grant&lt;/tt&gt; as held grant in &lt;tt&gt;o_grant&lt;/tt&gt; and adds it to &lt;tt&gt;o_undirty&lt;/tt&gt;, so the OST keeps giving grant for normal writes. It asks for the grant again on reconnect, and sets it to 0 on eviction.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;&lt;b&gt;&lt;em&gt;Inode grant.&lt;/em&gt;&lt;/b&gt; The MDT grants inodes the way the OST grants space. This is separate from data grant, with its own protocol.&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;Server:&lt;/b&gt; &lt;tt&gt;tgt_igrant_*&lt;/tt&gt; in &lt;tt&gt;tgt_grant.c&lt;/tt&gt;, with per-export &lt;tt&gt;ted_igrant&lt;/tt&gt; and a total &lt;tt&gt;tgd_tot_igranted&lt;/tt&gt;. Inodes left = &lt;tt&gt;os_ffree&lt;/tt&gt; − &lt;tt&gt;tgd_tot_igranted&lt;/tt&gt; − 0.1%.
+	&lt;ul&gt;
+		&lt;li&gt;A create flagged &lt;tt&gt;MDS_WBC_IGRANT&lt;/tt&gt; is charged to the client's grant.&lt;/li&gt;
+		&lt;li&gt;Any other create may only use inodes no client holds. While nobody holds inode grant, creates behave as today.&lt;/li&gt;
+		&lt;li&gt;Replays and resends are not charged again, and a failed create gives its inode back.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Client:&lt;/b&gt; a create in the cache reserves one inode on the child's MDT, and its flush create uses it.
+	&lt;ul&gt;
+		&lt;li&gt;More grant comes in create replies (&lt;tt&gt;cr_igrant_want&lt;/tt&gt;/&lt;tt&gt;mbo_igrant&lt;/tt&gt;), or from &lt;tt&gt;MDS_GET_INFO&lt;/tt&gt; &lt;tt&gt;KEY_IGRANT_GET&lt;/tt&gt; when the grant runs out. Only one such request per MDC is in flight at a time, and it asks for a total held, so a resend can't lose grant.&lt;/li&gt;
+		&lt;li&gt;With no inode available, the create goes to the MDT at once.&lt;/li&gt;
+		&lt;li&gt;Unlinking a file that was never flushed gives its inode back. Disabling WBC returns the unused grant.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Lifetime:&lt;/b&gt; grant lives in the export only. Disconnect or eviction drops it. After a restart, clients report what they hold in &lt;tt&gt;ocd_igrant&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Compatibility:&lt;/b&gt; all of this is behind &lt;tt&gt;OBD_CONNECT2_WBC_IGRANT&lt;/tt&gt;. Without it, &lt;tt&gt;mdt_iavail_low&lt;/tt&gt; stays. On ZFS the grant is best effort, because &lt;tt&gt;os_ffree&lt;/tt&gt; is an estimate there.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101096">LU-21372</key>
+            <summary>WBC: reserve space and inodes for files cached by WBC</summary>
+                <type id="2" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11311&amp;avatarType=issuetype">New Feature</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="diwa">Di Wang</assignee>
+                                    <reporter username="diwa">Di Wang</reporter>
+                        <labels>
+                    </labels>
+                <created>Mon, 30 Nov 2026 18:07:37 +0000</created>
+                <updated>Mon, 30 Nov 2026 21:02:29 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="507440" author="JIRAUSER24000" created="Mon, 30 Nov 2026 18:08:47 +0000">&lt;p&gt;&lt;a href="https://jira.whamcloud.com/secure/ViewProfile.jspa?name=qian_wc" class="user-hover" rel="qian_wc"&gt;qian_wc&lt;/a&gt; &lt;a href="https://jira.whamcloud.com/secure/ViewProfile.jspa?name=adilger" class="user-hover" rel="adilger"&gt;adilger&lt;/a&gt; Please comment. Thanks.&lt;/p&gt;</comment>
+                            <comment id="507454" author="gerrit" created="Mon, 30 Nov 2026 21:02:29 +0000">&lt;p&gt;"wangdi &amp;lt;diwa@nvidia.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/71847" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/71847&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21372" title="WBC: reserve space and inodes for files cached by WBC" class="issue-link" data-issue-key="LU-21372"&gt;LU-21372&lt;/a&gt; wbc: reserve grant for data cached in MemFS&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 473595176ddde408ff69a1f2f936e0eb8d43b507&lt;/p&gt;</comment>
+                            <comment id="507455" author="gerrit" created="Mon, 30 Nov 2026 21:02:29 +0000">&lt;p&gt;"wangdi &amp;lt;diwa@nvidia.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/71848" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/71848&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21372" title="WBC: reserve space and inodes for files cached by WBC" class="issue-link" data-issue-key="LU-21372"&gt;LU-21372&lt;/a&gt; wbc: grant MDT inodes for files created in the cache&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 1661a003d19527d8cef34c2fd986a8194534d566&lt;/p&gt;</comment>
+                    </comments>
+                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="57540">LU-13047</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i074af:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

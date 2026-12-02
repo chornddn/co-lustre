@@ -1,0 +1,247 @@
+Change:     71927
+Subject:    LU-21382 o2iblnd: survive HCA hot-unplug and re-plug
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/71927
+Change-Id:  I8330935095d36b55f23f4cb7c32a3e292a682542
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      Jinshan Xiong
+Created:    2026-12-01 19:11:25.000000000
+Updated:    2026-12-02 12:34:00.000000000
+Patch Set:  4
+Insertions: +1355
+Deletions:  -71
+Comments:   27 (5 unresolved)
+
+--- Labels ---
+  Code-Review: (no votes)
+  Verified: jenkins: +1
+
+--- Reviewers ---
+  CC: Chris Horn
+
+--- Commit Message ---
+LU-21382 o2iblnd: survive HCA hot-unplug and re-plug
+
+Let an o2ib HCA be removed (PCI hot-remove, rmmod of the HCA driver,
+VF detach) without wedging the driver's unregister path, and let the
+NI recover when the device returns.
+
+kiblnd_cm_callback() ignores RDMA_CM_EVENT_DEVICE_REMOVAL and returns
+0, which the RDMA CM takes as "the ULP will destroy this cm_id itself".
+cma_process_remove() then blocks the HCA driver's remove path until
+every cm_id is gone, which never happens: the removal hangs with
+"Please shutdown LNET" on the console, and the only way out is to shut
+LNet down.
+
+Detection and teardown.  Register an ib_client, so ko2iblnd learns
+about a removal synchronously and before rdma_cm does (client removal
+is LIFO).  kiblnd_ib_remove_one() calls kiblnd_dev_detach() for every
+kib_dev on that ib_device: drop ibd_hdev, mark the NI fatal, close all
+connections on the HCA with -ENODEV, abort in-flight active connect
+requests (kiblnd_dev_abort_connreqs()), complete queued txs with
+-ENODEV / LNET_MSG_STATUS_LOCAL_ABORTED so LNet health can resend
+them, and fail the tx and FMR pool sets.  It then waits until the last
+kib_hca_dev on that ib_device is destroyed, so no PD, CQ, QP or MR
+outlives the driver.  kiblnd_ib_add_one() wakes the failover thread.
+
+The removal should return as early as possible and must not depend on
+the peer, whose link is often down before the device goes away:
+- The CM gives its reference on an established conn back with
+  RDMA_CM_EVENT_DISCONNECTED, which needs the disconnect exchange or
+  its timeout.  ibc_cm_ref now records that reference, and
+  kiblnd_conn_claim_cm_ref() hands it to one taker.
+  kiblnd_dev_detach() claims it for every conn on the new per-hdev
+  list ibh_conns, and kiblnd_disconnect_conn() for a conn established
+  after that.
+- Passive connect requests are registered (ibc_passive_wait) and
+  aborted by kiblnd_hdev_abort_passive(); kiblnd_deregister_connreq()
+  arbitrates against CM events as it does for active requests.
+- A failed tx or FMR pool is destroyed with its last user, in
+  kiblnd_pool_free_node() and kiblnd_fmr_pool_unmap(), instead of at
+  NI shutdown: it pins the hdev.  kiblnd_tx_done() no longer reads
+  the tx after returning it to its pool.
+- kiblnd_connreq_done() closes a conn that becomes established on an
+  hdev being removed, and kiblnd_active_connect() fails a request
+  whose hdev went away meanwhile.
+The last reference on a detached hdev may be dropped in a CM callback
+of its own listener, so kiblnd_hdev_decref() queues the hdev on
+kib_zombie_hdevs for the failover thread to destroy.
+
+rdma_cm keeps binding to a device until its own .remove(), which runs
+after ours, so the failover thread could re-attach to the very device
+being removed.  ko2iblnd's ib_client data marks a usable ib_device:
+.add() sets it, .remove() clears it before scanning kib_devs, and
+kiblnd_ibdev_present() tests it.  kiblnd_dev_failover() checks it
+under kib_global_lock right before installing the new hdev and backs
+out with -ENODEV.
+
+CM event.  RDMA_CM_EVENT_DEVICE_REMOVAL is still handled, because the
+CM delivers it to every cm_id on the HCA and .remove() does not see
+all of them.  struct kib_dev, struct kib_conn and struct kib_peer_ni
+now start with a struct kib_cm_ctx saying what the cm_id context is
+(kiblnd_cmid_kind()):
+- a peer_ni still resolving gets kiblnd_peer_connect_failed() and a
+  non-zero return so the core destroys the id; no further event would
+  come for it;
+- a connecting conn has its connect request finished with -ENODEV;
+- any other conn is closed, and the CM's reference on it is dropped
+  if the LND has not claimed it yet, as RDMA_CM_EVENT_DISCONNECTED
+  would have done; the CM delivers nothing more once an id has seen
+  DEVICE_REMOVAL;
+- a listener schedules a deferred detach on the failover thread
+  (kiblnd_dev_schedule_detach()), because kiblnd_dev_detach() may end
+  in rdma_destroy_id(listener), which cannot run from the listener's
+  own handler.
+
+Hold and replay.  A kib_dev now has a state, ibd_state:
+IBLND_DEV_ACTIVE, IBLND_DEV_REMOVED (HCA gone, holding sends) or
+IBLND_DEV_EXPIRED (HCA gone, grace window over).  While REMOVED,
+kiblnd_send() parks the struct lnet_msg on the net's ibn_held_msgs
+list before any kib_tx is allocated: a kib_tx is DMA-mapped on the HCA
+and cannot outlive it.  The fast path reads ibd_state without
+kib_global_lock; kiblnd_launch_tx() re-checks under the lock and
+completes the tx LNET_MSG_STATUS_LOCAL_ABORTED when detached.
+kiblnd_tx_complete() uses the same status for work requests flushed
+on a conn closed with -ENODEV.
+
+The failover thread is now always started.  It retries
+kiblnd_dev_failover() every second to re-bind the listener to the
+device's IP address; on success kiblnd_dev_replay_held() re-issues the
+held messages through kiblnd_send().  If the device does not return
+within `dev_removal_timeout` seconds (new module parameter, default
+30, clamped to [0, timeout]), kiblnd_dev_expire_held() finalizes the
+held messages with -ENETDOWN / LNET_MSG_STATUS_LOCAL_ERROR, later
+sends fail with -ENETDOWN, and the thread keeps trying every 10
+seconds, so a late re-plug still recovers the NI without `lnetctl net
+del` / `lnetctl net add`.  With more than one NI, LNet's selection
+already moves traffic to the healthy NI and nothing is held.
+
+The netdev and inetaddr notifiers keep the NI fatal while the device
+is detached, whatever the link state says, and wake the failover
+thread on NETDEV_UP.
+
+Lifetime.  kiblnd_destroy_dev() now sets ibd_dying and unlinks the
+kib_dev under kib_global_lock, then waits for its pin count
+(ibd_users) and its detached hdevs to drain.  ibd_dying keeps
+kiblnd_dev_detach(), the CM handler and the failover thread from
+queueing the device again.  The pin also closes an existing hole where
+the failover thread could use a kib_dev that kiblnd_shutdown() had
+already freed.
+
+kiblnd_startup() fails with -ENODEV on a device that is detached or
+being removed.  It checks again under the lock when the net joins
+ibd_nets, and frees the new pools if the HCA went away meanwhile:
+kiblnd_dev_detach() only fails the pools of nets on that list.
+
+Held messages pin the NI, and LNet calls kiblnd_shutdown() only once
+the NI has no reference left, so `lnetctl net del` during the grace
+window waits for the expiry.  kiblnd_shutdown() still flushes
+ibn_held_msgs with -ESHUTDOWN as a safety net.
+
+Smaller changes needed for a NULL ibd_hdev:
+- kiblnd_map_tx() uses the tx pool's hdev, as kiblnd_unmap_tx()
+  already does, instead of ibd_hdev;
+- kiblnd_map_tx_pool() returns an error instead of mapping on a NULL
+  hdev, and kiblnd_create_tx_pool() initializes every tx_list so that
+  kiblnd_destroy_tx_pool() can run on a partly built pool;
+- kiblnd_current_hdev(), kiblnd_create_conn(), kiblnd_create_fmr_pool()
+  and kiblnd_get_dev_prio() tolerate it, and
+  kiblnd_dev_need_failover() / kiblnd_dev_failover() only look at
+  ibd_hdev under kib_global_lock.
+
+A configure probe, HAVE_OFED_IB_CLIENT_ADD_INT, covers kernels where
+ib_client::add returns int (v5.8 and later, and backports) versus
+void.
+
+Design notes, known limits and the manual test recipe are in
+Documentation/o2iblnd-device-removal.md.  The new parameter is
+described in Documentation/man4/ko2iblnd.dev_removal_timeout.4.
+
+Signed-off-by: Jinshan Xiong <jinshanx@google.com>
+Change-Id: I8330935095d36b55f23f4cb7c32a3e292a682542
+
+--- Review History ---
+
+--- Message (Jinshan Xiong, 2026-12-01 19:11:25.000000000) ---
+Uploaded patch set 1.
+
+--- Message (Jinshan Xiong, 2026-12-01 19:15:26.000000000) ---
+Uploaded patch set 2.
+
+--- Message (jenkins, 2026-12-01 19:15:27.000000000) ---
+Patch Set 1:
+
+No Builds Executed
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-01 19:15:41.000000000) ---
+Patch Set 1:
+
+Code-wise looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-01 19:19:17.000000000) ---
+Patch Set 2:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-01 19:25:34.000000000) ---
+Patch Set 2:
+
+(11 comments)
+
+14 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (Jinshan Xiong, 2026-12-01 20:49:37.000000000) ---
+Uploaded patch set 3.
+
+--- Message (jenkins, 2026-12-01 20:49:38.000000000) ---
+Patch Set 2: Verified-1
+
+Build Failed 
+
+https://build.whamcloud.com/job/lustre-reviews/138377/ : ABORTED
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-01 20:53:42.000000000) ---
+Patch Set 3:
+
+(1 comment)
+
+1 code warning(s).
+If you believe the warnings are incorrect, please leave a comment with your explanations as a reply to the warning.
+
+--- Message (Jinshan Xiong, 2026-12-01 20:55:30.000000000) ---
+Uploaded patch set 4.
+
+--- Message (jenkins, 2026-12-01 20:55:32.000000000) ---
+Patch Set 3:
+
+No Builds Executed
+
+--- Message (wc-checkpatch, 2026-12-01 21:00:04.000000000) ---
+Patch Set 4:
+
+(10 comments)
+
+10 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-01 21:00:58.000000000) ---
+Patch Set 4:
+
+(1 comment)
+
+1 code warning(s).
+If you believe the warnings are incorrect, please leave a comment with your explanations as a reply to the warning.
+
+--- Message (jenkins, 2026-12-01 23:19:47.000000000) ---
+Patch Set 4: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/138382/ : SUCCESS
+
+--- Message (Chris Horn, 2026-12-02 01:56:08.000000000) ---
+Patch Set 4:
+
+(4 comments)

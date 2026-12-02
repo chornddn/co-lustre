@@ -7,14 +7,14 @@ Branch:     master
 Status:     NEW
 Owner:      Jinshan Xiong
 Created:    2026-06-12 06:07:27.000000000
-Updated:    2026-11-26 00:15:55.000000000
+Updated:    2026-12-02 08:11:56.000000000
 Patch Set:  39
 Insertions: +708
 Deletions:  -107
-Comments:   555 (1 unresolved)
+Comments:   556 (1 unresolved)
 
 --- Labels ---
-  Code-Review: (no votes)
+  Code-Review: Timothy Day: +1
   Verified: Maloo: +1; jenkins: +1
 
 --- Reviewers ---
@@ -10114,3 +10114,34 @@ Hashtag removed: master-next
 Patch Set 39:
 
 [Marc Bot] Note: This change has been removed from master-next and is no longer considered for landing in its current form.
+
+--- Message (Timothy Day, 2026-12-01 18:05:47.000000000) ---
+Patch Set 39: Code-Review+1
+
+--- Message (Andreas Dilger, 2026-12-02 04:17:33.000000000) ---
+Patch Set 39:
+
+I reviewed PS39. The NID stats lifetime, locking and teardown look correct to me: final put vs readers, DISPOSE vs connect, the RCU free, the class_cleanup() wait and exports.clear. The main problem is that pinger.c conflicts with the two open evictor fixes.
+
+Conflict with the evictor rework:
+https://review.whamcloud.com/71324 ("LU-21139 ptlrpc: run the ping evictor from a workqueue") removes the ll_evictor thread completely. https://review.whamcloud.com/71260 ("LU-21139 ptlrpc: serialize evictor thread start/stop") fixes the same start/stop race that this patch fixes with pet_mutex/pet_task/kthread_stop(). Whichever lands first, this patch conflicts in pinger.c. I suggest moving the idle NID stats GC out of pinger.c completely, so this patch can land in any order with either of them:
+
+- Add a per-target delayed_work for the GC (e.g. obt_nid_stats_gc_work), initialized at target setup. Arm it when an entry is added to an empty obd_nid_stats_idle list, with delay nid_last_idle + nid_stats_idle_time. The work frees the expired entries with lprocfs_evict_idle_nid_stats(obd) and re-arms itself for the oldest entry left, but not after OBDF_STOPPING. Call cancel_delayed_work_sync() in class_cleanup() before the obd_nid_stats_inprogress wait. Use system_long_wq (or the evictor workqueue, if 71324 adds a private one).
+- This removes the OBD_DEVICE_TAG_TARGET mark and the global obd_devs walk, and the "idle_evictor" reference. Today that reference can let the evictor thread drop the last obd reference and run class_free_dev(). Servers with no idle NIDs never wake up, and a GC batch no longer delays evictions or umount.
+- A simpler alternative is a single self-requeuing delayed_work in obdclass that runs the existing walk every 60s.
+- Then drop the pet_mutex, pet_task, PET_STARTING, static pet_waitq and kthread_stop() changes, and conf-sanity test_185. The evictor patch that lands handles those, and test_185 uses a fail_loc that only this patch adds.
+
+If you keep the GC in the evictor thread instead, two thread-side problems remain (both handled in 71260). If lu_env_init()/lu_env_add() fails, the thread exits with pet_task still set and pet_state still PET_STARTING. ping_evictor_wake() then refuses every obd and nothing is evicted again. And a persistent lu_env_refill() failure after a stop request loops forever, so kthread_stop() and umount hang.
+
+Smaller items:
+- obd_config.c obd_nid_stats_insert(): rhltable_insert_key() can itself return -EBUSY during a rehash, which is then treated as "DISPOSE, wait and retry". A separate value for DISPOSE (e.g. -EINPROGRESS) would be clearer. The connect also waits uninterruptibly for up to obd_timeout for a whole-obd GC or exports.clear pass, which is close to the hung-task limit.
+- nid_last_idle and obt_nid_stats_idle_time are read without the lock while they can change: use READ_ONCE()/WRITE_ONCE(). "nid_last_idle + idle_time" is a signed int add that overflows when idle_time is near INT_MAX.
+- pinger.c now includes obd_target.h. Please check that a --disable-server build still works.
+- The man page should say that the scan runs every 60s, so values under 60 act as 60, and an entry may stay up to idle_time + 60s. It should also say that stats of departed clients now disappear after one hour by default, which monitoring tools may notice.
+- sanity test_921: the 70s wait leaves little margin (up to 60s to the GC pass + idle time + the commit-delayed export put). It does not cover a reconnect after the GC, exports.clear freeing idle entries, or idle_seconds. "list_nids | head -n 1" may not be the NID the client connects from with multi-rail.
+- Please update the version_code gates to 2.17.62.
+
+--- Message (Jinshan Xiong, 2026-12-02 08:11:56.000000000) ---
+Patch Set 39:
+
+(1 comment)
