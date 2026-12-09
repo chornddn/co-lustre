@@ -1,5 +1,5 @@
 Change:     70374
-Subject:    LU-21098 lnet: reap a response tracker when the response arrives
+Subject:    LU-21098 lnet: reap response tracker when response arrives
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/70374
 Change-Id:  I628581490bebe8c0b98f037e7313f7ddedf4e4ab
 Project:    fs/lustre-release
@@ -7,60 +7,53 @@ Branch:     master
 Status:     NEW
 Owner:      Alexey Lyashkov
 Created:    2026-11-03 18:46:56.000000000
-Updated:    2026-12-03 01:21:06.000000000
-Patch Set:  4
-Insertions: +323
-Deletions:  -157
-Comments:   39 (14 unresolved)
+Updated:    2026-12-09 17:04:11.000000000
+Patch Set:  5
+Insertions: +220
+Deletions:  -137
+Comments:   44 (14 unresolved)
 Hashtags:   pw_shepherd
 
 --- Labels ---
   Code-Review: (no votes)
-  Verified: Maloo: +1; jenkins: +1
+  Verified: (no votes)
 
 --- Reviewers ---
   CC: Gerrit AI review for Lustre, patrick bot, Chris Walker
   REVIEWER: Chris Horn, Serguei Smirnov, Shivaji Kant
 
 --- Commit Message ---
-LU-21098 lnet: reap a response tracker when the response arrives
+LU-21098 lnet: reap response tracker when response arrives
 
-The monitor thread is stuck 22-49 s in
-lnet_finalize_expired_responses() on every OSS of a system under IOR.
+lnet_detach_rsp_tracker() only invalidated the MD handle and left the
+tracker on ln_mt_rstq until the monitor thread reached it.  So the
+reaper walked all the traffic that completed normally, taking
+lnet_res_lock() for each entry, and the monitor thread was stuck for
+22-49 s in lnet_finalize_expired_responses() on every OSS of a system
+under IOR.  The reaper also left the expired entries it had spliced
+off reachable through the MD while it worked on them, a likely source
+of the __list_del_entry_valid reports on the same systems.
 
-The walk stops at the first entry that has not expired, so what it
-walks is not a backlog of timeouts: it is the prefix of requests whose
-response has already arrived. lnet_detach_rsp_tracker() only
-invalidates the MD handle and leaves the tracker on ln_mt_rstq, so the
-cost of the walk is proportional to the traffic that completed
-normally, on one CPU, holding a resource lock and taking a net lock per
-entry. Rescheduling inside that walk spreads the cost, it does not
-remove it.
+Unlink the tracker in lnet_detach_rsp_tracker() and return it to the
+caller, which frees it after dropping the resource lock.  The queue
+is protected by the resource lock of its CPT, which attach and detach
+already hold, so drop the net lock around it.  Only requests still
+waiting stay queued, so the reaper stops at the first unexpired one.
 
-Reap the tracker where the response is handled instead. The queue is
-protected by the resource lock of its CPT, which attach and detach
-already hold, so the net lock around it is dropped;
-lnet_detach_rsp_tracker() unlinks the tracker and returns it to the
-caller, which frees it after the lock, keeping the slab free out of the
-completion path. What stays queued is only requests still waiting, in
-deadline order, so the monitor thread stops at the first unexpired
-entry after one entry per CPT.
+lnet_handle_send() sets rspt_next_hop_nid under the net lock only, so
+the tracker of a busy MD must stay alive.  When the MD is still held
+by a message, LNetMDUnlink() and the reaper leave the tracker on the
+MD, and the last lnet_msg_detach_md() frees it.
 
-The entries a pass does find expired are taken off the queue and
-cleared from the MD in the same locked section, and reaped after it.
-The previous code left the spliced entries reachable through the MD
-while it worked on them, which is the most plausible source of the
-__list_del_entry_valid trace in the report.
+The reaper takes expired entries off the queue and off the MD in one
+locked section, and yields the CPU in a long batch, coming back for
+the rest in 1 second.  It also keeps the deadline of each queue head
+and skips a CPT with nothing due without taking its lock.
 
-The thread also remembers the deadline of the head it last saw and
-skips a CPT whose queue is empty or whose earliest deadline is in the
-future without taking the resource lock. Entries are queued in deadline
-order, so a head replaced behind its back carries a later deadline: the
-hint can only be early, never late.
-
+Fixes: a57fa1176e74 ("LU-9120 lnet: timeout delayed REPLYs and ACKs")
 HPe-bug-id: LUS-13579
-Change-Id: I628581490bebe8c0b98f037e7313f7ddedf4e4ab
 Signed-off-by: Alexey Lyashkov <alexey.lyashkov@hpe.com>
+Change-Id: I628581490bebe8c0b98f037e7313f7ddedf4e4ab
 
 --- Review History ---
 
@@ -237,3 +230,27 @@ Patch Set 4:
 AI code review results below, please doublecheck
 
 Some concerns, see inline comments. The tracker use-after-free that Chris Walker reproduced on PS2 is still present in PS4. PS4 also adds monitor-interval clamping and the router timer setter, which the commit message doesn't describe. They look independent of reaping the tracker, so could they move to a separate change?
+
+--- Message (patrick bot, 2026-12-09 15:14:58.000000000) ---
+Patch Set 4:
+
+(1 comment)
+
+--- Message (Alexey Lyashkov, 2026-12-09 16:58:22.000000000) ---
+Uploaded patch set 5.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-09 17:01:37.000000000) ---
+Patch Set 5:
+
+(4 comments)
+
+4 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-09 17:04:11.000000000) ---
+Patch Set 5:
+
+Code-wise looks good to me.
