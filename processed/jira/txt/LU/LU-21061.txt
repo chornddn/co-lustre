@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Di Wang
 Reporter:   Di Wang
 Created:    Wed, 28 Oct 2026 23:20:21 +0000
-Updated:    Wed, 4 Nov 2026 19:17:47 +0000
+Updated:    Thu, 3 Dec 2026 19:58:59 +0000
 Links:      Duplicate: duplicates LU-11571; Related: is related to LU-18015
 Attachments: Combined_MDT_OST_Pools.pdf
 
@@ -21,40 +21,293 @@ This proposal adds two kinds of pool, each of which can combine MDTs and OSTs:
 
 MDT0 can't be in either kind of pool, because it can never be skipped or removed. Directories and files can be moved between pools with lfs migrate.
 
---- Comment (JIRAUSER24000, Wed, 28 Oct 2026 23:22:32 +0000) ---
-adilger  does this make sense to you? or is this already in the plate of some one else? Thanks
+--- Comment (gerrit, Thu, 3 Dec 2026 19:58:59 +0000) ---
+"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/70442/
 
---- Comment (adilger, Thu, 29 Oct 2026 23:59:16 +0000) ---
-Hi Di, I read your design and it looks generally OK, but definitely there are some questions I have.  Note that there is already LU-11571 that covers MDT Pools.
+Subject: LU-21061 lmv: fix mkdir -EDQUOT retry with large MDT indices
 
-The plain pools seems straight forward and should definitely be the first thing implemented.  I don't see any significant differences from what is proposed in LU-11571, except no quotas for the MDT pools...  The idea of same-named MDT and OST pools being used together makes sense.
+Project: fs/lustre-release
 
-The usefulness of isolation pools is less clear to me.  At that point, why not just have separate filesystems instead of isolation pools?  The MDTs and OSTs would be isolated into a subdirectory tree and unable to use any of the external MDTs and OSTs (and vice versa).  They would have a root directory "transparent mount", and centralized management of some aspects they are not better than a new mountpoint.  On the minus side, all of the isolation pools would still have a single point of failure with MDT0000.
+Branch: master
 
-Can you explain the primary motivation behind this?  Is it to isolate the MDTs for recovery purposes?  To simplify adding/removing ephemeral capacity to an existing filesystem (though again it wouldn't be clear how that differs from a separate filesystem mountpoint)?  To reduce the blast radius if MDTs (or OSTs) fail permanently and need to be removed?  IMHO, the latter case would be better handled by having metadata redundancy (LMR) and EC to be able to withstand MDT/OST failures more gracefully rather than make it easier to clean up a broken filesystem afterward.
+Current Patch Set: 
 
-For reducing the complexity of N:N recovery for MDTs, I think that there are "softer" methods that can still reduce the complexity without having hard isolation within a filesystem.  For example, with plain MDT+OST pools and a clients mounted therein, there would be a natural limitation of usage by those clients/MDTs/OSTs of nodes outside their pool, so something simple like MDT idle disconnection (LU-18015) could drop most/all client connections to external MDTs, and between MDTs/OSTs inside and outside the pools.  That would eliminate them from recovery most of the time without forcing hard isolation.  Also, it would be possible to have "layered" pools like LMA so that a large group could have 16 MDTs, but then split it into 4 smaller 4-MDT groups for some projects, but use all 16 MDTs for other projects.
+Commit: 55e686bcf6e3cb3d7d416c2ee2399e3e0f1ef9a7
 
-It would still be possible to move files in/out of the pool, hard links, etc. which is important since we had lots of complaints when moving files across PROJID boundaries returned EXDEV like XFS did, until we allow the files to be moved between projects (one at a time) and only the directories need to be recreated.
+--- Comment (JIRAUSER24000, Wed, 4 Nov 2026 19:17:47 +0000) ---
+Patches description by order
 
---- Comment (JIRAUSER24000, Fri, 30 Oct 2026 01:30:37 +0000) ---
-Thanks for the review! adilger  The main motivation is operational. Large systems usually grow in capacity groups: each group is a fixed set of MDTs and OSTs, with their servers, storage and network, that is added, upgraded and serviced as one unit. Because a group shares hardware, firmware and maintenance windows, it also tends to fail as one unit. Isolated pools let a single filesystem treat each group as a failure domain.
+	LU-21104 ptlrpc: make an idle import valid when activated
 
-1. Idle disconnection. Agreed that it helps. With plain pools, clients mostly talk to the MDTs and OSTs of their own pool, so LU-18015 would drop most connections to targets outside it. A client with no connection to an MDT has nothing to replay to it and doesn't hold up its recovery. What it doesn't remove is the MDT-to-MDT dependency. At startup every MDT reads the update log of every other MDT: lod_sub_init_llog() starts a retrieval thread per MDT, and tdtd_replay_ready waits for all of them, then a disconnected MDT may cause the whole recovery hang. So when a whole capacity group fails at once, skipping it still needs either a guarantee that nothing crossed the boundary, or the administrator marking the group offline and accepting that whatever did cross gets repaired later. The boundary rules exist to keep that small and easy to find.
+	lmv: fix mkdir -EDQUOT retry with large MDT indices
 
-2. Moving files across the boundary.  We probably can follow the same model: allow regular files to be renamed and hard-linked across the boundary, and return EXDEV only for directories, so mv recreates directories and moves files one at a time. A moved file keeps its inode on its original MDT until it is migrated. If that group goes offline, the file returns EIO at its new path, but nothing else waits. Rejoin repair then checks cross-pool remote entries instead of only pool roots. I'd make this a per-pool option: by default only directories get EXDEV, and sites that want a strict boundary can apply it to files too.
+	MDT pools (12 patches, fca38bec23 … 50f989c5cd): MDTs in pools, lfs --pool, allocation from pool MDTs, default LMV pool, file objects, pool quotas
 
-3. Layered pools. Yeah, plain pools can do overlap, so a 16-MDT pool with four 4-MDT pools inside it works as is: projects bound to the large pool use all 16 MDTs, and the others use their 4. Isolated pools can layer the same way. The 16-MDT capacity group is the isolated pool, i.e. the failure domain, and the 4-MDT plain pools inside it narrow placement for individual projects. 
+	migration into pools (3 patches): 1e8988d9b5 migrate onto pool MDTs, 05f729e7e0 llapi, 9ca14a2965 lfs migrate -m --with-data
 
-4. MDT0 is a single point of failure today, and each separate filesystem would have its own MDT0 as well. MDT0 can be kept outside isolated pool, on its own highly available hardware. Isolation then shrinks the set of targets whose loss affects everyone from all MDTs to MDT0 alone.
+	lmv: keep deactivated MDTs inactive at mount
 
---- Comment (adilger, Sat, 31 Oct 2026 20:27:39 +0000) ---
-Unlike clients, the MDT could synchronously record locally that it had dropped a connection to the other MDT and avoid doing any recovery in that case.  Whether it deletes the remote llog and creates a new one on the next reconnection, or re-uses the existing one is an implementation detail, but it should not use the remote llog as the basis of whether it needs recovery or not since that defeats the whole purpose of the disconnection.
+	lod: give new stripes of a split dir its default LMV
 
---- Comment (JIRAUSER24000, Sat, 31 Oct 2026 23:50:31 +0000) ---
->Unlike clients, the MDT could synchronously record locally that it had dropped a connection to the other MDT and avoid doing any recovery in that case. Whether it deletes the remote llog and creates a new one on the next reconnection, or re-uses the existing one is an implementation detail, but it should not use the remote llog as the basis of whether it needs recovery or not since that defeats the whole purpose of the disconnection
+	lod: keep the pool of a striped dir in its LMV
 
-Hmm, probably there should not be an isolated pool indeed. Maybe just an "isolated" flag for plain pool, so once the isolated flag is set, any subdirectory will not allowed to be outside of the pool (return -EXDEV), so this is used as an assurance that all subdirectories within the pool are isolated within the pool, so they can be easily migrated, offline, rejoined etc.
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:42 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70460
+
+Subject: LU-21061 lod: keep the pool of a striped dir in its LMV
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: ba7ff44e95b2ecdfc978fd1e1c2f37983b604bbe
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:41 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70459
+
+Subject: LU-21061 lod: give new stripes of a split dir its default LMV
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: cba9ad3453ac4c5ec8d93afe251ffefca6cdcb11
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:41 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70458
+
+Subject: LU-21061 lmv: keep deactivated MDTs inactive at mount
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 18fe4e01f9cd1da83c9d00ca192756911b974602
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:40 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70457
+
+Subject: LU-21061 lfs: add lfs migrate -m --with-data
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 9ca14a29655f5643cc972be584ad291ca5f69c7c
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:39 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70456
+
+Subject: LU-21061 llapi: keep new dirs of a migrated tree in the pool
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 05f729e7e0c121182bdf30623974e4774485a438
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:39 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70455
+
+Subject: LU-21061 lmv: migrate directories onto pool MDTs
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 1e8988d9b5a4793e8c56744952073d926286bd6b
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:38 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70454
+
+Subject: LU-21061 lmv: count only pool MDTs in pool quota usage
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 50f989c5cddce6c469c516714aca2e9396b9368d
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:37 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70453
+
+Subject: LU-21061 quota: add inode limits to pools with MDTs
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: e26a35aa32d6b5dfa7fa5c4e5b551b058b4cc711
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:36 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70452
+
+Subject: LU-21061 lod: put new file objects on directory pool
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 8eca96f61a97ecdca4901773ab9df721a4ec293c
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:36 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70451
+
+Subject: LU-21061 llite: keep default LMV pool when inheriting
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: b6d168f7f63360545d599fef7828ed34d8b3be8c
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:35 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70450
+
+Subject: LU-21061 lod: keep default LMV pool for subdirectories
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: efbee6824549503e77a72ed82f801b13198143c7
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:34 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70449
+
+Subject: LU-21061 lmv: create subdirectories on pool MDTs
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 3a4606048be445a048e743ee7d918af67e3ea597
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:34 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70448
+
+Subject: LU-21061 lod: allocate directory stripes from pool MDTs
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: ba8dcaddc395f66050e46cd1a7015c2fc6430029
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:33 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70447
+
+Subject: LU-21061 lfs: add --pool to setdirstripe and mkdir
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 9e07da0e98857471460172dbd80ae0e5291eced0
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:32 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70446
+
+Subject: LU-21061 lmv: track MDT pool members on clients
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 3cbc7fa92b08b70ee6ac0f0843ec3938083218e3
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:31 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70445
+
+Subject: LU-21061 lov: list MDT pool members on clients
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: b4160c8919e57cd2dfdaac90a55668985bab796d
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:31 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70444
+
+Subject: LU-21061 mgs: allow adding MDTs to pools
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: f7b9a29924e760cf9f02efef94fc8a8faee6978e
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:30 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70443
+
+Subject: LU-21061 lod: keep MDT pool members apart from OSTs
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: fca38bec233b0530328c3dea477a215b58700a81
+
+--- Comment (gerrit, Wed, 4 Nov 2026 19:15:29 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70442
+
+Subject: LU-21061 lmv: fix mkdir -EDQUOT retry with large MDT indices
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 3445b5c97da3f1d5608ed2f32af0d8a324d633b9
+
+--- Comment (JIRAUSER24000, Tue, 3 Nov 2026 23:03:03 +0000) ---
+Thanks for the numbers! adilger  I had not realised that the statfs refresh alone keeps every MDT-MDT OSP busy today. I agree that an IDLE marker, which needs no admin action and no pools, is worth implementing, let me add it to this series. Thanks!
+
+Though the isolated attribute could be useful for pools,
+
+	guarantee that no subdirectory or file crosses the pool's boundary, rather than relying on a default layout that any user can override;
+
+	keep what depends on both sides of the boundary small and known, so that taking a pool offline and back online can safely skip recovery with its MDTs and leave only the boundary entries to check.
+
+Either way, I will move isolated pools out of this patch series for now.
 
 --- Comment (adilger, Tue, 3 Nov 2026 10:32:25 +0000) ---
 [Claude] I measured whether MDT-MDT idle disconnect would be worthwhile, i.e. if the reconnect cost is small compared to the idle time. Setup: master 718341860213, 4 MDTs + 4 OSTs on one VM (0@lo, timeout=20).
@@ -119,277 +372,37 @@ The longest gap was 1241s. Even with sanity running continuously, each MDT pair 
 
 Conclusion: the reconnect cost (ms) is about 10^4 times smaller than the idle intervals worth disconnecting for, so MDT-MDT idle disconnect with a local IDLE marker that lets lod_sub_recovery_thread() skip an idle MDT looks worthwhile. That would remove the tdtd_replay_ready dependency on MDTs that had no recent cross-MDT activity, without needing an isolated pool.
 
---- Comment (JIRAUSER24000, Tue, 3 Nov 2026 23:03:03 +0000) ---
-Thanks for the numbers! adilger  I had not realised that the statfs refresh alone keeps every MDT-MDT OSP busy today. I agree that an IDLE marker, which needs no admin action and no pools, is worth implementing, let me add it to this series. Thanks!
+--- Comment (JIRAUSER24000, Sat, 31 Oct 2026 23:50:31 +0000) ---
+>Unlike clients, the MDT could synchronously record locally that it had dropped a connection to the other MDT and avoid doing any recovery in that case. Whether it deletes the remote llog and creates a new one on the next reconnection, or re-uses the existing one is an implementation detail, but it should not use the remote llog as the basis of whether it needs recovery or not since that defeats the whole purpose of the disconnection
 
-Though the isolated attribute could be useful for pools,
+Hmm, probably there should not be an isolated pool indeed. Maybe just an "isolated" flag for plain pool, so once the isolated flag is set, any subdirectory will not allowed to be outside of the pool (return -EXDEV), so this is used as an assurance that all subdirectories within the pool are isolated within the pool, so they can be easily migrated, offline, rejoined etc.
 
-	guarantee that no subdirectory or file crosses the pool's boundary, rather than relying on a default layout that any user can override;
+--- Comment (adilger, Sat, 31 Oct 2026 20:27:39 +0000) ---
+Unlike clients, the MDT could synchronously record locally that it had dropped a connection to the other MDT and avoid doing any recovery in that case.  Whether it deletes the remote llog and creates a new one on the next reconnection, or re-uses the existing one is an implementation detail, but it should not use the remote llog as the basis of whether it needs recovery or not since that defeats the whole purpose of the disconnection.
 
-	keep what depends on both sides of the boundary small and known, so that taking a pool offline and back online can safely skip recovery with its MDTs and leave only the boundary entries to check.
+--- Comment (JIRAUSER24000, Fri, 30 Oct 2026 01:30:37 +0000) ---
+Thanks for the review! adilger  The main motivation is operational. Large systems usually grow in capacity groups: each group is a fixed set of MDTs and OSTs, with their servers, storage and network, that is added, upgraded and serviced as one unit. Because a group shares hardware, firmware and maintenance windows, it also tends to fail as one unit. Isolated pools let a single filesystem treat each group as a failure domain.
 
-Either way, I will move isolated pools out of this patch series for now.
+1. Idle disconnection. Agreed that it helps. With plain pools, clients mostly talk to the MDTs and OSTs of their own pool, so LU-18015 would drop most connections to targets outside it. A client with no connection to an MDT has nothing to replay to it and doesn't hold up its recovery. What it doesn't remove is the MDT-to-MDT dependency. At startup every MDT reads the update log of every other MDT: lod_sub_init_llog() starts a retrieval thread per MDT, and tdtd_replay_ready waits for all of them, then a disconnected MDT may cause the whole recovery hang. So when a whole capacity group fails at once, skipping it still needs either a guarantee that nothing crossed the boundary, or the administrator marking the group offline and accepting that whatever did cross gets repaired later. The boundary rules exist to keep that small and easy to find.
 
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:29 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70442
+2. Moving files across the boundary.  We probably can follow the same model: allow regular files to be renamed and hard-linked across the boundary, and return EXDEV only for directories, so mv recreates directories and moves files one at a time. A moved file keeps its inode on its original MDT until it is migrated. If that group goes offline, the file returns EIO at its new path, but nothing else waits. Rejoin repair then checks cross-pool remote entries instead of only pool roots. I'd make this a per-pool option: by default only directories get EXDEV, and sites that want a strict boundary can apply it to files too.
 
-Subject: LU-21061 lmv: fix mkdir -EDQUOT retry with large MDT indices
+3. Layered pools. Yeah, plain pools can do overlap, so a 16-MDT pool with four 4-MDT pools inside it works as is: projects bound to the large pool use all 16 MDTs, and the others use their 4. Isolated pools can layer the same way. The 16-MDT capacity group is the isolated pool, i.e. the failure domain, and the 4-MDT plain pools inside it narrow placement for individual projects. 
 
-Project: fs/lustre-release
+4. MDT0 is a single point of failure today, and each separate filesystem would have its own MDT0 as well. MDT0 can be kept outside isolated pool, on its own highly available hardware. Isolation then shrinks the set of targets whose loss affects everyone from all MDTs to MDT0 alone.
 
-Branch: master
+--- Comment (adilger, Thu, 29 Oct 2026 23:59:16 +0000) ---
+Hi Di, I read your design and it looks generally OK, but definitely there are some questions I have.  Note that there is already LU-11571 that covers MDT Pools.
 
-Current Patch Set: 1
+The plain pools seems straight forward and should definitely be the first thing implemented.  I don't see any significant differences from what is proposed in LU-11571, except no quotas for the MDT pools...  The idea of same-named MDT and OST pools being used together makes sense.
 
-Commit: 3445b5c97da3f1d5608ed2f32af0d8a324d633b9
+The usefulness of isolation pools is less clear to me.  At that point, why not just have separate filesystems instead of isolation pools?  The MDTs and OSTs would be isolated into a subdirectory tree and unable to use any of the external MDTs and OSTs (and vice versa).  They would have a root directory "transparent mount", and centralized management of some aspects they are not better than a new mountpoint.  On the minus side, all of the isolation pools would still have a single point of failure with MDT0000.
 
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:30 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70443
+Can you explain the primary motivation behind this?  Is it to isolate the MDTs for recovery purposes?  To simplify adding/removing ephemeral capacity to an existing filesystem (though again it wouldn't be clear how that differs from a separate filesystem mountpoint)?  To reduce the blast radius if MDTs (or OSTs) fail permanently and need to be removed?  IMHO, the latter case would be better handled by having metadata redundancy (LMR) and EC to be able to withstand MDT/OST failures more gracefully rather than make it easier to clean up a broken filesystem afterward.
 
-Subject: LU-21061 lod: keep MDT pool members apart from OSTs
+For reducing the complexity of N:N recovery for MDTs, I think that there are "softer" methods that can still reduce the complexity without having hard isolation within a filesystem.  For example, with plain MDT+OST pools and a clients mounted therein, there would be a natural limitation of usage by those clients/MDTs/OSTs of nodes outside their pool, so something simple like MDT idle disconnection (LU-18015) could drop most/all client connections to external MDTs, and between MDTs/OSTs inside and outside the pools.  That would eliminate them from recovery most of the time without forcing hard isolation.  Also, it would be possible to have "layered" pools like LMA so that a large group could have 16 MDTs, but then split it into 4 smaller 4-MDT groups for some projects, but use all 16 MDTs for other projects.
 
-Project: fs/lustre-release
+It would still be possible to move files in/out of the pool, hard links, etc. which is important since we had lots of complaints when moving files across PROJID boundaries returned EXDEV like XFS did, until we allow the files to be moved between projects (one at a time) and only the directories need to be recreated.
 
-Branch: master
-
-Current Patch Set: 1
-
-Commit: fca38bec233b0530328c3dea477a215b58700a81
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:31 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70444
-
-Subject: LU-21061 mgs: allow adding MDTs to pools
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: f7b9a29924e760cf9f02efef94fc8a8faee6978e
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:31 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70445
-
-Subject: LU-21061 lov: list MDT pool members on clients
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: b4160c8919e57cd2dfdaac90a55668985bab796d
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:32 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70446
-
-Subject: LU-21061 lmv: track MDT pool members on clients
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 3cbc7fa92b08b70ee6ac0f0843ec3938083218e3
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:33 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70447
-
-Subject: LU-21061 lfs: add --pool to setdirstripe and mkdir
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 9e07da0e98857471460172dbd80ae0e5291eced0
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:34 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70448
-
-Subject: LU-21061 lod: allocate directory stripes from pool MDTs
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: ba8dcaddc395f66050e46cd1a7015c2fc6430029
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:34 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70449
-
-Subject: LU-21061 lmv: create subdirectories on pool MDTs
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 3a4606048be445a048e743ee7d918af67e3ea597
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:35 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70450
-
-Subject: LU-21061 lod: keep default LMV pool for subdirectories
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: efbee6824549503e77a72ed82f801b13198143c7
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:36 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70451
-
-Subject: LU-21061 llite: keep default LMV pool when inheriting
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: b6d168f7f63360545d599fef7828ed34d8b3be8c
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:36 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70452
-
-Subject: LU-21061 lod: put new file objects on directory pool
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 8eca96f61a97ecdca4901773ab9df721a4ec293c
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:37 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70453
-
-Subject: LU-21061 quota: add inode limits to pools with MDTs
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: e26a35aa32d6b5dfa7fa5c4e5b551b058b4cc711
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:38 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70454
-
-Subject: LU-21061 lmv: count only pool MDTs in pool quota usage
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 50f989c5cddce6c469c516714aca2e9396b9368d
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:39 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70455
-
-Subject: LU-21061 lmv: migrate directories onto pool MDTs
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 1e8988d9b5a4793e8c56744952073d926286bd6b
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:39 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70456
-
-Subject: LU-21061 llapi: keep new dirs of a migrated tree in the pool
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 05f729e7e0c121182bdf30623974e4774485a438
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:40 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70457
-
-Subject: LU-21061 lfs: add lfs migrate -m --with-data
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 9ca14a29655f5643cc972be584ad291ca5f69c7c
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:41 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70458
-
-Subject: LU-21061 lmv: keep deactivated MDTs inactive at mount
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 18fe4e01f9cd1da83c9d00ca192756911b974602
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:41 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70459
-
-Subject: LU-21061 lod: give new stripes of a split dir its default LMV
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: cba9ad3453ac4c5ec8d93afe251ffefca6cdcb11
-
---- Comment (gerrit, Wed, 4 Nov 2026 19:15:42 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70460
-
-Subject: LU-21061 lod: keep the pool of a striped dir in its LMV
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: ba7ff44e95b2ecdfc978fd1e1c2f37983b604bbe
-
---- Comment (JIRAUSER24000, Wed, 4 Nov 2026 19:17:47 +0000) ---
-Patches description by order
-
-	LU-21104 ptlrpc: make an idle import valid when activated
-
-	lmv: fix mkdir -EDQUOT retry with large MDT indices
-
-	MDT pools (12 patches, fca38bec23 … 50f989c5cd): MDTs in pools, lfs --pool, allocation from pool MDTs, default LMV pool, file objects, pool quotas
-
-	migration into pools (3 patches): 1e8988d9b5 migrate onto pool MDTs, 05f729e7e0 llapi, 9ca14a2965 lfs migrate -m --with-data
-
-	lmv: keep deactivated MDTs inactive at mount
-
-	lod: give new stripes of a split dir its default LMV
-
-	lod: keep the pool of a striped dir in its LMV
+--- Comment (JIRAUSER24000, Wed, 28 Oct 2026 23:22:32 +0000) ---
+adilger  does this make sense to you? or is this already in the plate of some one else? Thanks

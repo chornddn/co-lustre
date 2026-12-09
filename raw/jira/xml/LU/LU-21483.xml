@@ -1,0 +1,140 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21483] LFU: device stream scans only inside each read</title>
+                <link>https://jira.whamcloud.com/browse/LU-21483</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;&lt;tt&gt;llapi_scan_open()&lt;/tt&gt; with &lt;tt&gt;LFU_SOURCE_DEVICE&lt;/tt&gt; scans inside &lt;tt&gt;llapi_scan_read()&lt;/tt&gt;: &lt;tt&gt;lfu_dev_read()&lt;/tt&gt; runs the backend's &lt;tt&gt;sb_scan_chunk()&lt;/tt&gt; until the caller's buffer is full, then returns. Nothing scans while the consumer works on what it read, so the scan time and the consumer's time add up. This is what &lt;a href="https://jira.whamcloud.com/browse/LU-21455" title="LFU: namespace stream walkers wait for every read" class="issue-link" data-issue-key="LU-21455"&gt;LU-21455&lt;/a&gt; fixes for the namespace stream.&lt;/p&gt;
+
+&lt;p&gt;A read that fills the buffer part way through a scan unit also costs a restart: the next read seeks to the block group that holds its cursor and walks the group's inode table again up to that point. With small reads this dominates.&lt;/p&gt;
+
+&lt;p&gt;Measured on a one-node VM (4 vCPU), an unmounted ldiskfs MDT image with 249,706 objects, page cache warm, median of 3 runs. Same library build in every arm.&lt;/p&gt;
+
+&lt;p&gt;Restart cost, no work per object:&lt;/p&gt;
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;slots per read&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;reads&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;time&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;1&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;1315&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;2.27 s&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;8&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;165&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;0.41 s&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;64&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;21&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;0.20 s&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;p&gt;Skipping inodes below the cursor in the backend recovers only a quarter of it (1 slot: 2.50 s to 1.87 s), because libext2fs walks the table again either way.&lt;/p&gt;
+
+&lt;p&gt;Overlap, 64 slots per read, CPU work per object in the consumer. "Producer" is a reader thread in front of the consumer, with the current API, which is the most the library change can give:&lt;/p&gt;
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;work per object&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;current&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;producer&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;1 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;0.49 s&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;0.29 s&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;2 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;0.75 s&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;0.54 s&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;5 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;1.47 s&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;1.29 s&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;p&gt;&lt;tt&gt;lfs find --device&lt;/tt&gt; on the same image: 0.70 s when it prints every object, 0.29 s when nothing matches, 0.25 s for the scan alone. Most of a printing run is &lt;tt&gt;lfs find&lt;/tt&gt;'s own work, during which the scan waits.&lt;/p&gt;
+
+&lt;p&gt;Proposed change, as in &lt;a href="https://jira.whamcloud.com/browse/LU-21455" title="LFU: namespace stream walkers wait for every read" class="issue-link" data-issue-key="LU-21455"&gt;LU-21455&lt;/a&gt;: a thread of the stream's own runs &lt;tt&gt;sb_scan_chunk()&lt;/tt&gt; and fills chunks from a pool bounded by the last read's &lt;tt&gt;max_slots&lt;/tt&gt;. &lt;tt&gt;llapi_scan_read()&lt;/tt&gt; copies them out. The scan keeps its place across reads, so the restart goes away. A read from any cursor but the stream's own stops the thread and starts it again at that cursor. The thread is the only user of the backend's worker context. &lt;tt&gt;lsop_filter&lt;/tt&gt; then runs in that thread, not the caller's, so &lt;tt&gt;llapi_scan_open(3)&lt;/tt&gt; has to say so, as it already does for a namespace walk. No interface changes.&lt;/p&gt;</description>
+                <environment />
+        <key id="101318">LU-21483</key>
+            <summary>LFU: device stream scans only inside each read</summary>
+                <type id="4" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11310&amp;avatarType=issuetype">Improvement</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="hnishida">Hiroshi Nishida</reporter>
+                        <labels>
+                    </labels>
+                <created>Tue, 8 Dec 2026 17:12:55 +0000</created>
+                <updated>Tue, 8 Dec 2026 17:39:47 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="508427" author="gerrit" created="Tue, 8 Dec 2026 17:39:47 +0000">&lt;p&gt;"Hiroshi Nishida &amp;lt;hnishida@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/72302" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/72302&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21483" title="LFU: device stream scans only inside each read" class="issue-link" data-issue-key="LU-21483"&gt;LU-21483&lt;/a&gt; llapi: keep a device scan going between reads&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: dcc10f297f374bf41e24f121d44514f0ca93cbde&lt;/p&gt;</comment>
+                    </comments>
+                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="99321">LU-20730</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="101285">LU-21455</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i0752f:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

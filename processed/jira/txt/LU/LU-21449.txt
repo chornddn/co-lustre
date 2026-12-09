@@ -1,0 +1,70 @@
+Key:        LU-21449
+Summary:    TCU - lfs trash unrm hangs indefinitely on FIFO files where as it fails with (ENOTTY/EINVAL) for special files (CHAR/BLOCK) and works cleanly for symlinks.
+Link:       https://jira.whamcloud.com/browse/LU-21449
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Xiyang Wang
+Reporter:   Xiyang Wang
+Created:    Sat, 5 Dec 2026 14:08:08 +0000
+Updated:    Mon, 7 Dec 2026 15:51:45 +0000
+
+--- Description ---
+Summary
+
+When restoring special files from .Trash via lfs trash unrm:
+
+	Named pipes (FIFOs, S_ISFIFO): lfs trash unrm calls openat(..., O_RDONLY|O_NOFOLLOW) without O_NONBLOCK, causing the process to block indefinitely until a writer opens the pipe. Once unblocked, it calls ioctl(..., FS_IOC_GETFLAGS, ...) on the pipe fd, which fails with -1 ENOTTY (Inappropriate ioctl for device, exit code 25).
+
+	Character devices (S_ISCHR): openat(..., O_RDONLY|O_NOFOLLOW) opens the device node (1, 3), and ioctl(..., FS_IOC_GETFLAGS, ...) fails with -1 ENOTTY (25), leaving the device node unrecovered in .Trash.
+
+	Block devices (S_ISBLK): openat(..., O_RDONLY|O_NOFOLLOW) opens the device node (7, 0), and ioctl(..., FS_IOC_GETFLAGS, ...) fails with -1 EINVAL (Invalid argument, exit code 22), leaving the device node unrecovered in .Trash.
+
+	Symbolic links (S_ISLNK): openat(..., O_RDONLY|O_NOFOLLOW) returns -1 ELOOP as expected, unrm uses directory/metadata ioctls (_IOC(_IOC_WRITE, 0x66, 0xfd, 0x10c)), and recovery succeeds (exit 0).
+
+ 
+
+Impact
+
+	Automated tests and interactive sessions running lfs trash unrm on FIFOs can hang indefinitely (leaving orphaned processes under PPID 1).
+
+	Restoring directories or special file entries containing FIFOs, character devices, or block devices fails with FS_IOC_GETFLAGS errors (ENOTTY / EINVAL) and leaves the entry in .Trash.
+
+ 
+
+Repro Steps 
+
+1. FIFO (S_ISFIFO) Hang and ENOTTY Failure
+
+	Create a FIFO/Named Pipe in a directory and Delete a it. so it resides in .Trash (for example, /lustre/x2es5051/client/tcu_special_file_tests/TCU-SF-002/.Trash/fifo1).
+
+	Run lfs trash unrm /lustre/x2es5051/client/tcu_special_file_tests/TCU-SF-002/.Trash/fifo1 without a writer open on the FIFO.
+
+	Observe the process blocks in fifo_open -> wait_for_partner -> pipe_wait inside openat(..., O_RDONLY|O_NOFOLLOW).
+
+2. Character Device (S_ISCHR) ENOTTY Failure
+
+	create a character device node: mknod "$D/char-dev" c 1 3 in a directory.
+
+	Remove $D/char-dev so it moves to $D/.Trash/char-dev.
+
+	Run strace -f -e trace=openat,ioctl lfs trash unrm "$D/.Trash/char-dev".
+
+3. Block Device (S_ISBLK) EINVAL Failure
+
+	create a block device node: mknod "$D/blk-dev" b 7 0 in a directory.
+
+	Remove $D/blk-dev so it moves to $D/.Trash/blk-dev.
+
+	Run strace -f -e trace=openat,ioctl lfs trash unrm "$D/.Trash/blk-dev".
+
+4. Symbolic Link (S_ISLNK) Baseline Comparison
+
+	create a symlink: ln -s /lustre/x2es5051/client/nonexistent_target "$D/sym-link".
+
+	Remove $D/sym-link so it moves to $D/.Trash/sym-link.
+
+	Run strace -f -e trace=openat,ioctl,readlink,symlink,lstat lfs trash unrm "$D/.Trash/sym-link"
+
+	It completes the recovery cleanly.

@@ -1,0 +1,34 @@
+Key:        LU-21456
+Summary:    unaligned O_DIRECT read returns success and stale data when its RPC fails
+Link:       https://jira.whamcloud.com/browse/LU-21456
+Type:       Bug
+Priority:   Medium
+Status:     Closed
+Resolution: Fixed
+Assignee:   WC Triage
+Reporter:   Ronnie Sahlberg
+Created:    Mon, 7 Dec 2026 02:49:52 +0000
+Updated:    Mon, 7 Dec 2026 08:04:45 +0000
+Resolved:   Mon, 7 Dec 2026 08:04:39 +0000
+
+--- Description ---
+A read of a file with unaligned O_DIRECT (one that goes through the clio bounce buffers, e.g. a 4KiB read at a 512-byte offset, or any read of an encrypted file with unaligned_dio) returns success and the DIO buffer pool's stale pages when the read's RPC fails. The application gets neither an error nor its own data. Nothing in dmesg or the application's return value shows that the read failed.
+
+Cause: cl_sub_dio_end() in lustre/obdclass/cl_io.c copies the bounce buffer into the application's pages and replaces the sub-dio's result with the count of bytes copied:
+
+        ret = cl_dio_pool_copy(csd->csd_dio_pool_buf, csd->csd_sdio,
+                               csd->csd_frag, csd_decrypt, &via);
+        cl_sync_io_note(env, &csd->csd_sync, ret);
+
+so a sub-dio whose read failed with e.g. -EIO is noted as complete with that byte count, and the read as a whole returns success.
+
+Affected versions: 7194eb6431 ("LU-13805 clio: bounce buffer for unaligned DIO") added the copy, so this affects 2.15.59 and later, and is in b2_16 and b2_17. It is not specific to EC or FLR files: any unaligned or bounced O_DIRECT read can lose a failed RPC's error.
+
+Fix: skip the copy and keep the sub-dio's error when the read failed. The patch is "LU-21456 obdclass: keep the error of an unaligned direct read" (change 72056) with sanity/119v, which fails the bulk of an unaligned direct read on the OST and expects the read to fail.
+
+Found while adding read races to unaligned and encrypted direct reads, where the lost error showed up as silent corruption.
+
+--- Comment (JIRAUSER19283, Mon, 7 Dec 2026 08:04:39 +0000) ---
+Fixed on master by d21237404d ("LU-19536 obdclass: keep a failed unaligned DIO read error"): cl_sub_dio_end() now keeps the sub-dio's error and skips the copy into the application when the read failed, and sanity/119x checks both that such a read fails and that no stale bounce-buffer data is returned.
+
+This ticket was filed from an AI review of the LU-21408 read-deadline series before that fix landed. The matching change, Gerrit 72056, has been abandoned as redundant.

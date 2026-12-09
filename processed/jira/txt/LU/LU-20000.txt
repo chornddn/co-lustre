@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Cyril Bordage
 Reporter:   Cyril Bordage
 Created:    Mon, 16 Mar 2026 13:49:53 +0000
-Updated:    Mon, 30 Nov 2026 19:11:10 +0000
+Updated:    Tue, 8 Dec 2026 14:18:37 +0000
 Labels:     IPv6
 Links:      Related: is related to  LU-18417; Related: is related to LU-20246
 
@@ -86,16 +86,52 @@ net:
             peer_buffer_credits: 
             credits:
 
---- Comment (cbordage, Mon, 16 Mar 2026 14:02:55 +0000) ---
-I will have two patches to address this issue. The first patch will be pushed soon.
+--- Comment (cbordage, Tue, 8 Dec 2026 14:18:37 +0000) ---
+chrisw I don't think you need to base your patch on 71261.
 
---- Comment (cbordage, Thu, 2 Apr 2026 22:11:26 +0000) ---
-FYI, the previous patch fixes only the old API. Another patch will be implemented for netlink.
+--- Comment (cbordage, Tue, 8 Dec 2026 14:12:43 +0000) ---
+Thanks for the analysis, Chris. This is already tracked by LU-18061. Your finding is the cause, and the list of keys is wider than what the ticket says (map_on_demand, fmr_*, ntx too).
 
---- Comment (gerrit, Sun, 10 May 2026 22:35:52 +0000) ---
-"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/65055/
+So, please use LU-18061. I would be glad to review it. Thank you.
 
-Subject: LU-20000 lnetctl: bad CPTs/tunables during import
+--- Comment (chrisw, Mon, 7 Dec 2026 22:55:55 +0000) ---
+o2ib LND tunables are still dropped by netlink "lnetctl import" on current master (with 66707 merged).
+
+Reproducer, on an o2ib node:
+
+net:
+    - net type: o2ib
+      local NI(s):
+        - interfaces:
+              0: ib0
+          tunables:
+              peer_credits: 32
+          lnd tunables:
+              concurrent_sends: 64
+
+# lnetctl net del --net o2ib
+# lnetctl import o2ib.yaml
+# lnetctl net show -v --net o2ib | grep -A3 "lnd tunables"
+            lnd tunables:
+                  peercredits_hiw: 16
+                  concurrent_sends: 32
+
+64 is within the allowed range (peer_credits/2 .. 2*peer_credits), so the kernel clamp is not the cause.
+
+Cause: since LU-19386 (1b3c10b835 "lnet: use ip2nets handler for net sequence"), "net:" blocks go through handle_net_config_sequence(), and yaml_lnet_config_ni() rebuilds the netlink request. Before that, jt_import() passed the block to the kernel unchanged, and lnet_genl_parse_lnd_tunables()/kiblnd_nl_set() applied every o2ib key. LU-19919 added parsing of peercredits_hiw, concurrent_sends, map_on_demand, fmr_* and ntx to handle_lnd_tunable(). But the "lnd tunables" block in yaml_lnet_config_ni() only emits conns_per_peer, tos and the kfi keys, and is only sent when one of those is set. The o2ib values are parsed, then silently dropped, and the NI gets the module defaults. peercredits_hiw is dropped too; it only looks right when the requested value equals the default.
+
+Affected: 2.16.60 and later, including 2.17.0. 2.16.x does not have LU-19386. --old-api is a separate path (yaml_extract_o2ib_tun()) and still reads concurrent_sends. Workaround: "options ko2iblnd concurrent_sends=N" in modprobe.d, since the netlink path fills in module defaults before applying the keys it received.
+
+The current sanity-lnet import tests use only conns_per_peer/tos, so this path isn't covered on tcp test nodes.
+
+Proposed fix: make yaml_lnet_config_ni() emit the o2ib tunables when they are set (peercredits_hiw, concurrent_sends, map_on_demand, fmr_pool_size, fmr_flush_trigger, fmr_cache, ntx), and include them in the condition that decides whether to send the block. Add a test that imports concurrent_sends and checks "net show" (o2ib only, or skipped on tcp).
+
+Cyril, do you want this under LU-20000 on top of 71261, or as a separate ticket? Happy to push the patch, or leave it to you if it fits your series.
+
+--- Comment (gerrit, Wed, 25 Nov 2026 05:37:43 +0000) ---
+"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/66707/
+
+Subject: LU-20000 lnetctl: bad CPTs/tunables with NL import
 
 Project: fs/lustre-release
 
@@ -103,10 +139,39 @@ Branch: master
 
 Current Patch Set: 
 
-Commit: 18bc6c4a54786efec127a92ffa6559dcac3e9e88
+Commit: c78d9aff9cde8182f24eba3cfbdd3d10a351adb0
 
---- Comment (pjo, Mon, 11 May 2026 02:08:05 +0000) ---
-Merged for 2.18
+--- Comment (gerrit, Fri, 20 Nov 2026 23:52:02 +0000) ---
+"Cyril Bordage " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71261
+
+Subject: LU-20000 lnet: fix per-NI import and tunables warning
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 20c78275c1e118a5e29a92c9b5e4a7beac07c52d
+
+--- Comment (JIRAUSER24100, Tue, 13 Oct 2026 20:01:38 +0000) ---
+Moving fix version to 2.19 as part of 2.18 release preparation.  If you feel this patch is urgent for 2.18, you can put this back. Note this doesn't stop it landing if ready: if the patch is ready and reviewed, it can still land for 2.18.
+
+--- Comment (gerrit, Thu, 18 Jun 2026 07:06:59 +0000) ---
+"Cyril Bordage " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/66707
+
+Subject: LU-20000 lnetctl: bad CPTs/tunables during import
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 15cdf9946d5a3634d383452e2055b4501b44fda6
+
+--- Comment (cbordage, Fri, 12 Jun 2026 14:20:27 +0000) ---
+It seems that having several net-spec for ip2nets is not a way (LU-19436). So, since there is no need for that in "ip2nets" yet, I will keep in only for "net". We will see when the feature will be needed.
 
 --- Comment (cbordage, Fri, 12 Jun 2026 12:10:16 +0000) ---
 I am working on the fix for netlink and the patch (not pushed yet) works with regular net import.
@@ -169,11 +234,11 @@ Why did you remove "local NI(s):"? Do you want it optional (to be more like ip2n
 
 YAML format is kind of a mess because of compatibility and updates. I am trying to fix these issues and keep something clean and simple.
 
---- Comment (cbordage, Fri, 12 Jun 2026 14:20:27 +0000) ---
-It seems that having several net-spec for ip2nets is not a way (LU-19436). So, since there is no need for that in "ip2nets" yet, I will keep in only for "net". We will see when the feature will be needed.
+--- Comment (pjo, Mon, 11 May 2026 02:08:05 +0000) ---
+Merged for 2.18
 
---- Comment (gerrit, Thu, 18 Jun 2026 07:06:59 +0000) ---
-"Cyril Bordage " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/66707
+--- Comment (gerrit, Sun, 10 May 2026 22:35:52 +0000) ---
+"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/65055/
 
 Subject: LU-20000 lnetctl: bad CPTs/tunables during import
 
@@ -181,35 +246,12 @@ Project: fs/lustre-release
 
 Branch: master
 
-Current Patch Set: 1
-
-Commit: 15cdf9946d5a3634d383452e2055b4501b44fda6
-
---- Comment (JIRAUSER24100, Tue, 13 Oct 2026 20:01:38 +0000) ---
-Moving fix version to 2.19 as part of 2.18 release preparation.  If you feel this patch is urgent for 2.18, you can put this back. Note this doesn't stop it landing if ready: if the patch is ready and reviewed, it can still land for 2.18.
-
---- Comment (gerrit, Fri, 20 Nov 2026 23:52:02 +0000) ---
-"Cyril Bordage " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71261
-
-Subject: LU-20000 lnet: fix per-NI import and tunables warning
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 20c78275c1e118a5e29a92c9b5e4a7beac07c52d
-
---- Comment (gerrit, Wed, 25 Nov 2026 05:37:43 +0000) ---
-"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/66707/
-
-Subject: LU-20000 lnetctl: bad CPTs/tunables with NL import
-
-Project: fs/lustre-release
-
-Branch: master
-
 Current Patch Set: 
 
-Commit: c78d9aff9cde8182f24eba3cfbdd3d10a351adb0
+Commit: 18bc6c4a54786efec127a92ffa6559dcac3e9e88
+
+--- Comment (cbordage, Thu, 2 Apr 2026 22:11:26 +0000) ---
+FYI, the previous patch fixes only the old API. Another patch will be implemented for netlink.
+
+--- Comment (cbordage, Mon, 16 Mar 2026 14:02:55 +0000) ---
+I will have two patches to address this issue. The first patch will be pushed soon.

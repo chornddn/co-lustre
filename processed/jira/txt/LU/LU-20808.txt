@@ -8,20 +8,17 @@ Resolution: Unresolved
 Assignee:   Di Wang
 Reporter:   Di Wang
 Created:    Wed, 23 Sep 2026 03:40:59 +0000
-Updated:    Wed, 2 Dec 2026 05:42:22 +0000
+Updated:    Mon, 7 Dec 2026 18:47:07 +0000
 Links:      Related: is related to  LU-19189; Related: is related to  LU-19038; Related: is related to  LU-17821; Related: is related to  LU-7427; Related: is related to  LU-7426; Related: is related to LU-20879; Related: is related to LU-10938; Related: is related to LU-20831
 Attachments: Lustre wire struct protocol review.pdf, Reduce DNE Cross-MDT Metadata RPC.pdf
 
 --- Description ---
 Introduce new cross-MDT intent to save some cross-MDT RPCs. Here is the proposal, please check the desgin. Reduce DNE Cross-MDT Metadata RPC.pdf
 
---- Comment (JIRAUSER24000, Wed, 23 Sep 2026 03:42:56 +0000) ---
-adilger laisiyao bzzz  Sorry I do not have right to create new page on wiki right now. So I upload the design here.  Do you think it make sense?
+--- Comment (gerrit, Mon, 7 Dec 2026 18:47:07 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72240
 
---- Comment (gerrit, Wed, 23 Sep 2026 23:46:47 +0000) ---
-"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69170
-
-Subject: LU-20808 mdt: skip subdir check for non-dir rename
+Subject: LU-20808 target: skip remote FID check in ost_out
 
 Project: fs/lustre-release
 
@@ -29,242 +26,23 @@ Branch: master
 
 Current Patch Set: 1
 
-Commit: ae26d3201ad52e1c3de7b77cc35ec37dd81eee13
+Commit: 26492835cded46a817c3cc42a50053dd1d80a7e6
 
---- Comment (adilger, Thu, 24 Sep 2026 00:19:37 +0000) ---
-diwa thanks for the document. Definitely improving DNE performance is of interest to many people. I think there are two main areas that can be improved:
+--- Comment (gerrit, Thu, 3 Dec 2026 19:18:45 +0000) ---
+"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/69446/
 
-	RPC protocol optimization as you discuss here, to reduce or completely eliminate round-trip times. Your document already discusses this in detail.
-
-	reducing DNE recovery llog overhead/serialization, as proposed in LU-7426 and LU-7427. Alex has been doing work in this area for some time (in particular indexed llog) that would reduce the needless serialization and sync writes that were added to avoid 1-bit writes to the remote llog over OUT.
-
-I think the two optimizations could potentially be done independently, but if we are already making a protocol change/OBD_CONNECT2_xxx for one of them, then it would be simpler to have that compatibility check cover both of these changes.
-
-Some review comments from AI review of your document.  One issue that appears with the benchmarks is that the rr=2 testing appears to mostly generate remote-MDT rename operations, so the "local MDT" slowdown for crossdir rename is likely caused by BFL overhead and the conclusion that it doesn't matter whether the directory is local or remote is wrong.
-
-There is a slowdown for renames across pathnames that cross into a remote MDT but land back on the same MDT due to an unnecessary mdo_is_subdir() call (which is Read 1 in the design) when renaming regular files that cannot be ancestors of any directory.  This overhead increases with the number of directories crossed by the rename.
-
-Major issues
-
-	Thread starvation or deadlock on the mdt_out service.
-	
-		Enqueues from one MDT to another go to OUT_PORTAL (ldlm_lib.c:329, mdt_mds.c:309). The same mdt_out threads also run the OUT_UPDATE requests.
-
-		A plain enqueue replies right away, and the requester waits for the completion callback. For the intent result to be computed "under the exact lock being granted", the handler has to wait for the grant on the server side, the way mdt_intent_getattr() does. That means an mdt_out thread blocks.
-
-		If the lock that conflicts is held by an operation that needs an OUT_UPDATE on this same MDT to finish, and every mdt_out thread is blocked in an intent enqueue, nothing can make progress.
-
-		Fix to specify: run the intent only if the lock can be granted immediately. Otherwise grant it the normal way with an empty result, so the coordinator falls back to today's reads.
-
-	
-	
-
-	Running permission and inheritance checks on the parent MDT causes more problems than it solves.
-	
-		Credentials: the document says the intent carries the "full caller context" in one place and "limited supplementary groups" in another. It also says handlers "adopt user identities directly from incoming RPC contexts", but on a connection between two MDTs, the RPC context is the other MDT, not the user.
-
-		Per-MDT settings: policy settings can differ between MDTs (enable_remote_dir_gid, the RBAC check on DNE operations, the SGID behaviour). Default layout choice depends on the coordinator's own view of pools and free space.
-
-		Recursive RPCs: when the parent has no default layout, the fallback is the root's default layout. Root lives on MDT0000, which may be remote from the parent MDT, so the handler would need its own remote reads. That contradicts "avoiding recursive OSP RPCs".
-
-		Rolling upgrades: different MDD versions would compute the child's inherited state differently.
-
-		Inconsistency: the unlink and rename paths in the same document already bring attributes back and check them on the coordinator.
-
-		Recommendation: use a generic "read under lock" intent instead. It would return the parent's attributes, access ACL, default ACL, default LMV and LOV, pin, linkEA and LMV, plus the looked-up child FID, as bitmask-selected buffers. The existing MDD code would then run unchanged on the coordinator, reading from the OSP cache.
-
-		This keeps almost all of the RPC savings. It removes the need to ship credentials and the MDD refactor, and the protocol shrinks to one opcode. At a minimum, the document must say why it rejected this option; right now it only asserts "operation-aware rather than a generic prefetch".
-
-	
-	
-
-	Security: the handler trusts credentials sent by the caller.
-	
-		"Only over secure MDT-to-MDT connections" is never defined. The handler must reject these opcodes from any export that lacks OBD_CONNECT_MDS_MDS.
-
-		Otherwise any client can send a forged UID and use the handler to test names and permissions in directories it cannot search.
-
-		Issue 2's recommendation would make this much less dangerous.
-
-	
-	
-
-	Skipping the lockless pre-lock lookup (LU-10235) undoes that fix.
-	
-		mdt_create() does that lookup specifically to avoid huge numbers of lock recalls on directories that already exist, as in mkdir -p storms. The venv and git workloads the document cites run mkdir -p constantly.
-
-		The same lookup is also part of the restripe path: when the entry exists and restripe is set, the code continues instead of returning EEXIST (mdt_reint.c:647-653).
-
-		Either keep the lookup, or measure a many-client EEXIST storm before and after the change.
-
-	
-	
-
-	The OSP cache rules are not specified.
-	
-		"Suppress post-lock invalidation… invalidate stale entries immediately after these entries are accessed" is not a rule anyone can implement against.
-
-		Cached data needs to be tied to a specific lock and dropped when that lock is cancelled. The document also needs to cover:
-		
-			other threads on the coordinator reading the same osp_object without holding the lock;
-
-			how this interacts with opo_stale, which osp_write_interpreter() sets on error.
-
-		
-		
-
-		The unexplained −23% directory-stat regression may be a symptom of this. It needs a root cause before landing, not "verify in a larger environment later".
-
-	
-	
-
-	Striped and migrating directories are not covered.
-	
-		The name-hash lock goes to the stripe that owns the name. Picking that stripe needs the LMV first, and in the rename trace that LMV read happens before any lock.
-
-		A directory that is migrating or being split has entries in two stripes, possibly on different MDTs. The intent handler cannot do an authoritative lookup there.
-
-		It must detect this case from the LMV hash flags and layout version, and fall back. Today the document mentions layout versions only for create.
-
-	
-	
-
-Medium issues:
-
-	Missing reply buffers:
-	
-		There is no buffer for the parent's access ACL. The coordinator needs it to check unlink and rename permissions. The "Access ACL" row in the table is the child's computed ACL, not the parent's.
-
-		There is no buffer for linkEA, which rename needs.
-
-		Nothing covers encryption context or the encrypted-parent checks.
-
-		LOV layouts with many components, or with mirrors, can be several KB. The document should say how the reply grows and what happens when it overflows.{}
-
-	
-	
-
-	Error semantics:
-	
-		The three outcomes include "Advisory results", which is never defined.
-
-		A real EACCES, ENOENT or EEXIST needs a status field that is separate from "not prepared". Otherwise a failed operation redoes every read and is slower than it is today.
-
-	
-	
-
-	Resend and replay:
-	
-		A resent intent enqueue needs the same fixup that mdt_intent_fixup_resent() does for client intents.
-
-		After the remote MDT restarts, OSP lock replay sends a plain enqueue with no intent, and the document should say so.
-
-		It should also state explicitly that values computed remotely (mode, GID, ACL) are logged by value in the coordinator's update log, so DNE update-log recovery is unaffected.
-
-		Separately, osp_md_object_lock() turns every error into -EIO, which the new error statuses can't survive as-is.
-
-	
-	
-
-	Scope:
-	
-		A regular file is always created on its parent's MDT, so IT_DNE_CREATE_PREPARE is effectively mkdir-only.
-
-		Hard links and lfs migrate -m are not covered.
-
-		Cross-MDT directory rename is the slowest operation (20.2 ms, with 5 foreground transaction RPCs) and is not addressed at all. It could also be a one-time update-log creation cost caught by a single trace on a fresh tree; check it in steady state.
-
-	
-	
-
-	File cross rename and the BFL:
-	
-		the claim that the rename lock is taken "whether or not the two directories live on the same MDT" is wrong for master.
-
-		With mdt_enable_parallel_rename_crossdir=1, which is the default, need_bfl is set only when the rename involves a remote MDT (mdt_reint.c:2897).
-
-		Both configurations probably measure the same 30 ms because rename_dst is on a different MDT from most task directories in both. The promised treatment "in the next section" does not exist.
-
-	
-	
-
-	Wire Protocol:
-	
-		It should name the OBD_CONNECT2_* flag, and describe renegotiation when a peer reconnects after an upgrade or downgrade.
-
-		Add a tunable to disable the feature and counters for intent hits and fallbacks.
-
-	
-	
-
-Suggested Phase 0 (no wire changes)
-
-	fix the name looked up three times;
-
-	fix the duplicate linkEA read caused by mdd_parent_fid() invalidating the cache;
-
-	fix read 8 duplicating read 7.
-
-	remove unnecessary mdo_is_subdir() overhead for cross-directory regular file renames
-
-	determine how much of the gain these fixes deliver alone. That separates the low-risk part of the win from the protocol change.
-
---- Comment (adilger, Thu, 24 Sep 2026 01:35:15 +0000) ---
-I posted Reduce DNE Cross-MDT Metadata RPC.pdf to the Lustre wiki  (unchanged, unless the LLM did it behind my back).
-
---- Comment (JIRAUSER24000, Thu, 24 Sep 2026 18:39:33 +0000) ---
-Thanks adilger , there is another ticket LU-19189, though I tried that by setting mdt.*.sync_lock_cancel=never, it does not help much in my environment, and I will check further. 
-
-> so the "local MDT" slowdown for crossdir rename is likely caused by BFL overhead and the conclusion that it doesn't matter whether the directory is local or remote is wrong.
-
-Thanks. Btw: I remember there is an effort about limit BFL to per MDT if all parties are in the same MDT? is it being tracked somewhere? or there are no such efforts at all?
-
-I will check other comments and update the design. Thanks!
-
---- Comment (adilger, Thu, 24 Sep 2026 18:55:58 +0000) ---
-I remember there is an effort about limit BFL to per MDT if all parties are in the same MDT? is it being tracked somewhere? or there are no such efforts at all?
-
-that would only be safe if the whole directory tree lives on a single MDT.  With DNE3 it is likely that every level of the directory tree is on a different MDT, so a directory tree like dirM1.1->dirM2->dirM3->dirM1.2 (on their respective MDT numbers) that is doing a rename of dirM1.1 and dirM1.2 locking only on MDT1 would be unsafe if renames could also happen to dirM2 or dirM3 in parallel.
-
-If it was something simple like renaming a subdirectory rename("foo/tmp/sub", "foo/sub") and all of them are on the same MDT, then possibly single-MDT BFL locking would be useful.  The trick is to (somehow) ensure that those entries are created on the same MDT.  There are the existing lmv.*.qos_exclude_{pattern,prefix}" parameters that can force specific subdirectories (e.g. "tmp/" in this case) to stay on a local MDT, but I'm also open to improvements in when the DNE3 QOS/RR allocation decided to create remote subdirectories I would be open to this.  Unfortunately, I haven't come across any "simple and correct" heuristics about how to do this well.
-
-I think it makes sense to focus first on reducing the cost of individual DNE operations, as you are doing in this ticket, and continue the work to make DNE recovery more efficient (LU-7426).  That helps everything that goes cross-MDT, and will also help the renames.  Of course, Metadata WBC would be the ultimate solution - local memory latency for creates, batch flushing to the MDTs, but it needs significantly more work.
-
---- Comment (JIRAUSER24000, Thu, 24 Sep 2026 21:58:55 +0000) ---
->Unfortunately, I haven't come across any "simple and correct" heuristics about how to do this well.
-
-Yes, we’ve seen this problem here as well. Users can easily create deeply nested directory structures, and once the depth exceeds rr_max, all metadata load is directed to a single MDT. Users then begin to notice and complain about increased metadata operation latency.
-
-We haven’t found a simple solution yet. Do you think it would be feasible to incorporate MDS load into the QoS policy? For example, if the queue depth or MDS load becomes too high, the MDS could return EREMOTE, prompting the LMV to select a different MDT for a new directory regardless of rr_max. Though probably tracking the MDT load could be nasty and inaccurate. Indeed allowing all operations to go across MDTs would certainly be the ideal solution.
-
---- Comment (gerrit, Thu, 24 Sep 2026 23:36:54 +0000) ---
-"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69181
-
-Subject: LU-20808 mdt: add local/remote MDT rename statistics
+Subject: LU-20808 target: keep OUT from setting up remote objects
 
 Project: fs/lustre-release
 
 Branch: master
 
-Current Patch Set: 1
+Current Patch Set: 
 
-Commit: 85f3aeed4da95645511baa4d42f5a3096c64d0c0
+Commit: 5462bb7d1314c5225b5c6994675d1f5e86a95395
 
---- Comment (gerrit, Sun, 27 Sep 2026 17:07:56 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69253
-
-Subject: LU-20808 mdt: read batch flag from session in intent policy
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: bd51877aca3cbe88c52b8e680c4101f665dfe245
-
---- Comment (gerrit, Sun, 27 Sep 2026 17:07:57 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69254
+--- Comment (gerrit, Thu, 3 Dec 2026 19:18:19 +0000) ---
+"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/69254/
 
 Subject: LU-20808 ptlrpc: add the MDT-to-MDT read intent wire format
 
@@ -272,294 +50,238 @@ Project: fs/lustre-release
 
 Branch: master
 
-Current Patch Set: 1
+Current Patch Set: 
 
-Commit: b3d1910ebb66ba19f1e4bf52ab03799a857b8e49
+Commit: 7c837023487ad1c902adec6bee3f977d636b50bf
 
---- Comment (gerrit, Sun, 27 Sep 2026 17:07:58 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69255
+--- Comment (gerrit, Sun, 1 Nov 2026 02:15:15 +0000) ---
+"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/69253/
 
-Subject: LU-20808 lod: add a raw xattr accessor
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: dc5db0cb5c7f3a93483bb7e2fb67553617109a6e
-
---- Comment (gerrit, Sun, 27 Sep 2026 17:07:59 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69256
-
-Subject: LU-20808 osp: carry a lock intent on a remote lock enqueue
+Subject: LU-20808 mdt: read batch flag from session in intent policy
 
 Project: fs/lustre-release
 
 Branch: master
 
-Current Patch Set: 1
+Current Patch Set: 
 
-Commit: a7d2b9a5e784d7b8ee6a052ad6be6af202ecfb09
+Commit: e1599c29c9056436dbb3795f006f2b894e697b03
 
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:00 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69257
+--- Comment (gerrit, Sun, 1 Nov 2026 02:15:02 +0000) ---
+"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/69170/
 
-Subject: LU-20808 osp: seed the object cache from a lock intent reply
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 652b960adef6db7ce75abd6b40d41c2796b7df73
-
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:00 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69258
-
-Subject: LU-20808 mdt: pass a lock intent through remote locking
+Subject: LU-20808 mdt: skip subdir check for non-dir rename
 
 Project: fs/lustre-release
 
 Branch: master
 
-Current Patch Set: 1
+Current Patch Set: 
 
-Commit: 183974d72103e2e7322c2745332e41cde611a0a2
+Commit: e7206033be7e3556d82fe7bc99784a10425b46c3
 
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:01 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69259
+--- Comment (gerrit, Wed, 28 Oct 2026 16:01:06 +0000) ---
+"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/69320/
 
-Subject: LU-20808 mdt: handle IT_DNE_READ on the MDT owning the object
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: fa54fe75c08442444e0bb28aa1b1e88acbc992f1
-
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:02 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69260
-
-Subject: LU-20808 mdt: keep IT_DNE_READ lookups out of striped dirs
+Subject: LU-20808 idl: add OBD_CONNECT2_DNE_INTENT
 
 Project: fs/lustre-release
 
 Branch: master
 
-Current Patch Set: 1
+Current Patch Set: 
 
-Commit: d9dd394541aa025ded5dc6354d1fc36c5f35c608
+Commit: a1e737ae798cd90c5ad43da1e427f64e765b03a8
 
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:03 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69261
+--- Comment (JIRAUSER24000, Tue, 20 Oct 2026 02:04:57 +0000) ---
+adilger , Here is the result compare MDTs,  2xMDTs/1MDS, 2xMDTs/2XMDS (RR x 10).  It seems single MDT per MDS is still better choice for the moment.
 
-Subject: LU-20808 mdt: read a remote create parent with its lock
+ 
 
-Project: fs/lustre-release
+Operation
+Single MDT
+Two MDTs, same MDS
+Two MDTs, different MDSs
 
-Branch: master
+Directory create
+36,289
+20,502 (−43.5%)
+25,564 (−29.6%)
 
-Current Patch Set: 1
+Directory stat
+112,791
+49,734 (−55.9%)
+101,759 (−9.8%)
 
-Commit: 3aa7c444c81b371c4b0380a339bb2a6e96792b89
+Directory remove
+26,808
+12,706 (−52.6%)
+18,028 (−32.7%)
 
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:03 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69262
+File create
+29,409
+36,873 (+25.4%)
+51,929 (+76.6%)
 
-Subject: LU-20808 mdt: skip lockless lookup for a remote create parent
+File stat
+95,284
+46,039 (−51.7%)
+136,788 (+43.6%)
 
-Project: fs/lustre-release
+File open/close
+53,459
+55,131 (+3.1%)
+111,874 (+109.3%)
 
-Branch: master
+File remove
+15,948
+16,979 (+6.5%)
+34,542 (+116.6%)
 
-Current Patch Set: 1
+--- Comment (JIRAUSER24000, Wed, 14 Oct 2026 15:34:10 +0000) ---
+>Could you also include local directory operations as well as remote directory operations.
 
-Commit: 07996c3b29cedd8bcc68aeab2e17954021e7b4d8
+Here is the number including RR=3 on master. Note: I simply set RR=10 in my testing with mdtest, so I assume only about 50% percent are remote during directory create/remove. Though for cross-directory file rename, I deliberately change mdtest to make all cross-directory file rename to be cross-MDT rename.  I will check the following. Thanks. Andreas
 
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:04 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69263
+ 
 
-Subject: LU-20808 mdt: resolve remote rename source name with intent
+Operation
+Master (RR=3)
+Master(RR=10)
+LU-20808(RR=10)
+LU-20808 + LU-7426 + OSP relax serialization(RR=10)
+Improvement
+Compared with local
 
-Project: fs/lustre-release
+Directory create
+46,166
+4,077
+7,987
+23219
++469.5%
+-49.7%
 
-Branch: master
+Directory rename
+29141
+2,891
+5,461
+15858
++448.5%
+-45.6%
 
-Current Patch Set: 1
+Directory remove
+38853
+4,349
+9,426
+17477
++301.9%
+-55.0%
 
-Commit: 8544cb73af3e8ebbc8a041fc3e027bca29e06b39
+Cross-directory file rename
+41503
+337
+666
+2999 (with Patrick’s patch LU-20831)
++789.9%
+-92.8%
 
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:05 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69264
+File create
+68887
+49,623
+66,773
+64121
++29.2%
+-6.9%
 
-Subject: LU-20808 mdt: get remote rename source attrs with its lock
+Same-directory file rename
+None data
+51,621
+53,496
+42911
+-16.9%
+-16.9%
 
-Project: fs/lustre-release
+File remove
+64617
+57,194
+59,493
+64616
++13.0%
+0.0%
 
-Branch: master
+--- Comment (adilger, Wed, 14 Oct 2026 10:37:08 +0000) ---
+There may be some interesting reading on tickets linked under LU-17821 "LMR1c: Improve DNE Distributed Transaction Performance", which is a ticket I filed long ago for exactly this kind of work to be done.
 
-Current Patch Set: 1
+--- Comment (adilger, Wed, 14 Oct 2026 10:32:46 +0000) ---
+diwa, thanks for the update.  This is looking really good - 300-800% speedup is pretty impressive.
 
-Commit: 2a5401a80e05ffe73bce01a0a419e3e40e99b711
+AFAIK you are testing with 2x MDTs in this case, so it makes sense that the performance improvements are about 2-4x in most cases as overhead is removed.  It would be good to also test this with multiple MDS/MDT (e.g. 2 MDS/4MDT, 4MDS/8MDT) if you can to see what the scaling is like with/without the patches.  I suspect that the rename will scale much better with the patches than without now that the BFL is removed.  You could check the mdt.*.rename_stats and mdt.*.md_stats to see whether the renames are properly running in parallel.
 
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:05 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69265
+Even without the BFL there was still about a 10x overhead for DNE operations in the past due to remote transaction logging, but that is being fixed by your patches it seems.  Could you also include local directory operations as well as remote directory operations, to see what the "goal" is (ideally remote creates would be close to the same performance as local directories, like 75-80% instead of 5-10%).
 
-Subject: LU-20808 mdt: read the rename source's parent FID once
+--- Comment (JIRAUSER24000, Wed, 14 Oct 2026 04:00:33 +0000) ---
+I checked the performance further with
 
-Project: fs/lustre-release
+	Alex's LU-7426
 
-Branch: master
+	patches on OSP to relax the serialization of UPDATE RPC to allow multiple inflight update RPCs between MDT due to 7426. I will post the patch here.
 
-Current Patch Set: 1
-
-Commit: 1b95dd0946ce55e5903cf1e520a32e64988c68d3
-
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:06 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69266
-
-Subject: LU-20808 mdd: drop only the linkEA in mdd_parent_fid()
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 0caeef6297c600d53d97a6ba0aaf0c976fcfceb6
-
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:07 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69267
-
-Subject: LU-20808 mdt: resolve a remote unlink name with the intent
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: da3fd35500708812e8d6fd909690aa4bb2eae7fc
-
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:07 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69268
-
-Subject: LU-20808 tests: count remote-parent mkdir RPCs
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: ab3ef63395c183231b55dcfcff099f98c7b7b89e
-
---- Comment (gerrit, Sun, 27 Sep 2026 17:08:08 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69269
-
-Subject: LU-20808 tests: count rename and unlink RPCs across MDTs
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 5e353f01e39ebf10f7c8e9c5cb76881647f5f463
-
---- Comment (gerrit, Tue, 29 Sep 2026 17:41:54 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69320
-
-Subject: LU-20808 ptlrpc: add OBD_CONNECT2_DNE_INTENT
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 6f929a864a6125f702610b136c065d95a15bbea0
-
---- Comment (JIRAUSER24000, Thu, 1 Oct 2026 22:16:25 +0000) ---
-Here is the performance improvement with the patch.
+	Patrick's LU-20837 for file rename.  (Not sure why cross-MDT file rename is still low, I thought BFL is removed in this case). 
 
 Operation
 Master
 LU-20808
+LU-20808 + LU-7426 + OSP relax serialization
 Improvement
 
 Directory create
 4,077
 7,987
-+95.9%
+23219
++469.5%
 
 Directory rename
 2,891
 5,461
-+88.9%
+15858
++448.5%
 
 Directory remove
 4,349
 9,426
-+116.8%
+17477
++301.9%
 
-Cross-directory file rename
+Cross-dir/MDT file rename
 337
 666
-+97.7%
+2999 
++789.9%
 
 File create
 49,623
 66,773
-+34.6%
+64121
++29.2%
 
 Same-directory file rename
 51,621
 53,496
-+3.6%
+42911
+-16.9%
 
 File remove
 57,194
 59,493
-+4.0%
+64616
++13.0%
 
-The largest gains were in directory removal, cross-directory file rename, directory creation, and directory rename. These results are consistent with LU-20808 reducing separate remote metadata reads.
+I will check striped directory then.  adilger bzzz paf0186
 
-	Clients: 31 c236 ARM64 nodes, with 16 MPI ranks per node: 496 ranks total.
+--- Comment (gerrit, Thu, 8 Oct 2026 16:40:33 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69522
 
-	Servers: 10 c256 x86_64 nodes, with two MDTs on n1/n7 and eight usable OSTs; ldiskfs backend and the storage TCP LNet network.
-
-	Workload: Open MPI and mdtest 4.1.0+dev with directory and file rename extensions, max-inherit-rr=10, 100 items per rank per iteration, and three iterations per operation.
-
-	Placement: Approximately 49% of directory items had a parent on another MDT; 50% of cross-directory file items moved between MDTs. Placements were verified outside timed phases.
-
-	Builds: Master 4a7bddaf15ce versus LU-20808 e024ee9b595a, deployed on both servers and clients. Debug was set to error.
-
---- Comment (adilger, Fri, 2 Oct 2026 23:16:21 +0000) ---
-Di, the performance improvements are awesome.  Basically double the current directory operations.  
-
-The comments about the wire struct on the patch can be addressed without significant performance changes I think.  Attached is a limited analysis that I could do on the plane, I will try to run a more complete analysis when I'm back properly online. I think the TLDR is that the current buffer-per-xattr will be limited very quickly and we should use something else. 
-
- Lustre wire struct protocol review.pdf
-
---- Comment (JIRAUSER24000, Sat, 3 Oct 2026 17:55:57 +0000) ---
->I think the TLDR is that the current buffer-per-xattr will be limited very quickly and we should use something else.
-
-Yeah, it probably should be name-keyed xattr bundle in one buffer,  which can share with WBC as well. Let me update the patch. I will check the review pdf as well. Thanks! Andreas
-
---- Comment (bzzz, Sat, 3 Oct 2026 18:08:33 +0000) ---
-probably this can be used to pack things:
-
-https://review.whamcloud.com/c/fs/lustre-release/+/15336
-
---- Comment (gerrit, Tue, 6 Oct 2026 02:21:36 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69446
-
-Subject: LU-20808 target: keep OUT from waiting on another MDT
+Subject: LU-20808 target: put out_xattr_list() result in its own slot
 
 Project: fs/lustre-release
 
@@ -567,144 +289,27 @@ Branch: master
 
 Current Patch Set: 1
 
-Commit: efb1aaabfe93a844a87a02a66e0f310dc493d9fb
+Commit: 54d84ce4730c72ea7c7d04145d7038af19770f88
 
---- Comment (gerrit, Tue, 6 Oct 2026 02:21:36 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69447
+--- Comment (JIRAUSER24000, Wed, 7 Oct 2026 20:31:23 +0000) ---
+I prototyped option B in patch https://review.whamcloud.com/69463 ("LU-20808 ptlrpc: RFC carry IT_MDT_TO_MDT_READ as OUT reads"), on top of 69269 PS4, for review of the data structures only. The intent carries an object_update_request of read-only OUT updates of the locked FID (lookup, attr_get, xattr_get by name), and the reply is an object_update_reply. The owner runs the existing OUT handlers under your try-lock, and OSP seeds its cache from the same results an OUT_UPDATE returns. Your call sites, try-lock and cache rules are unchanged. If accepted, it should be merged into 69254, 69256, 69257, 69259 and 69447, with 69255 dropped, as its commit message lists.
 
-Subject: LU-20808 mdt: read the xattrs an IT_MDT_TO_MDT_READ names
+Ah, thanks, let me update my patch to use this method.  and It does make sense to move all of req/reply handling to OUT and OSP. 
 
-Project: fs/lustre-release
+Measured on a 3-VM cluster (MDT0 and MDT1 on different nodes): mkdir under a remote parent goes from 187 to 426/s with one process. With 8-16 processes it levels off near 740/s while both MDS VMs stay about 50% idle, which points at the single ordered OUT sender per MDT pair (LU-7426) as the next limit.
 
-Branch: master
+Let me try to add LU-7426 to see where we are.
 
-Current Patch Set: 1
+--- Comment (adilger, Wed, 7 Oct 2026 03:05:51 +0000) ---
+Q1. Fetching uncached attributes without a lock seems reasonable, if they are revalidated afterward?  I guess it depends on which attributes are needed, and whether they can change?
 
-Commit: 1dc571599e94358dff3e88076f8ea6525af43052
+Q2. I think the "OUT v3" compatibility can go under the OBD_CONNECT2_DNE_INTENT feature if they land in the same release.
 
---- Comment (gerrit, Tue, 6 Oct 2026 02:21:37 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69448
+Q3. It wouldn't be terrible to deconflict with IT_SETATTR from the WBC patch series.  I don't think there is any reason not to do this, even though WBC has not landed.
 
-Subject: LU-20808 mdd: no attribute read for the ancestor walk
+Q4. I think this can be decided separately under LU-7426, LU-7427 when we get through this initial set of optimizations.  I don't think we can get them into 2.18 (new feature cutoff was months ago), but there are definitely things that can land such as fixing related bugs, code cleanup, etc.
 
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 9d36f90edaf0d383bef2e08ad320e5bece48f0c4
-
---- Comment (JIRAUSER24000, Tue, 6 Oct 2026 02:24:24 +0000) ---
-> Lustre wire struct protocol review.pdf
-
-	Validity and error contract (4.1, 4.4). The contract is now written in lustre_idl.h:
-	
-		The owner sets in mdrp_valid only what it read, and ignores want bits it doesn't know. The requester reads anything not answered itself.
-
-		mdrp_status 0 without MDR_FID means the name doesn't exist, and that's authoritative under the lock. Any other status means "not resolved here", for example -EREMOTE for a striped directory.
-
-		mdrq_fid must match the lock resource, or the request gets -EPROTO.
-
-		Senders zero the padding.
-
-	
-	
-
-	Size cap and slots (4.2, 4.3, 4.7). The per-xattr buffers are replaced by a name-keyed bundle, following the RMF_EAVALS/RMF_EAVALS_LENS precedent:
-	
-		The request lists the xattr names.
-
-		The reply has a struct mdt_read_xattr {status, len} per name, and one buffer with the values.
-
-		The status says whether each xattr was read, absent, failed, or too large; when too large, len is the size it needs.
-
-		mdrq_xattr_size is now one budget for all values together.
-
-		Both request and reply have 6 fixed buffers, so adding an xattr (linkEA, encryption context) needs no format change.
-
-		We kept option A over embedding an OUT request, to avoid running OUT handlers inside the intent policy.
-
-	
-	
-
-	Security (4.5). The handler checks OBD_CONNECT_MDS_MDS and OBD_CONNECT2_DNE_INTENT on every request, plus MDT authentication under GSS.
-
-	Lock coverage (4.6). The owner takes the lock bits as try bits, all or nothing. If the lock isn't free at once, or the enqueue is a resend, the intent doesn't run (no DISP_IT_EXECD): the lock is granted normally and the requester reads what it needs itself. LDLM_FL_BLOCK_NOWAIT would fail the enqueue instead, which isn't what we want.
-
-	Naming (4.8). The names are unified as IT_MDT_TO_MDT_READ, struct mdt_read_req/rep/xattr, enum mdt_read_item, RQF_LDLM_INTENT_MDT_READ and RMF_MDT_READ_*.
-
-	4.9 The PDF predates the redesign that merged the per-operation intents into one credential-free read. I'll update the design doc.
-
-	WBC (6). There are no bit collisions. The intent is read-only and never replayed: it's skipped on replay. A client-facing variant would need server-side permission checks, so it's not just a different gate.
-
-	Attributes (4.7). The obdo lacks birth time and rdev, which is the same as OUT_ATTR_GET. The attribute buffer is always packed; every caller asks for it.
-
---- Comment (adilger, Tue, 6 Oct 2026 08:00:27 +0000) ---
-For the WBC/OUT overlap, it isn't just a question of whether this patch collides with the WBC code, but whether it semantically will overlap with it or be replaced by it in the future?  While it means a bit more work now to investigate and implement this, it could save code, protocol complexity, and development effort in the future, so I want to make sure we are asking the LLM the right questions. 
-
-The whole WBC prototype patch series is available for review, so it is worthwhile to ask if this patch can be implemented in a manner that will facilitate WBC in the future?  Can Alex's patch to simplify the OUT packing help enough that it is attractive to also use it for this patch and in a unified way. We have the LLM credits to run such queries (though not easily from my phone in the middle of the night), so let's look a bit forward instead of taking the first working solution that isn't looking at the bigger picture.
-
---- Comment (JIRAUSER24000, Tue, 6 Oct 2026 19:21:56 +0000) ---
->For the WBC/OUT overlap, it isn't just a question of whether this patch collides with the WBC code, but whether it semantically will overlap with it or be replaced by it in the future? While it means a bit more work now to investigate and implement this, it could save code, protocol complexity, and development effort in the future, so I want to make sure we are asking the LLM the right questions.
-
-I checked the WBC patches, which seems sending its updates in a batched RPC (MDS_BATCH). Each sub-request is packed as its own lustre_msg with its own format (BUT_CREATE_EXLOCK, BUT_CREATE_LOCKLESS, BUT_SETATTR_EXLOCK, BUT_SETATTR_LOCKLESS and BUT_EXLOCK_ONLY). Though these are mostly used to flush cached changes to the MDT. I did not find any case where the WBC client fetches the full state (attributes and xattrs) of an existing directory yet, probably because WBC currently caches only new directories. If WBC later caches existing directories (I assume it will ?), it could reuse the name-keyed xattr format from this patch. Let me update the patch a bit.
-
- 
-
-Can Alex's patch to simplify the OUT packing help enough that it is attractive to also use it for this patch and in a unified way
-
-I checked Alex's patch, and it could save some bytes indeed. But I can't use it directly. Its optimization is part of the OUT update format, negotiated with OBD_CONNECT_OBDOPACK and a per-request UPDATE_FL_COMPACT flag, while this patch packs the attributes and xattrs in an LDLM intent reply, though Its pack/unpack helpers could be shared indeed.
-
---- Comment (gerrit, Tue, 6 Oct 2026 19:42:19 +0000) ---
-"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69463
-
-Subject: LU-20808 ptlrpc: RFC carry IT_MDT_TO_MDT_READ as OUT reads
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 000bdfa2fe3cc50e8b21d048c2a73654b40d4a4c
-
-*abandoned* merged into Di's series
-
---- Comment (adilger, Tue, 6 Oct 2026 19:48:18 +0000) ---
-[Claude] Di, here is the WBC/OUT analysis, with a prototype to check the numbers. The full write-up follows in the next comment.
-
-	WBC does not replace this intent. WBC flushes permission-checked namespace operations through MDS_BATCH, with each cached subtree on one MDT. A flush that crosses MDTs still reaches a coordinator MDT that needs remote locks, reads and OUT updates. OUT_UPDATE and MDS_BATCH are separate protocols today, but their containers are parallel (but_update_header has the fields of out_update_header plus a count, and the same inline-or-bulk scheme). So the container code and the "directory state" read set could be shared in future, while the payloads stay separate. One real conflict: WBC's IT_SETATTR in patch https://review.whamcloud.com/37137 ("LU-13021 wbc: add aging keep cache flush mode for WBC") already uses 0x00010000.
-
-	I prototyped option B in patch https://review.whamcloud.com/69463 ("LU-20808 ptlrpc: RFC carry IT_MDT_TO_MDT_READ as OUT reads"), on top of 69269 PS4, for review of the data structures only. The intent carries an object_update_request of read-only OUT updates of the locked FID (lookup, attr_get, xattr_get by name), and the reply is an object_update_reply. The owner runs the existing OUT handlers under your try-lock, and OSP seeds its cache from the same results an OUT_UPDATE returns. Your call sites, try-lock and cache rules are unchanged. If accepted, it should be merged into 69254, 69256, 69257, 69259 and 69447, with 69255 dropped, as its commit message lists.
-	
-		Same RPC counts and same throughput (A/B within +/-2%).
-
-		313 fewer lines of non-test code; wire definitions drop from 330 to 44 lines; no new structs, RMF fields or swabbers.
-
-		Statuses become network errnos, and adding a read (linkEA, encryption context) needs no format change.
-
-	
-	
-
-	A value that does not fit comes back as its size, and OSP caches that size, so a large default layout costs one read instead of LOD's three. This also fixes test_1000e failing on the first run after a mount (5 OUT RPCs > 4), which happens with PS4 too.
-
-	Other items, posted inline on the patches where not already flagged:
-	
-		The intent inside an MDS_BATCH sub-request hits the LASSERT in __req_capsule_offset().
-
-		LOHA_EXISTS is not set when attributes are seeded.
-
-		An owner rejection, e.g. from MDT_READ_XATTRS_MAX, fails the whole operation with -EIO.
-
-		The obd_connect_names[] index is wrong in 69320.
-
-		The pre-lock attr_get left in mkdir comes from mdt_check_enc(), for clients that are not encryption-aware.
-
-	
-	
-
-	Measured on a 3-VM cluster (MDT0 and MDT1 on different nodes): mkdir under a remote parent goes from 187 to 426/s with one process. With 8-16 processes it levels off near 740/s while both MDS VMs stay about 50% idle, which points at the single ordered OUT sender per MDT pair (LU-7426) as the next limit.
+Note I updated patch https://review.whamcloud.com/50522 ("LU-16554 osp: right-size and check OUT update replies") that reduces the OUT reply size, and patch https://review.whamcloud.com/69467 ("LU-20879 target: filter OUT update protocol for MDS") to address some issues I found along the way.
 
 --- Comment (adilger, Tue, 6 Oct 2026 19:48:21 +0000) ---
 [Claude] Full write-up of the protocol review summarised in the previous comment.
@@ -1202,30 +807,45 @@ Open questions
 
 Sources: code at master 4a7bddaf15ce and the Gerrit changes named above, the Jira tickets named above and their attachments, and the WBC documents linked from LU-10938. Measurements come from ltvm VMs (rocky9, 5.14.0-611 kernel) and are not representative of production hardware; relative changes and RPC counts are the point.
 
---- Comment (adilger, Wed, 7 Oct 2026 03:05:51 +0000) ---
-Q1. Fetching uncached attributes without a lock seems reasonable, if they are revalidated afterward?  I guess it depends on which attributes are needed, and whether they can change?
+--- Comment (adilger, Tue, 6 Oct 2026 19:48:18 +0000) ---
+[Claude] Di, here is the WBC/OUT analysis, with a prototype to check the numbers. The full write-up follows in the next comment.
 
-Q2. I think the "OUT v3" compatibility can go under the OBD_CONNECT2_DNE_INTENT feature if they land in the same release.
+	WBC does not replace this intent. WBC flushes permission-checked namespace operations through MDS_BATCH, with each cached subtree on one MDT. A flush that crosses MDTs still reaches a coordinator MDT that needs remote locks, reads and OUT updates. OUT_UPDATE and MDS_BATCH are separate protocols today, but their containers are parallel (but_update_header has the fields of out_update_header plus a count, and the same inline-or-bulk scheme). So the container code and the "directory state" read set could be shared in future, while the payloads stay separate. One real conflict: WBC's IT_SETATTR in patch https://review.whamcloud.com/37137 ("LU-13021 wbc: add aging keep cache flush mode for WBC") already uses 0x00010000.
 
-Q3. It wouldn't be terrible to deconflict with IT_SETATTR from the WBC patch series.  I don't think there is any reason not to do this, even though WBC has not landed.
+	I prototyped option B in patch https://review.whamcloud.com/69463 ("LU-20808 ptlrpc: RFC carry IT_MDT_TO_MDT_READ as OUT reads"), on top of 69269 PS4, for review of the data structures only. The intent carries an object_update_request of read-only OUT updates of the locked FID (lookup, attr_get, xattr_get by name), and the reply is an object_update_reply. The owner runs the existing OUT handlers under your try-lock, and OSP seeds its cache from the same results an OUT_UPDATE returns. Your call sites, try-lock and cache rules are unchanged. If accepted, it should be merged into 69254, 69256, 69257, 69259 and 69447, with 69255 dropped, as its commit message lists.
+	
+		Same RPC counts and same throughput (A/B within +/-2%).
 
-Q4. I think this can be decided separately under LU-7426, LU-7427 when we get through this initial set of optimizations.  I don't think we can get them into 2.18 (new feature cutoff was months ago), but there are definitely things that can land such as fixing related bugs, code cleanup, etc.
+		313 fewer lines of non-test code; wire definitions drop from 330 to 44 lines; no new structs, RMF fields or swabbers.
 
-Note I updated patch https://review.whamcloud.com/50522 ("LU-16554 osp: right-size and check OUT update replies") that reduces the OUT reply size, and patch https://review.whamcloud.com/69467 ("LU-20879 target: filter OUT update protocol for MDS") to address some issues I found along the way.
+		Statuses become network errnos, and adding a read (linkEA, encryption context) needs no format change.
 
---- Comment (JIRAUSER24000, Wed, 7 Oct 2026 20:31:23 +0000) ---
-I prototyped option B in patch https://review.whamcloud.com/69463 ("LU-20808 ptlrpc: RFC carry IT_MDT_TO_MDT_READ as OUT reads"), on top of 69269 PS4, for review of the data structures only. The intent carries an object_update_request of read-only OUT updates of the locked FID (lookup, attr_get, xattr_get by name), and the reply is an object_update_reply. The owner runs the existing OUT handlers under your try-lock, and OSP seeds its cache from the same results an OUT_UPDATE returns. Your call sites, try-lock and cache rules are unchanged. If accepted, it should be merged into 69254, 69256, 69257, 69259 and 69447, with 69255 dropped, as its commit message lists.
+	
+	
 
-Ah, thanks, let me update my patch to use this method.  and It does make sense to move all of req/reply handling to OUT and OSP. 
+	A value that does not fit comes back as its size, and OSP caches that size, so a large default layout costs one read instead of LOD's three. This also fixes test_1000e failing on the first run after a mount (5 OUT RPCs > 4), which happens with PS4 too.
 
-Measured on a 3-VM cluster (MDT0 and MDT1 on different nodes): mkdir under a remote parent goes from 187 to 426/s with one process. With 8-16 processes it levels off near 740/s while both MDS VMs stay about 50% idle, which points at the single ordered OUT sender per MDT pair (LU-7426) as the next limit.
+	Other items, posted inline on the patches where not already flagged:
+	
+		The intent inside an MDS_BATCH sub-request hits the LASSERT in __req_capsule_offset().
 
-Let me try to add LU-7426 to see where we are.
+		LOHA_EXISTS is not set when attributes are seeded.
 
---- Comment (gerrit, Thu, 8 Oct 2026 16:40:33 +0000) ---
-"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69522
+		An owner rejection, e.g. from MDT_READ_XATTRS_MAX, fails the whole operation with -EIO.
 
-Subject: LU-20808 target: put out_xattr_list() result in its own slot
+		The obd_connect_names[] index is wrong in 69320.
+
+		The pre-lock attr_get left in mkdir comes from mdt_check_enc(), for clients that are not encryption-aware.
+
+	
+	
+
+	Measured on a 3-VM cluster (MDT0 and MDT1 on different nodes): mkdir under a remote parent goes from 187 to 426/s with one process. With 8-16 processes it levels off near 740/s while both MDS VMs stay about 50% idle, which points at the single ordered OUT sender per MDT pair (LU-7426) as the next limit.
+
+--- Comment (gerrit, Tue, 6 Oct 2026 19:42:19 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69463
+
+Subject: LU-20808 ptlrpc: RFC carry IT_MDT_TO_MDT_READ as OUT reads
 
 Project: fs/lustre-release
 
@@ -1233,221 +853,405 @@ Branch: master
 
 Current Patch Set: 1
 
-Commit: 54d84ce4730c72ea7c7d04145d7038af19770f88
+Commit: 000bdfa2fe3cc50e8b21d048c2a73654b40d4a4c
 
---- Comment (JIRAUSER24000, Wed, 14 Oct 2026 04:00:33 +0000) ---
-I checked the performance further with
+*abandoned* merged into Di's series
 
-	Alex's LU-7426
+--- Comment (JIRAUSER24000, Tue, 6 Oct 2026 19:21:56 +0000) ---
+>For the WBC/OUT overlap, it isn't just a question of whether this patch collides with the WBC code, but whether it semantically will overlap with it or be replaced by it in the future? While it means a bit more work now to investigate and implement this, it could save code, protocol complexity, and development effort in the future, so I want to make sure we are asking the LLM the right questions.
 
-	patches on OSP to relax the serialization of UPDATE RPC to allow multiple inflight update RPCs between MDT due to 7426. I will post the patch here.
+I checked the WBC patches, which seems sending its updates in a batched RPC (MDS_BATCH). Each sub-request is packed as its own lustre_msg with its own format (BUT_CREATE_EXLOCK, BUT_CREATE_LOCKLESS, BUT_SETATTR_EXLOCK, BUT_SETATTR_LOCKLESS and BUT_EXLOCK_ONLY). Though these are mostly used to flush cached changes to the MDT. I did not find any case where the WBC client fetches the full state (attributes and xattrs) of an existing directory yet, probably because WBC currently caches only new directories. If WBC later caches existing directories (I assume it will ?), it could reuse the name-keyed xattr format from this patch. Let me update the patch a bit.
 
-	Patrick's LU-20837 for file rename.  (Not sure why cross-MDT file rename is still low, I thought BFL is removed in this case). 
+ 
+
+Can Alex's patch to simplify the OUT packing help enough that it is attractive to also use it for this patch and in a unified way
+
+I checked Alex's patch, and it could save some bytes indeed. But I can't use it directly. Its optimization is part of the OUT update format, negotiated with OBD_CONNECT_OBDOPACK and a per-request UPDATE_FL_COMPACT flag, while this patch packs the attributes and xattrs in an LDLM intent reply, though Its pack/unpack helpers could be shared indeed.
+
+--- Comment (adilger, Tue, 6 Oct 2026 08:00:27 +0000) ---
+For the WBC/OUT overlap, it isn't just a question of whether this patch collides with the WBC code, but whether it semantically will overlap with it or be replaced by it in the future?  While it means a bit more work now to investigate and implement this, it could save code, protocol complexity, and development effort in the future, so I want to make sure we are asking the LLM the right questions. 
+
+The whole WBC prototype patch series is available for review, so it is worthwhile to ask if this patch can be implemented in a manner that will facilitate WBC in the future?  Can Alex's patch to simplify the OUT packing help enough that it is attractive to also use it for this patch and in a unified way. We have the LLM credits to run such queries (though not easily from my phone in the middle of the night), so let's look a bit forward instead of taking the first working solution that isn't looking at the bigger picture.
+
+--- Comment (JIRAUSER24000, Tue, 6 Oct 2026 02:24:24 +0000) ---
+> Lustre wire struct protocol review.pdf
+
+	Validity and error contract (4.1, 4.4). The contract is now written in lustre_idl.h:
+	
+		The owner sets in mdrp_valid only what it read, and ignores want bits it doesn't know. The requester reads anything not answered itself.
+
+		mdrp_status 0 without MDR_FID means the name doesn't exist, and that's authoritative under the lock. Any other status means "not resolved here", for example -EREMOTE for a striped directory.
+
+		mdrq_fid must match the lock resource, or the request gets -EPROTO.
+
+		Senders zero the padding.
+
+	
+	
+
+	Size cap and slots (4.2, 4.3, 4.7). The per-xattr buffers are replaced by a name-keyed bundle, following the RMF_EAVALS/RMF_EAVALS_LENS precedent:
+	
+		The request lists the xattr names.
+
+		The reply has a struct mdt_read_xattr {status, len} per name, and one buffer with the values.
+
+		The status says whether each xattr was read, absent, failed, or too large; when too large, len is the size it needs.
+
+		mdrq_xattr_size is now one budget for all values together.
+
+		Both request and reply have 6 fixed buffers, so adding an xattr (linkEA, encryption context) needs no format change.
+
+		We kept option A over embedding an OUT request, to avoid running OUT handlers inside the intent policy.
+
+	
+	
+
+	Security (4.5). The handler checks OBD_CONNECT_MDS_MDS and OBD_CONNECT2_DNE_INTENT on every request, plus MDT authentication under GSS.
+
+	Lock coverage (4.6). The owner takes the lock bits as try bits, all or nothing. If the lock isn't free at once, or the enqueue is a resend, the intent doesn't run (no DISP_IT_EXECD): the lock is granted normally and the requester reads what it needs itself. LDLM_FL_BLOCK_NOWAIT would fail the enqueue instead, which isn't what we want.
+
+	Naming (4.8). The names are unified as IT_MDT_TO_MDT_READ, struct mdt_read_req/rep/xattr, enum mdt_read_item, RQF_LDLM_INTENT_MDT_READ and RMF_MDT_READ_*.
+
+	4.9 The PDF predates the redesign that merged the per-operation intents into one credential-free read. I'll update the design doc.
+
+	WBC (6). There are no bit collisions. The intent is read-only and never replayed: it's skipped on replay. A client-facing variant would need server-side permission checks, so it's not just a different gate.
+
+	Attributes (4.7). The obdo lacks birth time and rdev, which is the same as OUT_ATTR_GET. The attribute buffer is always packed; every caller asks for it.
+
+--- Comment (gerrit, Tue, 6 Oct 2026 02:21:37 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69448
+
+Subject: LU-20808 mdd: no attribute read for the ancestor walk
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 9d36f90edaf0d383bef2e08ad320e5bece48f0c4
+
+--- Comment (gerrit, Tue, 6 Oct 2026 02:21:36 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69447
+
+Subject: LU-20808 mdt: read the xattrs an IT_MDT_TO_MDT_READ names
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 1dc571599e94358dff3e88076f8ea6525af43052
+
+--- Comment (gerrit, Tue, 6 Oct 2026 02:21:36 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69446
+
+Subject: LU-20808 target: keep OUT from waiting on another MDT
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: efb1aaabfe93a844a87a02a66e0f310dc493d9fb
+
+--- Comment (bzzz, Sat, 3 Oct 2026 18:08:33 +0000) ---
+probably this can be used to pack things:
+
+https://review.whamcloud.com/c/fs/lustre-release/+/15336
+
+--- Comment (JIRAUSER24000, Sat, 3 Oct 2026 17:55:57 +0000) ---
+>I think the TLDR is that the current buffer-per-xattr will be limited very quickly and we should use something else.
+
+Yeah, it probably should be name-keyed xattr bundle in one buffer,  which can share with WBC as well. Let me update the patch. I will check the review pdf as well. Thanks! Andreas
+
+--- Comment (adilger, Fri, 2 Oct 2026 23:16:21 +0000) ---
+Di, the performance improvements are awesome.  Basically double the current directory operations.  
+
+The comments about the wire struct on the patch can be addressed without significant performance changes I think.  Attached is a limited analysis that I could do on the plane, I will try to run a more complete analysis when I'm back properly online. I think the TLDR is that the current buffer-per-xattr will be limited very quickly and we should use something else. 
+
+ Lustre wire struct protocol review.pdf
+
+--- Comment (JIRAUSER24000, Thu, 1 Oct 2026 22:16:25 +0000) ---
+Here is the performance improvement with the patch.
 
 Operation
 Master
 LU-20808
-LU-20808 + LU-7426 + OSP relax serialization
 Improvement
 
 Directory create
 4,077
 7,987
-23219
-+469.5%
++95.9%
 
 Directory rename
 2,891
 5,461
-15858
-+448.5%
++88.9%
 
 Directory remove
 4,349
 9,426
-17477
-+301.9%
-
-Cross-dir/MDT file rename
-337
-666
-2999 
-+789.9%
-
-File create
-49,623
-66,773
-64121
-+29.2%
-
-Same-directory file rename
-51,621
-53,496
-42911
--16.9%
-
-File remove
-57,194
-59,493
-64616
-+13.0%
-
-I will check striped directory then.  adilger bzzz paf0186
-
---- Comment (adilger, Wed, 14 Oct 2026 10:32:46 +0000) ---
-diwa, thanks for the update.  This is looking really good - 300-800% speedup is pretty impressive.
-
-AFAIK you are testing with 2x MDTs in this case, so it makes sense that the performance improvements are about 2-4x in most cases as overhead is removed.  It would be good to also test this with multiple MDS/MDT (e.g. 2 MDS/4MDT, 4MDS/8MDT) if you can to see what the scaling is like with/without the patches.  I suspect that the rename will scale much better with the patches than without now that the BFL is removed.  You could check the mdt.*.rename_stats and mdt.*.md_stats to see whether the renames are properly running in parallel.
-
-Even without the BFL there was still about a 10x overhead for DNE operations in the past due to remote transaction logging, but that is being fixed by your patches it seems.  Could you also include local directory operations as well as remote directory operations, to see what the "goal" is (ideally remote creates would be close to the same performance as local directories, like 75-80% instead of 5-10%).
-
---- Comment (adilger, Wed, 14 Oct 2026 10:37:08 +0000) ---
-There may be some interesting reading on tickets linked under LU-17821 "LMR1c: Improve DNE Distributed Transaction Performance", which is a ticket I filed long ago for exactly this kind of work to be done.
-
---- Comment (JIRAUSER24000, Wed, 14 Oct 2026 15:34:10 +0000) ---
->Could you also include local directory operations as well as remote directory operations.
-
-Here is the number including RR=3 on master. Note: I simply set RR=10 in my testing with mdtest, so I assume only about 50% percent are remote during directory create/remove. Though for cross-directory file rename, I deliberately change mdtest to make all cross-directory file rename to be cross-MDT rename.  I will check the following. Thanks. Andreas
-
- 
-
-Operation
-Master (RR=3)
-Master(RR=10)
-LU-20808(RR=10)
-LU-20808 + LU-7426 + OSP relax serialization(RR=10)
-Improvement
-Compared with local
-
-Directory create
-46,166
-4,077
-7,987
-23219
-+469.5%
--49.7%
-
-Directory rename
-29141
-2,891
-5,461
-15858
-+448.5%
--45.6%
-
-Directory remove
-38853
-4,349
-9,426
-17477
-+301.9%
--55.0%
++116.8%
 
 Cross-directory file rename
-41503
 337
 666
-2999 (with Patrick’s patch LU-20831)
-+789.9%
--92.8%
++97.7%
 
 File create
-68887
 49,623
 66,773
-64121
-+29.2%
--6.9%
++34.6%
 
 Same-directory file rename
-None data
 51,621
 53,496
-42911
--16.9%
--16.9%
++3.6%
 
 File remove
-64617
 57,194
 59,493
-64616
-+13.0%
-0.0%
++4.0%
 
---- Comment (JIRAUSER24000, Tue, 20 Oct 2026 02:04:57 +0000) ---
-adilger , Here is the result compare MDTs,  2xMDTs/1MDS, 2xMDTs/2XMDS (RR x 10).  It seems single MDT per MDS is still better choice for the moment.
+The largest gains were in directory removal, cross-directory file rename, directory creation, and directory rename. These results are consistent with LU-20808 reducing separate remote metadata reads.
 
- 
+	Clients: 31 c236 ARM64 nodes, with 16 MPI ranks per node: 496 ranks total.
 
-Operation
-Single MDT
-Two MDTs, same MDS
-Two MDTs, different MDSs
+	Servers: 10 c256 x86_64 nodes, with two MDTs on n1/n7 and eight usable OSTs; ldiskfs backend and the storage TCP LNet network.
 
-Directory create
-36,289
-20,502 (−43.5%)
-25,564 (−29.6%)
+	Workload: Open MPI and mdtest 4.1.0+dev with directory and file rename extensions, max-inherit-rr=10, 100 items per rank per iteration, and three iterations per operation.
 
-Directory stat
-112,791
-49,734 (−55.9%)
-101,759 (−9.8%)
+	Placement: Approximately 49% of directory items had a parent on another MDT; 50% of cross-directory file items moved between MDTs. Placements were verified outside timed phases.
 
-Directory remove
-26,808
-12,706 (−52.6%)
-18,028 (−32.7%)
+	Builds: Master 4a7bddaf15ce versus LU-20808 e024ee9b595a, deployed on both servers and clients. Debug was set to error.
 
-File create
-29,409
-36,873 (+25.4%)
-51,929 (+76.6%)
+--- Comment (gerrit, Tue, 29 Sep 2026 17:41:54 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69320
 
-File stat
-95,284
-46,039 (−51.7%)
-136,788 (+43.6%)
-
-File open/close
-53,459
-55,131 (+3.1%)
-111,874 (+109.3%)
-
-File remove
-15,948
-16,979 (+6.5%)
-34,542 (+116.6%)
-
---- Comment (gerrit, Wed, 28 Oct 2026 16:01:06 +0000) ---
-"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/69320/
-
-Subject: LU-20808 idl: add OBD_CONNECT2_DNE_INTENT
+Subject: LU-20808 ptlrpc: add OBD_CONNECT2_DNE_INTENT
 
 Project: fs/lustre-release
 
 Branch: master
 
-Current Patch Set: 
+Current Patch Set: 1
 
-Commit: a1e737ae798cd90c5ad43da1e427f64e765b03a8
+Commit: 6f929a864a6125f702610b136c065d95a15bbea0
 
---- Comment (gerrit, Sun, 1 Nov 2026 02:15:02 +0000) ---
-"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/69170/
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:08 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69269
 
-Subject: LU-20808 mdt: skip subdir check for non-dir rename
+Subject: LU-20808 tests: count rename and unlink RPCs across MDTs
 
 Project: fs/lustre-release
 
 Branch: master
 
-Current Patch Set: 
+Current Patch Set: 1
 
-Commit: e7206033be7e3556d82fe7bc99784a10425b46c3
+Commit: 5e353f01e39ebf10f7c8e9c5cb76881647f5f463
 
---- Comment (gerrit, Sun, 1 Nov 2026 02:15:15 +0000) ---
-"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/69253/
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:07 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69268
+
+Subject: LU-20808 tests: count remote-parent mkdir RPCs
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: ab3ef63395c183231b55dcfcff099f98c7b7b89e
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:07 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69267
+
+Subject: LU-20808 mdt: resolve a remote unlink name with the intent
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: da3fd35500708812e8d6fd909690aa4bb2eae7fc
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:06 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69266
+
+Subject: LU-20808 mdd: drop only the linkEA in mdd_parent_fid()
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 0caeef6297c600d53d97a6ba0aaf0c976fcfceb6
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:05 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69265
+
+Subject: LU-20808 mdt: read the rename source's parent FID once
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 1b95dd0946ce55e5903cf1e520a32e64988c68d3
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:05 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69264
+
+Subject: LU-20808 mdt: get remote rename source attrs with its lock
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 2a5401a80e05ffe73bce01a0a419e3e40e99b711
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:04 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69263
+
+Subject: LU-20808 mdt: resolve remote rename source name with intent
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 8544cb73af3e8ebbc8a041fc3e027bca29e06b39
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:03 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69262
+
+Subject: LU-20808 mdt: skip lockless lookup for a remote create parent
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 07996c3b29cedd8bcc68aeab2e17954021e7b4d8
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:03 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69261
+
+Subject: LU-20808 mdt: read a remote create parent with its lock
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 3aa7c444c81b371c4b0380a339bb2a6e96792b89
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:02 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69260
+
+Subject: LU-20808 mdt: keep IT_DNE_READ lookups out of striped dirs
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: d9dd394541aa025ded5dc6354d1fc36c5f35c608
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:01 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69259
+
+Subject: LU-20808 mdt: handle IT_DNE_READ on the MDT owning the object
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: fa54fe75c08442444e0bb28aa1b1e88acbc992f1
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:00 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69258
+
+Subject: LU-20808 mdt: pass a lock intent through remote locking
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 183974d72103e2e7322c2745332e41cde611a0a2
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:08:00 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69257
+
+Subject: LU-20808 osp: seed the object cache from a lock intent reply
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 652b960adef6db7ce75abd6b40d41c2796b7df73
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:07:59 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69256
+
+Subject: LU-20808 osp: carry a lock intent on a remote lock enqueue
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: a7d2b9a5e784d7b8ee6a052ad6be6af202ecfb09
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:07:58 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69255
+
+Subject: LU-20808 lod: add a raw xattr accessor
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: dc5db0cb5c7f3a93483bb7e2fb67553617109a6e
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:07:57 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69254
+
+Subject: LU-20808 ptlrpc: add the MDT-to-MDT read intent wire format
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: b3d1910ebb66ba19f1e4bf52ab03799a857b8e49
+
+--- Comment (gerrit, Sun, 27 Sep 2026 17:07:56 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69253
 
 Subject: LU-20808 mdt: read batch flag from session in intent policy
 
@@ -1455,6 +1259,241 @@ Project: fs/lustre-release
 
 Branch: master
 
-Current Patch Set: 
+Current Patch Set: 1
 
-Commit: e1599c29c9056436dbb3795f006f2b894e697b03
+Commit: bd51877aca3cbe88c52b8e680c4101f665dfe245
+
+--- Comment (gerrit, Thu, 24 Sep 2026 23:36:54 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69181
+
+Subject: LU-20808 mdt: add local/remote MDT rename statistics
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 85f3aeed4da95645511baa4d42f5a3096c64d0c0
+
+--- Comment (JIRAUSER24000, Thu, 24 Sep 2026 21:58:55 +0000) ---
+>Unfortunately, I haven't come across any "simple and correct" heuristics about how to do this well.
+
+Yes, we’ve seen this problem here as well. Users can easily create deeply nested directory structures, and once the depth exceeds rr_max, all metadata load is directed to a single MDT. Users then begin to notice and complain about increased metadata operation latency.
+
+We haven’t found a simple solution yet. Do you think it would be feasible to incorporate MDS load into the QoS policy? For example, if the queue depth or MDS load becomes too high, the MDS could return EREMOTE, prompting the LMV to select a different MDT for a new directory regardless of rr_max. Though probably tracking the MDT load could be nasty and inaccurate. Indeed allowing all operations to go across MDTs would certainly be the ideal solution.
+
+--- Comment (adilger, Thu, 24 Sep 2026 18:55:58 +0000) ---
+I remember there is an effort about limit BFL to per MDT if all parties are in the same MDT? is it being tracked somewhere? or there are no such efforts at all?
+
+that would only be safe if the whole directory tree lives on a single MDT.  With DNE3 it is likely that every level of the directory tree is on a different MDT, so a directory tree like dirM1.1->dirM2->dirM3->dirM1.2 (on their respective MDT numbers) that is doing a rename of dirM1.1 and dirM1.2 locking only on MDT1 would be unsafe if renames could also happen to dirM2 or dirM3 in parallel.
+
+If it was something simple like renaming a subdirectory rename("foo/tmp/sub", "foo/sub") and all of them are on the same MDT, then possibly single-MDT BFL locking would be useful.  The trick is to (somehow) ensure that those entries are created on the same MDT.  There are the existing lmv.*.qos_exclude_{pattern,prefix}" parameters that can force specific subdirectories (e.g. "tmp/" in this case) to stay on a local MDT, but I'm also open to improvements in when the DNE3 QOS/RR allocation decided to create remote subdirectories I would be open to this.  Unfortunately, I haven't come across any "simple and correct" heuristics about how to do this well.
+
+I think it makes sense to focus first on reducing the cost of individual DNE operations, as you are doing in this ticket, and continue the work to make DNE recovery more efficient (LU-7426).  That helps everything that goes cross-MDT, and will also help the renames.  Of course, Metadata WBC would be the ultimate solution - local memory latency for creates, batch flushing to the MDTs, but it needs significantly more work.
+
+--- Comment (JIRAUSER24000, Thu, 24 Sep 2026 18:39:33 +0000) ---
+Thanks adilger , there is another ticket LU-19189, though I tried that by setting mdt.*.sync_lock_cancel=never, it does not help much in my environment, and I will check further. 
+
+> so the "local MDT" slowdown for crossdir rename is likely caused by BFL overhead and the conclusion that it doesn't matter whether the directory is local or remote is wrong.
+
+Thanks. Btw: I remember there is an effort about limit BFL to per MDT if all parties are in the same MDT? is it being tracked somewhere? or there are no such efforts at all?
+
+I will check other comments and update the design. Thanks!
+
+--- Comment (adilger, Thu, 24 Sep 2026 01:35:15 +0000) ---
+I posted Reduce DNE Cross-MDT Metadata RPC.pdf to the Lustre wiki  (unchanged, unless the LLM did it behind my back).
+
+--- Comment (adilger, Thu, 24 Sep 2026 00:19:37 +0000) ---
+diwa thanks for the document. Definitely improving DNE performance is of interest to many people. I think there are two main areas that can be improved:
+
+	RPC protocol optimization as you discuss here, to reduce or completely eliminate round-trip times. Your document already discusses this in detail.
+
+	reducing DNE recovery llog overhead/serialization, as proposed in LU-7426 and LU-7427. Alex has been doing work in this area for some time (in particular indexed llog) that would reduce the needless serialization and sync writes that were added to avoid 1-bit writes to the remote llog over OUT.
+
+I think the two optimizations could potentially be done independently, but if we are already making a protocol change/OBD_CONNECT2_xxx for one of them, then it would be simpler to have that compatibility check cover both of these changes.
+
+Some review comments from AI review of your document.  One issue that appears with the benchmarks is that the rr=2 testing appears to mostly generate remote-MDT rename operations, so the "local MDT" slowdown for crossdir rename is likely caused by BFL overhead and the conclusion that it doesn't matter whether the directory is local or remote is wrong.
+
+There is a slowdown for renames across pathnames that cross into a remote MDT but land back on the same MDT due to an unnecessary mdo_is_subdir() call (which is Read 1 in the design) when renaming regular files that cannot be ancestors of any directory.  This overhead increases with the number of directories crossed by the rename.
+
+Major issues
+
+	Thread starvation or deadlock on the mdt_out service.
+	
+		Enqueues from one MDT to another go to OUT_PORTAL (ldlm_lib.c:329, mdt_mds.c:309). The same mdt_out threads also run the OUT_UPDATE requests.
+
+		A plain enqueue replies right away, and the requester waits for the completion callback. For the intent result to be computed "under the exact lock being granted", the handler has to wait for the grant on the server side, the way mdt_intent_getattr() does. That means an mdt_out thread blocks.
+
+		If the lock that conflicts is held by an operation that needs an OUT_UPDATE on this same MDT to finish, and every mdt_out thread is blocked in an intent enqueue, nothing can make progress.
+
+		Fix to specify: run the intent only if the lock can be granted immediately. Otherwise grant it the normal way with an empty result, so the coordinator falls back to today's reads.
+
+	
+	
+
+	Running permission and inheritance checks on the parent MDT causes more problems than it solves.
+	
+		Credentials: the document says the intent carries the "full caller context" in one place and "limited supplementary groups" in another. It also says handlers "adopt user identities directly from incoming RPC contexts", but on a connection between two MDTs, the RPC context is the other MDT, not the user.
+
+		Per-MDT settings: policy settings can differ between MDTs (enable_remote_dir_gid, the RBAC check on DNE operations, the SGID behaviour). Default layout choice depends on the coordinator's own view of pools and free space.
+
+		Recursive RPCs: when the parent has no default layout, the fallback is the root's default layout. Root lives on MDT0000, which may be remote from the parent MDT, so the handler would need its own remote reads. That contradicts "avoiding recursive OSP RPCs".
+
+		Rolling upgrades: different MDD versions would compute the child's inherited state differently.
+
+		Inconsistency: the unlink and rename paths in the same document already bring attributes back and check them on the coordinator.
+
+		Recommendation: use a generic "read under lock" intent instead. It would return the parent's attributes, access ACL, default ACL, default LMV and LOV, pin, linkEA and LMV, plus the looked-up child FID, as bitmask-selected buffers. The existing MDD code would then run unchanged on the coordinator, reading from the OSP cache.
+
+		This keeps almost all of the RPC savings. It removes the need to ship credentials and the MDD refactor, and the protocol shrinks to one opcode. At a minimum, the document must say why it rejected this option; right now it only asserts "operation-aware rather than a generic prefetch".
+
+	
+	
+
+	Security: the handler trusts credentials sent by the caller.
+	
+		"Only over secure MDT-to-MDT connections" is never defined. The handler must reject these opcodes from any export that lacks OBD_CONNECT_MDS_MDS.
+
+		Otherwise any client can send a forged UID and use the handler to test names and permissions in directories it cannot search.
+
+		Issue 2's recommendation would make this much less dangerous.
+
+	
+	
+
+	Skipping the lockless pre-lock lookup (LU-10235) undoes that fix.
+	
+		mdt_create() does that lookup specifically to avoid huge numbers of lock recalls on directories that already exist, as in mkdir -p storms. The venv and git workloads the document cites run mkdir -p constantly.
+
+		The same lookup is also part of the restripe path: when the entry exists and restripe is set, the code continues instead of returning EEXIST (mdt_reint.c:647-653).
+
+		Either keep the lookup, or measure a many-client EEXIST storm before and after the change.
+
+	
+	
+
+	The OSP cache rules are not specified.
+	
+		"Suppress post-lock invalidation… invalidate stale entries immediately after these entries are accessed" is not a rule anyone can implement against.
+
+		Cached data needs to be tied to a specific lock and dropped when that lock is cancelled. The document also needs to cover:
+		
+			other threads on the coordinator reading the same osp_object without holding the lock;
+
+			how this interacts with opo_stale, which osp_write_interpreter() sets on error.
+
+		
+		
+
+		The unexplained −23% directory-stat regression may be a symptom of this. It needs a root cause before landing, not "verify in a larger environment later".
+
+	
+	
+
+	Striped and migrating directories are not covered.
+	
+		The name-hash lock goes to the stripe that owns the name. Picking that stripe needs the LMV first, and in the rename trace that LMV read happens before any lock.
+
+		A directory that is migrating or being split has entries in two stripes, possibly on different MDTs. The intent handler cannot do an authoritative lookup there.
+
+		It must detect this case from the LMV hash flags and layout version, and fall back. Today the document mentions layout versions only for create.
+
+	
+	
+
+Medium issues:
+
+	Missing reply buffers:
+	
+		There is no buffer for the parent's access ACL. The coordinator needs it to check unlink and rename permissions. The "Access ACL" row in the table is the child's computed ACL, not the parent's.
+
+		There is no buffer for linkEA, which rename needs.
+
+		Nothing covers encryption context or the encrypted-parent checks.
+
+		LOV layouts with many components, or with mirrors, can be several KB. The document should say how the reply grows and what happens when it overflows.{}
+
+	
+	
+
+	Error semantics:
+	
+		The three outcomes include "Advisory results", which is never defined.
+
+		A real EACCES, ENOENT or EEXIST needs a status field that is separate from "not prepared". Otherwise a failed operation redoes every read and is slower than it is today.
+
+	
+	
+
+	Resend and replay:
+	
+		A resent intent enqueue needs the same fixup that mdt_intent_fixup_resent() does for client intents.
+
+		After the remote MDT restarts, OSP lock replay sends a plain enqueue with no intent, and the document should say so.
+
+		It should also state explicitly that values computed remotely (mode, GID, ACL) are logged by value in the coordinator's update log, so DNE update-log recovery is unaffected.
+
+		Separately, osp_md_object_lock() turns every error into -EIO, which the new error statuses can't survive as-is.
+
+	
+	
+
+	Scope:
+	
+		A regular file is always created on its parent's MDT, so IT_DNE_CREATE_PREPARE is effectively mkdir-only.
+
+		Hard links and lfs migrate -m are not covered.
+
+		Cross-MDT directory rename is the slowest operation (20.2 ms, with 5 foreground transaction RPCs) and is not addressed at all. It could also be a one-time update-log creation cost caught by a single trace on a fresh tree; check it in steady state.
+
+	
+	
+
+	File cross rename and the BFL:
+	
+		the claim that the rename lock is taken "whether or not the two directories live on the same MDT" is wrong for master.
+
+		With mdt_enable_parallel_rename_crossdir=1, which is the default, need_bfl is set only when the rename involves a remote MDT (mdt_reint.c:2897).
+
+		Both configurations probably measure the same 30 ms because rename_dst is on a different MDT from most task directories in both. The promised treatment "in the next section" does not exist.
+
+	
+	
+
+	Wire Protocol:
+	
+		It should name the OBD_CONNECT2_* flag, and describe renegotiation when a peer reconnects after an upgrade or downgrade.
+
+		Add a tunable to disable the feature and counters for intent hits and fallbacks.
+
+	
+	
+
+Suggested Phase 0 (no wire changes)
+
+	fix the name looked up three times;
+
+	fix the duplicate linkEA read caused by mdd_parent_fid() invalidating the cache;
+
+	fix read 8 duplicating read 7.
+
+	remove unnecessary mdo_is_subdir() overhead for cross-directory regular file renames
+
+	determine how much of the gain these fixes deliver alone. That separates the low-risk part of the win from the protocol change.
+
+--- Comment (gerrit, Wed, 23 Sep 2026 23:46:47 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/69170
+
+Subject: LU-20808 mdt: skip subdir check for non-dir rename
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: ae26d3201ad52e1c3de7b77cc35ec37dd81eee13
+
+--- Comment (JIRAUSER24000, Wed, 23 Sep 2026 03:42:56 +0000) ---
+adilger laisiyao bzzz  Sorry I do not have right to create new page on wiki right now. So I upload the design here.  Do you think it make sense?

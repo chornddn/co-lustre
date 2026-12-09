@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Yang Sheng
 Reporter:   Oleg Drokin
 Created:    Tue, 30 Jul 2024 00:08:13 +0000
-Updated:    Sat, 14 Nov 2026 05:55:02 +0000
+Updated:    Thu, 3 Dec 2026 17:54:21 +0000
 Links:      Related: is related to  LU-18072; Related: is related to LU-18111; Related: is related to LU-21211
 
 --- Description ---
@@ -21,6 +21,62 @@ This leads to a paradoxal situation where post replay we have no locks, but pote
 Currently it's not entirely convenient to do: import generation does not change and connection counter changes even on simple reconnects without replay, so we need to add some sort of a "no_resend_replay" flag and then discard all requests with it set when we enter some suitable connection phase that indicates we had replay (say replay locks?)
 
 Pm the other hand we don't want to iterate a potentially big list of RPCs like this and having a separate counter similar to import generation might be a better implementaion here so all the locks that cross this replay boundary would die on their own?
+
+--- Comment (gerrit, Thu, 3 Dec 2026 17:54:21 +0000) ---
+"Jian Yu " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72038
+
+Subject: LU-18077 ldlm: drop cancel RPCs across lock replay
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 0a50ee62f3f92201431ba23fa9131c9f460da1fa
+
+--- Comment (yujian, Thu, 3 Dec 2026 00:55:18 +0000) ---
+Hi ys,
+
+Here is an analysis from Claude:
+
+You are right: after a replay, none of these cancel RPCs are useful. The server does not know those locks. The client cancelled them locally, so ldlm_chain_lock_for_replay() skipped them, because they are unlinked or BL_DONE. The problem is that nothing stops these RPCs, and on current master they are still sent:
+
+	In flight at disconnect (imp_sending_list): ptlrpc_resend() resends them in LUSTRE_IMP_RECOVER, after the lock replay. Cancel RPCs from ldlm_cli_cancel_req() do not have rq_no_resend. Only the OSP cross-MDT cancels have rq_allow_replay.
+
+	Created while disconnected or in recovery (imp_delayed_list): ptlrpc_wake_delayed() sends them when the import becomes FULL. ptlrpc_import_delay_req() does not drop them, because a replay does not change imp_generation.
+
+So the server gets every one of them, and the handle lookup in ldlm_request_cancel() fails for each. With many cached locks this overloads the canceld threads, as in LU-18072.
+
+We cannot simply mark cancels rq_no_resend, or drop them all on reconnect, because the server does not always lose the locks:
+
+	Reconnect without replay: the server did not restart, so the connect reply has no MSG_CONNECT_RECOVERING. The import goes straight to LUSTRE_IMP_RECOVER, and the same requests are resent. The server export still holds the locks, and the resent cancel is the only thing that releases them.
+
+	Reconnect during the same recovery: if the import disconnects in REPLAY_LOCKS and reconnects to the same recovering server, it runs the lock replay again. The server keeps the locks it already got in the first pass. A cancel created after the first pass is for a lock the server still has.
+
+If we drop the cancel in these cases, the lock stays granted on the server until a conflicting request sends a blocking AST.
+
+From the request's point of view, all these cases look the same. imp_generation does not change in any of them, and imp_conn_cnt increases on every reconnect. So we need a marker that changes only when the server lost the locks of the import.
+
+Proposed fix:
+
+Add imp_lock_replay_gen to struct obd_import. ptlrpc_connect_interpret() increases it under imp_lock only when the server lost our locks:
+
+a new server instance in recovery: MSG_CONNECT_RECOVERING without MSG_CONNECT_RECONNECT;
+
+a new server handle during recovery: MSG_CONNECT_RECONNECT with a changed handle and MSG_CONNECT_RECOVERING.
+
+A reconnect to the same recovering server (-EALREADY on the server, same handle) does not change it.
+
+ldlm_cli_cancel_list() reads the counter once, after all its locks are cancelled locally. It stamps every cancel RPC it sends with that value and sets rq_no_resend_replay. If the list needs several RPCs, a replay between them drops the later ones too. Requests with rq_allow_replay are not stamped.
+
+ptlrpc_import_delay_req() fails a stamped request with -ESTALE once the import's counter has moved. This one check covers new sends, the delayed list, and the requests that ptlrpc_resend() resends, without walking any list. ldlm_cli_cancel_req() treats -ESTALE like LUSTRE_ESTALE, so it is not an error.
+
+Why this is safe: the counter is increased before the import enters LUSTRE_IMP_REPLAY, so before the lock replay walks the namespace and takes the resource locks. A lock is cancelled locally under its resource lock before its cancel RPC reads the counter. So a request with an old value always belongs to a lock that was not replayed, and dropping it cannot leave a lock on the server. If the increase races with a cancel, the request gets the new value and is sent, which costs only one useless RPC. Reconnects where the server kept the locks never change the counter, so their cancels are resent as they are today. There is no wire protocol change.
+
+Test: new replay-single test_139. It gets unused MDC locks, stops MDT0000, and clears the MDC LRU while the MDT is down. Then it restarts the MDT, waits for recovery, and checks in the mdc stats that the client sent no ldlm_cancel RPC after recovery. It fails without the fix ("1 cancel RPCs resent after lock replay") and passes with it.
+
+Could you please review the approach above to see if there are any issues? If it looks good, I can push the Claude-generated patch to Gerrit.
 
 --- Comment (ys, Mon, 19 Oct 2026 17:20:25 +0000) ---
 Hi Oleg,

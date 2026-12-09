@@ -29,20 +29,58 @@ sanity test_398k - file is not 0 bytes in size&lt;/p&gt;</description>
             <summary>sanity test_398k, 398l failed</summary>
                 <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
                                             <priority id="4" iconUrl="https://jira.whamcloud.com/images/icons/priorities/minor.svg">Minor</priority>
-                        <status id="5" iconUrl="https://jira.whamcloud.com/images/icons/statuses/resolved.png" description="A resolution has been taken, and it is awaiting verification by reporter. From here issues are either reopened, or are closed.">Resolved</status>
-                    <statusCategory id="3" key="done" colorName="success" />
-                                    <resolution id="5">Cannot Reproduce</resolution>
+                        <status id="4" iconUrl="https://jira.whamcloud.com/images/icons/statuses/reopened.png" description="This issue was once resolved, but the resolution was deemed incorrect. From here issues are either marked assigned or resolved.">Reopened</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
                                         <assignee username="wc-triage">WC Triage</assignee>
                                     <reporter username="maloo">Maloo</reporter>
                         <labels>
                     </labels>
                 <created>Thu, 31 Aug 2023 08:28:53 +0000</created>
-                <updated>Mon, 5 Oct 2026 21:05:20 +0000</updated>
-                            <resolved>Mon, 5 Oct 2026 21:05:20 +0000</resolved>
-                                                                        <due />
+                <updated>Tue, 8 Dec 2026 11:07:19 +0000</updated>
+                                                                                <due />
                             <votes>0</votes>
-                                    <watches>2</watches>
+                                    <watches>3</watches>
                                                                             <comments>
+                            <comment id="508404" author="panda" created="Tue, 8 Dec 2026 11:07:19 +0000">&lt;p&gt;Root cause analysis (the same failure was analysed for HPE's 2.17 branch, where 398k/398l fail on every run; master fails the same way).&lt;/p&gt;
+
+&lt;p&gt;&lt;b&gt;What happens&lt;/b&gt;&lt;br/&gt;
+The 8 MiB O_DIRECT write to the file striped &lt;tt&gt;&amp;#45;o 0,1,0,1 &amp;#45;S 1M&lt;/tt&gt; is split into stripe chunks, and with parallel DIO all chunks are submitted at once. OST0 returns &lt;tt&gt;&amp;#45;ENOSPC&lt;/tt&gt;, but the chunks that go to OST1 commit (&lt;tt&gt;ofd_commitrw_write()&lt;/tt&gt; rc=0). The client reports the error correctly (&lt;tt&gt;ll_file_io_generic()) ... io complete with rc: &amp;#45;28, result: 0&lt;/tt&gt;), but the file size is taken from the OST objects, so it ends at the last OST1 chunk: 8 MiB in 398k, 7 MiB in 398l. A failed write therefore leaves the file extended with holes and partial data.&lt;/p&gt;
+
+&lt;p&gt;&lt;b&gt;Why a simple "truncate back on error" is not enough&lt;/b&gt;&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;Truncating after the write has finished (back to max(old size, first failed offset)) races with other writers: another write can complete in that window, and the truncate would cut data from a write that returned success.&lt;/li&gt;
+	&lt;li&gt;Parallel DIO is lockless: &lt;tt&gt;vvp_io_rw_lock()&lt;/tt&gt; adds &lt;tt&gt;CEF_NEVER&lt;/tt&gt; for DIO unless &lt;tt&gt;ci_dio_lock&lt;/tt&gt; is set, and &lt;tt&gt;ll_direct_IO_impl()&lt;/tt&gt; submits chunks in parallel only for lockless writes. The client holds no extent lock; the OST takes one per BRW. Holding a client PW lock on [pos, EOF] while the client's own lockless chunks reach the OST would make the OST send a blocking AST for a lock that stays in use until those chunks complete, which ends in an eviction.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;&lt;b&gt;Possible solutions&lt;/b&gt;&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;A. Locked (sequential) DIO for writes that extend the file.&lt;/b&gt; When pos + count is past the current size, set &lt;tt&gt;ci_dio_lock&lt;/tt&gt;, so chunks are sent one after another under a client PW lock. A failed chunk stops the write before later chunks are sent, so the file cannot grow past the failure, no truncate is needed, and the short write comes from the existing sequential path. Writes inside the file keep parallel submission. Cost: large streaming DIO writes that grow a file, the main use of parallel DIO, lose parallel submission; this needs a performance check (e.g. IOR DIO, file per process and shared file).&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;B. Keep parallel submission and truncate conditionally.&lt;/b&gt; After a failure, run a truncate (setattr) io; its PW [first failed offset, EOF] lock does conflict with other writers' server-side locks. Inside it, truncate only if the size still equals the end of our own landed chunks, and skip it otherwise. No performance cost, but a narrow window remains: another client's write that overlaps the failed range, completes after ours and leaves the size unchanged would be cut. The truncate also has to pass &lt;tt&gt;ATTR_FILE&lt;/tt&gt; (group locks), account for chunks still in flight when submission fails part way, and the io must not be restarted after a short write.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;C. Report a short write only, never truncate,&lt;/b&gt; and change 398k/398l to accept the larger file. Smallest change and no race, but after ENOSPC the file keeps data and holes past the reported end of the write, which is what the tests are meant to catch.&lt;/li&gt;
+&lt;/ul&gt;
+</comment>
+                            <comment id="508385" author="adilger" created="Tue, 8 Dec 2026 07:33:52 +0000">&lt;p&gt;&lt;span class="error"&gt;&amp;#91;Claude&amp;#93;&lt;/span&gt; This reproduces every time (2/2) on master v2_17_63 (b6ff3440dbdd), and on a master-next candidate stack, whenever the test is not skipped:&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;FAIL sanity test_398k: file is not 0 bytes in size
+FAIL sanity test_398l: file is not 1M in size
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;Setup: a single ltvm VM (rocky9, 1 MDT, 2 x 500 MB OSTs), "auster sanity --only '398k 398l'" with MAXFREE=4500000. In 398k, the buffered dd fills OST0 and gets ENOSPC. The parallel DIO write of 8 x 8 MiB (stripe -o 0,1,0,1) then also gets ENOSPC, but it leaves the file at 8388608 bytes instead of 0:&lt;/p&gt;
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;dd: error writing '/mnt/lustre/f398k.sanity': No space left on device
+/mnt/lustre/f398k.sanity has size 8388608, not 0
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+&lt;p&gt;So the chunks that went to OST1 were written even though the overall DIO write failed.&lt;/p&gt;
+
+&lt;p&gt;Most CI sessions skip this test, because lov kbytesavail is larger than the default MAXFREE (300000 * OSTCOUNT). That is why it failed only a few times in Maloo with this error: first between 2023-08-26 and 2023-09-05, when this ticket was raised, and last on 2024-12-09 (4 failures each of 398k and 398l). The other 398k/398l failures in Maloo are "dd should fill OST0" (about 110 each), a different problem where OST0 is too large to fill. &lt;a href="https://jira.whamcloud.com/browse/LU-20710" title="sanity test_398l: test_398l returned 1" class="issue-link" data-issue-key="LU-20710"&gt;LU-20710&lt;/a&gt; tracks the "test_398l returned 1" signature.&lt;/p&gt;
+
+&lt;p&gt;Reopening, since it can be reproduced.&lt;/p&gt;</comment>
+                            <comment id="502813" author="adilger" created="Mon, 5 Oct 2026 21:05:20 +0000">&lt;p&gt;&lt;span class="error"&gt;&amp;#91;Claude&amp;#93;&lt;/span&gt; has not failed since 2024-12-09, most recent failure was &lt;a href="https://testing.whamcloud.com/test_sets/7ab8541b-5eb8-4cb6-abb4-a8b9a2404ea6" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://testing.whamcloud.com/test_sets/7ab8541b-5eb8-4cb6-abb4-a8b9a2404ea6&lt;/a&gt;&lt;/p&gt;</comment>
                             <comment id="384361" author="xinliang" created="Thu, 31 Aug 2023 08:57:32 +0000">&lt;p&gt;Sanity tests 398k and 398l are always skipped on the current CI. But they fail when running them. &lt;/p&gt;
 
 &lt;p&gt;I first found this on our Arm CI, but found this also failed on x86 CI.&lt;/p&gt;
@@ -54,7 +92,6 @@ sanity test_398k - file is not 0 bytes in size&lt;/p&gt;</description>
 &lt;p&gt;&lt;a href="https://testing.whamcloud.com/test_sets/7a0c9736-a660-4cea-a4b5-bcb4f4c8d6d5" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://testing.whamcloud.com/test_sets/7a0c9736-a660-4cea-a4b5-bcb4f4c8d6d5&lt;/a&gt;&lt;/p&gt;
 
 &lt;p&gt;@&lt;a href="https://jira.whamcloud.com/secure/ViewProfile.jspa?name=paf0186" class="user-hover" rel="paf0186"&gt;paf0186&lt;/a&gt; any ideas on this?&lt;/p&gt;</comment>
-                            <comment id="502813" author="adilger" created="Mon, 5 Oct 2026 21:05:20 +0000">&lt;p&gt;&lt;span class="error"&gt;&amp;#91;Claude&amp;#93;&lt;/span&gt; has not failed since 2024-12-09, most recent failure was &lt;a href="https://testing.whamcloud.com/test_sets/7ab8541b-5eb8-4cb6-abb4-a8b9a2404ea6" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://testing.whamcloud.com/test_sets/7ab8541b-5eb8-4cb6-abb4-a8b9a2404ea6&lt;/a&gt;&lt;/p&gt;</comment>
                     </comments>
                     <attachments>
                     </attachments>

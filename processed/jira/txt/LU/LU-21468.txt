@@ -1,0 +1,132 @@
+Key:        LU-21468
+Summary:    mkfs.lustre: enable orphan_file on new ldiskfs targets
+Link:       https://jira.whamcloud.com/browse/LU-21468
+Type:       Improvement
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Artem Blagodarenko
+Reporter:   Andreas Dilger
+Created:    Mon, 7 Dec 2026 21:33:39 +0000
+Updated:    Mon, 7 Dec 2026 21:33:43 +0000
+
+--- Description ---
+Enable the ext4 orphan_file feature by default when mkfs.lustre formats a new ldiskfs MDT or OST, on servers whose kernel and e2fsprogs support it. Existing targets are not changed; they can add it offline with tune2fs -O orphan_file as a follow-up.
+
+Why
+
+Without orphan_file, every ext4_orphan_add() and ext4_orphan_del() takes the global s_orphan_lock mutex and journals the superblock (s_last_orphan) or the previous orphan's inode block, so every thread on a target serializes on one lock and one buffer. With orphan_file, an orphan is a slot in a preallocated file, found without a lock starting from a per-CPU block; the linked list is used only when the file is full.
+
+Upstream numbers (80-CPU server, SSD, N processes truncating files in parallel, "stress-orphan"): at 128 threads 206.5 s without the feature, 70.9 s with it, and 69.3 s with orphan handling disabled entirely. See 02f310fcf47f ("ext4: Speedup ext4 orphan inode handling") and 4a79a98c7b19 ("ext4: Improve scalability of ext4 orphan file handling"), both in 5.15.
+
+Lustre servers add and remove orphans on common operations:
+
+	Punch: osd_punch() puts the inode on the orphan list for every OST or DoM truncate, and ldiskfs_truncate() takes it off (lustre/osd-ldiskfs/osd_io.c).
+
+	Destroy of any inode with blocks (OST objects with data, DoM files, directories, inodes with an external xattr block): the final iput runs ext4_evict_inode(), whose ext4_truncate() adds the inode and whose ext4_orphan_del() removes it.
+
+	Objects written with preallocation (oo_prealloc_writes) stay on the list until released.
+
+So the OSS and MDS service threads contend on s_orphan_lock during truncate- and delete-heavy workloads.
+
+Proposal
+
+	In enable_default_ext4_features() (lustre/utils/libmount_utils_ldiskfs.c), add orphan_file when is_e2fsprogs_feature_supp("-O orphan_file") succeeds and the server's ldiskfs supports it. A user's --mkfsoptions="-O ^orphan_file" must still disable it.
+
+	Kernel support cannot be read from /sys/fs/ldiskfs/features, because ext4 has no orphan_file entry there. Options:
+	
+		a configure check for s_orphan_file_inum in the kernel's ext4.h, built into the server utilities;
+
+		a features/orphan_file sysfs entry added by an ldiskfs patch;
+
+		a kernel version check.
+
+	
+	
+
+	Nothing enables the feature today. Upstream e2fsprogs 1.47 enables orphan_file for ext4 in mke2fs.conf, but Lustre's e2fsprogs (master-lustre) does not, and mkfs.lustre does not ask for it.
+
+	Keep the default orphan file size: 2 MiB, or 512 blocks at 4 KiB. Kernels with 0a6ce20c1564 ("ext4: verify orphan file size is not too big", 6.18, Cc stable) and its follow-ups 7c11c56eb32e and daa099ec5ce3 refuse to mount an orphan file larger than max(512 blocks, 2 MiB), so do not raise orphan_file_size.
+
+Version requirements
+
+Component
+Has orphan_file
+Does not
+
+Kernel
+upstream 5.15 and later; RHEL 9.0 and later (backported in 5.14.0-53.el9, BZ 2041486); RHEL 10; Ubuntu 22.04 (5.15), 24.04 and 26.04
+RHEL 8 (4.18); Ubuntu 20.04 (5.4 to 5.11); SLES 15 SP2/SP3 (5.3.18); openEuler 22.03 (5.10); vanilla 5.4
+
+e2fsprogs
+1.47.0 and later, upstream and -wc (master-lustre is 1.47.4-wc1)
+1.46.x and older
+
+	Not yet checked: SLES 15 SP4/SP5 (5.14.21).
+
+	Recommended kernel fix: 1524773425ae ("ext4: fix unttached inode after power cut with orphan file feature enabled", 6.6). RHEL 9.7 (5.14.0-611.55.1) and 9.8 (5.14.0-687.60.1) have it. RHEL 9.4 (5.14.0-427.42.1) does not, and 9.5/9.6 were not checked. Without it, an inode whose create failed can be left unattached after a crash. That path (ENOSPC while adding the name) is ext4's create, symlink and rename code, which osd-ldiskfs mostly does not use.
+
+Compatibility
+
+	orphan_file is a COMPAT feature, but the kernel sets the RO_COMPAT orphan_present flag on every read-write mount and clears it at clean unmount. After a crash, a kernel without orphan_file (RHEL 8 ldiskfs) can mount the target only read-only until e2fsck 1.47 or later has run.
+	
+		This matters for failover pairs that run RHEL 8 and RHEL 9 nodes during a rolling upgrade.
+
+		It also matters for downgrade: unmount cleanly first, or remove the feature with tune2fs -O ^orphan_file.
+
+	
+	
+
+	e2fsck older than 1.47.0 refuses the filesystem ("unsupported feature(s)"), because it checks COMPAT features too. Every node and rescue image that may run e2fsck on the target needs e2fsprogs 1.47.0 or later.
+
+	e2fsck releases orphan-file entries with the same release_orphan_inode() as the linked list, so the e2fsck bugs in LU-20049 (wrong free block count after truncating an orphan, ea_inode handling) apply to both.
+
+Testing
+
+	mkfs.lustre:
+	
+		New targets have orphan_file (dumpe2fs -h) on supporting kernels, and not on RHEL 8.
+
+		--mkfsoptions="-O ^orphan_file" disables it.
+
+		The conf-sanity test_32 upgrade images are unchanged.
+
+	
+	
+
+	*Crash recovery with orphans in the file:*
+	
+		Set up many open-unlinked files, punches in flight, and destroys of large objects, then fail the MDS and OSS (replay-single, replay-ost-single, recovery-small, insanity).
+
+		After remount, the space must be freed and e2fsck -fn must be clean.
+
+		Repeat with a small orphan_file_size so the orphan file fills and the linked-list fallback is used.
+
+	
+	
+
+	Full regression on targets with orphan_file, then e2fsck -fn on every target: sanity, sanityn, sanity-dom, sanity-pfl, sanity-flr, sanity-hsm, sanity-quota (quota of truncated orphans), sanity-lfsck, sanity-scrub, conf-sanity and racer. OI scrub and LFSCK must leave the orphan file inode alone; it has no LMA and no name.
+
+	Interop: a target formatted on RHEL 9 should mount RW on RHEL 8 after a clean unmount, and mount only read-only after a crash until e2fsck has run. Also test downgrade with tune2fs -O ^orphan_file.
+
+	Hybrid flash/HDD targets (LU-20924): the ldiskfs patch already treats the orphan file as metadata. Check that mke2fs puts its blocks in the IOPS (flash) groups.
+
+Workloads to show the benefit
+
+Run an A/B comparison on the same hardware, formatted with and without orphan_file. Use a many-core MDS/OSS with NVMe targets, so that the lock rather than the disk is the limit; on HDD OSTs the gain will be small.
+
+	io500 mdtest-hard-delete: 3901-byte files, so every delete destroys an object with data on an OST, or on the MDT with DoM. Also mdtest-easy-delete with DoM.
+
+	rm -rf of trees of many small non-empty files and directories.
+
+	Many clients overwriting existing files with open(O_TRUNC) or ftruncate(), such as checkpoint overwrite, which causes one OST punch per stripe object.
+
+	A local microbenchmark on a target mounted as ldiskfs: stress-orphan, or fs_mark with truncate and unlink. This separates the ldiskfs gain from Lustre overheads.
+
+Measure:
+
+	punch and destroy rates, from the obdfilter and mdt stats;
+
+	contention on s_orphan_lock and the superblock buffer, with perf lock contention or perf record -g on the servers;
+
+	journal statistics from /proc/fs/jbd2/*/info.

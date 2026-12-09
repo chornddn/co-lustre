@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   WC Triage
 Reporter:   Andrew Perepechko
 Created:    Tue, 20 Nov 2018 17:33:15 +0000
-Updated:    Sun, 22 Nov 2026 16:52:49 +0000
+Updated:    Mon, 7 Dec 2026 20:50:57 +0000
 Links:      Related: is related to  LU-10048
 
 --- Description ---
@@ -70,25 +70,128 @@ lustre-OST0000: 332/100000 files (0.3% non-contiguous), 20021/100000 blocks
 
 Before suggesting a patch, I'd like to discuss possible solutions. Should we try extending the transaction so as to include the final iput? Should we use any other approach?
 
---- Comment (panda, Fri, 15 Mar 2019 07:30:22 +0000) ---
-adilger, possibly, a typo? The nodemap issue looks unrelated.
+--- Comment (gerrit, Mon, 7 Dec 2026 20:50:57 +0000) ---
+"Timothy Day " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72247
 
---- Comment (adilger, Fri, 15 Mar 2019 09:48:00 +0000) ---
-I meant to link LU-10048 here.
+Subject: LU-11685 osd-ldiskfs: put destroyed inodes on the orphan list
 
-Alex exported ext4_orphan_add() as part of that patch, which could be used here to avoid this issue.  However, that may have a performance impact that we don't want.
+Project: fs/lustre-release
 
-An initial patch was proposed to ext4 to multi-thread the orphan list along with further discussion on how to make that patch better at:
+Branch: master
 
-https://patchwork.ozlabs.org/patch/461805
+Current Patch Set: 1
 
---- Comment (panda, Fri, 15 Mar 2019 10:01:05 +0000) ---
-Thank you!
+Commit: 69d10de7a06dde816469ea9457e2a8f1d888d990
 
---- Comment (bzzz, Fri, 15 Mar 2019 11:13:14 +0000) ---
-I have a patch calling ext4_orphan_add() as ext4 does, but wasn't sure about performance impact as well.
+--- Comment (adilger, Sun, 22 Nov 2026 16:52:49 +0000) ---
+We should enable the orphan file by default for new filesystems in mkfs.lustre, if it isn't already, and consider also enabling it at mount time on supported kernels. That avoids the contention for many deletes, without leaking space.
 
-my thought was that on OST we don't care that much about destroy rate while on MDT most of regular files are empty and we could call ldiskfs_delete_inode() directly.
+--- Comment (adilger, Wed, 15 Apr 2026 18:12:25 +0000) ---
+I think LFSCK can take care about such inodes with nlink=0 while iterating over the inode table.
+
+We cannot leave the filesystem in an inconsistent state and hope that something else will fix it later.  LFSCK may not be running for many different reasons, and leaking inodes in this case will cause problems.
+
+Since upstream commit v5.14-rc2-23-g4a79a98c7b (el9.x, but not el8.x), ext4 has improved orphan handling performance so that can be updated by multiple threads concurrently without blocking:
+
+commit 4a79a98c7b19dd3d4cfe9200fbc384ba9119e039
+Author:     Jan Kara 
+CommitDate: Mon Aug 30 23:36:51 2021 -0400
+
+    ext4: Improve scalability of ext4 orphan file handling
+    
+    Even though the length of the critical section when adding / removing
+    orphaned inodes was significantly reduced by using orphan file, the
+    contention of lock protecting orphan file still appears high in profiles
+    for truncate / unlink intensive workloads with high number of threads.
+    
+    This patch makes handling of orphan file completely lockless. Also to
+    reduce conflicts between CPUs different CPUs start searching for empty
+    slot in orphan file in different blocks.
+    
+    Performance comparison of locked orphan file handling, lockless orphan
+    file handling, and completely disabled orphan inode handling
+    from 80 CPU Xeon Server with 526 GB of RAM, filesystem located on
+    SAS SSD disk, average of 5 runs:
+    
+    stress-orphan (microbenchmark truncating files byte-by-byte from N
+    processes in parallel)
+    
+    Threads Time            Time            Time
+            Orphan locked   Orphan lockless No orphan
+      1       0.945600       0.939400        0.891200
+     16      14.937600       8.516400        8.138000
+    128     122.941400      70.950400       69.315000
+
+    So we can see that with lockless orphan file handling, addition /
+    deletion of orphaned inodes got almost completely out of picture even
+    for a microbenchmark stressing it.
+    
+    For reaim creat_clo workload on ramdisk there are also noticeable gains
+    (average of 5 runs):
+    
+    Clients         Vanilla (ops/s)        Patched (ops/s)
+    creat_clo-1     14705.88 (   0.00%)    14354.07 *  -2.39%*
+    creat_clo-11    44000.00 (   0.00%)    65088.76 *  47.93%*
+    creat_clo-31    14283.52 (   0.00%)    67982.45 * 375.95%*
+
+and the previous commit that moved the orphan linked list into a separate file instead of hanging it from the superblock as I originally implemented:
+
+commit 02f310fcf47fa9311d6ba2946a8d19e7d7d11f37
+Author:     Jan Kara 
+CommitDate: Mon Aug 30 23:36:51 2021 -0400
+
+    ext4: Speedup ext4 orphan inode handling
+    
+    Ext4 orphan inode handling is a bottleneck for workloads which heavily
+    truncate / unlink small files since it contends on the global
+    s_orphan_mutex lock (and generally it's difficult to improve scalability
+    of the ondisk linked list of orphaned inodes).
+    
+    This patch implements new way of handling orphan inodes. Instead of
+    linking orphaned inode into a linked list, we store it's inode number in
+    a new special file which we call "orphan file". Only if there's no more
+    space in the orphan file (too many inodes are currently orphaned) we
+    fall back to using old style linked list. Currently we protect
+    operations in the orphan file with a spinlock for simplicity but even in
+    this setting we can substantially reduce the length of the critical
+    section and thus speedup some workloads. In the next patch we improve
+    this by making orphan handling lockless.
+    
+    Note that the change is backwards compatible when the filesystem is
+    clean - the existence of the orphan file is a compat feature, we set
+    another ro-compat feature indicating orphan file needs scanning for
+    orphaned inodes when mounting filesystem read-write. This ro-compat
+    feature gets cleared on unmount / remount read-only.
+    
+    Some performance data from 80 CPU Xeon Server with 512 GB of RAM,
+    filesystem located on SSD, average of 5 runs:
+    
+    stress-orphan (microbenchmark truncating files byte-by-byte from N
+    processes in parallel)
+    
+    Threads Time            Time
+            Vanilla         Patched
+      1       1.057200        0.945600
+     16      14.827800       14.937600
+    128     206.504000      122.941400
+    
+    So we can see significant wins all over the board.
+
+--- Comment (zam, Wed, 15 Apr 2026 12:45:59 +0000) ---
+bzzz
+
+> there is a comment about this in osd_destroy()
+
+that orphan list might not scale well , I think LFSCK can take care about such inodes with nlink=0
+
+while iterating over the inode table.
+
+Thanks,
+
+Zam.
+
+--- Comment (bzzz, Tue, 14 Apr 2026 19:16:49 +0000) ---
+there is a comment about this in osd_destroy()
 
 --- Comment (panda, Tue, 14 Apr 2026 18:59:21 +0000) ---
 Still seems to be an issue in 2.16:
@@ -188,112 +291,22 @@ The exact traces when a non-DOM file is deleted:
  => kthread
  => ret_from_fork
 
---- Comment (bzzz, Tue, 14 Apr 2026 19:16:49 +0000) ---
-there is a comment about this in osd_destroy()
+--- Comment (bzzz, Fri, 15 Mar 2019 11:13:14 +0000) ---
+I have a patch calling ext4_orphan_add() as ext4 does, but wasn't sure about performance impact as well.
 
---- Comment (zam, Wed, 15 Apr 2026 12:45:59 +0000) ---
-bzzz
+my thought was that on OST we don't care that much about destroy rate while on MDT most of regular files are empty and we could call ldiskfs_delete_inode() directly.
 
-> there is a comment about this in osd_destroy()
+--- Comment (panda, Fri, 15 Mar 2019 10:01:05 +0000) ---
+Thank you!
 
-that orphan list might not scale well , I think LFSCK can take care about such inodes with nlink=0
+--- Comment (adilger, Fri, 15 Mar 2019 09:48:00 +0000) ---
+I meant to link LU-10048 here.
 
-while iterating over the inode table.
+Alex exported ext4_orphan_add() as part of that patch, which could be used here to avoid this issue.  However, that may have a performance impact that we don't want.
 
-Thanks,
+An initial patch was proposed to ext4 to multi-thread the orphan list along with further discussion on how to make that patch better at:
 
-Zam.
+https://patchwork.ozlabs.org/patch/461805
 
---- Comment (adilger, Wed, 15 Apr 2026 18:12:25 +0000) ---
-I think LFSCK can take care about such inodes with nlink=0 while iterating over the inode table.
-
-We cannot leave the filesystem in an inconsistent state and hope that something else will fix it later.  LFSCK may not be running for many different reasons, and leaking inodes in this case will cause problems.
-
-Since upstream commit v5.14-rc2-23-g4a79a98c7b (el9.x, but not el8.x), ext4 has improved orphan handling performance so that can be updated by multiple threads concurrently without blocking:
-
-commit 4a79a98c7b19dd3d4cfe9200fbc384ba9119e039
-Author:     Jan Kara 
-CommitDate: Mon Aug 30 23:36:51 2021 -0400
-
-    ext4: Improve scalability of ext4 orphan file handling
-    
-    Even though the length of the critical section when adding / removing
-    orphaned inodes was significantly reduced by using orphan file, the
-    contention of lock protecting orphan file still appears high in profiles
-    for truncate / unlink intensive workloads with high number of threads.
-    
-    This patch makes handling of orphan file completely lockless. Also to
-    reduce conflicts between CPUs different CPUs start searching for empty
-    slot in orphan file in different blocks.
-    
-    Performance comparison of locked orphan file handling, lockless orphan
-    file handling, and completely disabled orphan inode handling
-    from 80 CPU Xeon Server with 526 GB of RAM, filesystem located on
-    SAS SSD disk, average of 5 runs:
-    
-    stress-orphan (microbenchmark truncating files byte-by-byte from N
-    processes in parallel)
-    
-    Threads Time            Time            Time
-            Orphan locked   Orphan lockless No orphan
-      1       0.945600       0.939400        0.891200
-     16      14.937600       8.516400        8.138000
-    128     122.941400      70.950400       69.315000
-
-    So we can see that with lockless orphan file handling, addition /
-    deletion of orphaned inodes got almost completely out of picture even
-    for a microbenchmark stressing it.
-    
-    For reaim creat_clo workload on ramdisk there are also noticeable gains
-    (average of 5 runs):
-    
-    Clients         Vanilla (ops/s)        Patched (ops/s)
-    creat_clo-1     14705.88 (   0.00%)    14354.07 *  -2.39%*
-    creat_clo-11    44000.00 (   0.00%)    65088.76 *  47.93%*
-    creat_clo-31    14283.52 (   0.00%)    67982.45 * 375.95%*
-
-and the previous commit that moved the orphan linked list into a separate file instead of hanging it from the superblock as I originally implemented:
-
-commit 02f310fcf47fa9311d6ba2946a8d19e7d7d11f37
-Author:     Jan Kara 
-CommitDate: Mon Aug 30 23:36:51 2021 -0400
-
-    ext4: Speedup ext4 orphan inode handling
-    
-    Ext4 orphan inode handling is a bottleneck for workloads which heavily
-    truncate / unlink small files since it contends on the global
-    s_orphan_mutex lock (and generally it's difficult to improve scalability
-    of the ondisk linked list of orphaned inodes).
-    
-    This patch implements new way of handling orphan inodes. Instead of
-    linking orphaned inode into a linked list, we store it's inode number in
-    a new special file which we call "orphan file". Only if there's no more
-    space in the orphan file (too many inodes are currently orphaned) we
-    fall back to using old style linked list. Currently we protect
-    operations in the orphan file with a spinlock for simplicity but even in
-    this setting we can substantially reduce the length of the critical
-    section and thus speedup some workloads. In the next patch we improve
-    this by making orphan handling lockless.
-    
-    Note that the change is backwards compatible when the filesystem is
-    clean - the existence of the orphan file is a compat feature, we set
-    another ro-compat feature indicating orphan file needs scanning for
-    orphaned inodes when mounting filesystem read-write. This ro-compat
-    feature gets cleared on unmount / remount read-only.
-    
-    Some performance data from 80 CPU Xeon Server with 512 GB of RAM,
-    filesystem located on SSD, average of 5 runs:
-    
-    stress-orphan (microbenchmark truncating files byte-by-byte from N
-    processes in parallel)
-    
-    Threads Time            Time
-            Vanilla         Patched
-      1       1.057200        0.945600
-     16      14.827800       14.937600
-    128     206.504000      122.941400
-    
-    So we can see significant wins all over the board.
-
---- Comment (adilger, Sun, 22 Nov 2026 16:52:49 +0000) ---
-We should enable the orphan file by default for new filesystems in mkfs.lustre, if it isn't already, and consider also enabling it at mount time on supported kernels. That avoids the contention for many deletes, without leaking space.
+--- Comment (panda, Fri, 15 Mar 2019 07:30:22 +0000) ---
+adilger, possibly, a typo? The nodemap issue looks unrelated.

@@ -1,0 +1,65 @@
+Key:        LU-21432
+Summary:    osc: write io marked as readahead, read RPC page counts in rpc_stats
+Link:       https://jira.whamcloud.com/browse/LU-21432
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Patrick Farrell
+Created:    Fri, 4 Dec 2026 19:03:30 +0000
+Updated:    Fri, 4 Dec 2026 20:44:52 +0000
+
+--- Description ---
+Two small things in the OSC, both found by reading the code.
+
+1. A write can be treated as readahead when the client cache is full
+
+When a write has to read a partial page first (ll_prepare_partial_page() calls ll_io_read_page()), that read can also start readahead, inside the write's cl_io. osc_io_read_ahead_prep() (and mdc_io_read_ahead_prep()) then sets oi_is_readahead on the OSC io, and it stays set for the rest of that io.
+
+In osc_lru_alloc() an io with that flag does not wait for an LRU slot when there is none: it returns -EBUSY. That is right for readahead pages, which can be read again later, but not for the pages of the write itself.
+
+The fix is to leave the flag off when the io is a write, so its pages wait for a slot as a write's normally do.
+
+I have not reproduced a failure from this. It needs the client LRU full and the io's reserved slots used up.
+
+2. rpc_stats cannot say how much read data went out in full RPCs
+
+The pages per RPC histogram in osc.*.rpc_stats rounds up to powers of two, so a full RPC and a shorter one land in the same bucket.
+
+I would add two counters to rpc_stats: the pages of all read RPCs, and the pages of those that were full. With the RPC count they give the mean read RPC size and the share of data read in full RPCs, which is handy for tests that check how read RPCs are formed.
+
+--- Comment (paf0186, Fri, 4 Dec 2026 20:44:52 +0000) ---
+On item 1: this turns out to be wider than writes, and I can reproduce it now.
+
+Any readahead inside an io sets the flag, so it also covers the later pages of an ordinary read. With the client cache full, those pages give up with -EBUSY instead of waiting for an LRU slot, and read() returns short.
+
+Reproduction on master: max_cached_mb=64, four dd writers on other files to keep the cache full of dirty pages, and one reader doing 12 KiB reads every 16 KiB on one open file. 500 of 3,952 reads came back short in one run and 661 of 4,874 in another. I did not see a write fail, only short reads.
+
+So leaving the flag off for writes is not the right fix. https://review.whamcloud.com/c/fs/lustre-release/+/72123 instead marks the io only while llite adds a readahead page that nobody waits for, and osc_lru_alloc() checks that. It adds sanity test 101o, which fails on master and passes with the patch.
+
+--- Comment (gerrit, Fri, 4 Dec 2026 20:44:44 +0000) ---
+"Patrick Farrell " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72123
+
+Subject: LU-21432 clio: only readahead pages give up on a full cache
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 9b4f2b43c683bd0781d10bb88d6f829558dc1d98
+
+--- Comment (gerrit, Fri, 4 Dec 2026 19:08:53 +0000) ---
+"Patrick Farrell " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72118
+
+Subject: LU-21432 osc: count read RPC pages exactly
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 2de43cc65693d3167bd01cef150be3f0ea8d4495

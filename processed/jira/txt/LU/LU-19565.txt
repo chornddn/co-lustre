@@ -5,10 +5,10 @@ Type:       Bug
 Priority:   Medium
 Status:     Open
 Resolution: Unresolved
-Assignee:   WC Triage
+Assignee:   Jian Yu
 Reporter:   Duncan Vogel
 Created:    Mon, 3 Nov 2025 19:23:14 +0000
-Updated:    Thu, 22 Jan 2026 15:51:00 +0000
+Updated:    Fri, 4 Dec 2026 01:08:26 +0000
 Links:      Related: is related to  LU-15517
 
 --- Description ---
@@ -51,6 +51,86 @@ kernel: LustreError: 7452:0:(ldlm_lib.c:876:target_check_recovery_timer()) Skipp
 Regardless of the underlying problem preventing the RPC from being completed, this RPC needs to be able to be interrupted by a recovery abort, or a filesystem can be stuck offline indefinitely.
 
 This issue is very similar to LU-15517, and it involves the same stack trace. However, that issue addresses a specific failure scenario - this ticket is to address the error handling side of the situation. Recovery abort needs to cancel the in-flight RPCs so it can clean up and finish the abort process.
+
+--- Comment (yujian, Fri, 4 Dec 2026 01:07:41 +0000) ---
+Hi fvogdunc and laisiyao,
+
+I just pushed a Claude-generated patch to Gerrit for this ticket.
+
+Please see Claude's replies to your comments below:
+
+laisiyao's suggestion works.
+
+It uses the same approach as LFSCK. The update log recovery thread
+
+calls allow_signal(SIGINT). On recovery abort, the new callback
+
+tdtd_stop_update_logs_retrievers() sends SIGINT to the recovery
+
+threads that did not get their update log yet. It first waits one RPC
+
+timeout, so a thread that reads from a healthy MDT can stop at the
+
+abort flag without a signal.
+
+osp_remote_sync() already sets rq_allow_intr, so the RPC in
+
+the stack of this ticket can be interrupted. The patch also sets it
+
+in osp_md_read(), so the llog reads can be interrupted too.
+
+Without it, ptlrpc_set_wait() ignores a signal that is already
+
+pending when no RPC in the set allows the interrupt.
+
+I agree with fvogdunc that LU-17258 fixes the cause of your case.
+
+But any MDT that stops replying during DNE recovery can cause the
+
+same hang, and then the abort never completes: not by hand and not by
+
+the hard timeout.
+
+The patch does not add a new way to drop update logs:
+
+	On abort, the recovery threads already stop between records. The
+
+patch only makes the RPC in flight interruptible, and only for a
+
+thread that is still stuck after one RPC timeout.
+
+	The update llog cancel at the end of recovery also sends RPCs to the
+
+remote MDT. For an MDT whose RPC was interrupted, the patch skips
+
+the cancel and keeps its update log, so no record is lost.
+
+	It prints a console warning for that MDT, as you proposed. If the
+
+catalog was not opened, the warning says to remount the MDT, so that
+
+distributed transactions record their updates to it again.
+
+The patch also adds recovery-small test_165. It drops OUT_UPDATE on
+
+the remote MDT with OBD_FAIL_OUT_UPDATE_DROP, then checks that
+
+abort_recovery and abort_recovery_mdt complete. Without the fix,
+
+recovery stays in WAITING and the test fails.
+
+--- Comment (gerrit, Fri, 4 Dec 2026 00:56:36 +0000) ---
+"Jian Yu " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72043
+
+Subject: LU-19565 lod: interrupt update log read on recovery abort
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 776420ecdd1afc6c820abcd0b7106a8e8b49964a
 
 --- Comment (JIRAUSER19589, Thu, 22 Jan 2026 15:49:48 +0000) ---
 We now know that this issue was caused by zombie connections flagged in the peer's conn_cb, which is fixed by LU-17258. After digging into this a bit more, I'm not convinced there is an acceptable solution to this problem - if there is an underlying connection issue to an MDT there is no safe way to abort the update logs without risking some kind of corruption, and the OUT_UPDATE RPC does have retry mechanisms. Open to other opinions but I do not see a "general" solution to these issues other than maybe more useful console logging in such a situation

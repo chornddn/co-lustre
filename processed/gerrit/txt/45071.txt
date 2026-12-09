@@ -1,5 +1,5 @@
 Change:     45071
-Subject:    LU-15016 osd: fix corrupted OI file online
+Subject:    LU-15016 osd-ldiskfs: rebuild a corrupted OI file online
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/45071
 Change-Id:  Id16414455aa7da928e86a78cc47f7db2d6f7550b
 Project:    fs/lustre-release
@@ -7,38 +7,48 @@ Branch:     master
 Status:     NEW
 Owner:      Hongchao Zhang
 Created:    2021-09-28 07:51:49.000000000
-Updated:    2026-09-16 19:23:18.000000000
-Patch Set:  8
-Insertions: +251
-Deletions:  -43
-Comments:   88 (1 unresolved)
+Updated:    2026-12-08 09:58:03.000000000
+Patch Set:  10
+Insertions: +1027
+Deletions:  -193
+Comments:   111 (7 unresolved)
 
 --- Labels ---
-  Code-Review: Andreas Dilger: -1
-  Verified: jenkins: +1; Maloo: +1
+  Code-Review: (no votes)
+  Verified: jenkins: -1
 
 --- Reviewers ---
-  CC: Sonia Sharma
-  REVIEWER: Zhenyu Xu, Andreas Dilger, Alexey Lyashkov, Hongchao Zhang, Qian Yingjin
+  CC: Sonia Sharma, Gerrit AI review for Lustre
+  REVIEWER: Zhenyu Xu, Andreas Dilger, Alexey Lyashkov, Hongchao Zhang, Qian Yingjin, patrick bot
 
 --- Commit Message ---
-LU-15016 osd: fix corrupted OI file online
+LU-15016 osd-ldiskfs: rebuild a corrupted OI file online
 
-When the OI files are being used to lookup/insert/update FID/inode
-pairs, if some of block is corrupted, the MDT was needed to umount
-to fix it by deleting the corrupted file.
+A FID lookup fails with -EIO when the IAM data of an OI file is
+corrupted.  The only fix is an unmount and a manual remove of the
+file, which loses every mapping it held.
 
-With this patch, it will recreate a new OI index file by OI scrub
-and replace it online, the corrupted OI file will temporarily
-be saved as "old" versions in memory for FID lookup while OI Scrub
-rebuilds a new OI file. FIDs will only be added or deleted to/from
-the "new" OI file, but until OI Scrub has finished scanning the whole
-filesystem it is at least possible to find FIDs in the old OI
-(if that part is not corrupted). If the FID is found in the old
-OI file then it avoids returning -EINPROGRESS and blocking client
-access to the filesystem while OI Scrub is running.
+Mark the container corrupted and let a work item rebuild it.  The
+work runs without a journal handle.  Remove the entry and create
+it again in one transaction, in the order journal handle, then
+directory lock, as the rest of the OSD does.  Start an OI scrub
+with SS_RESET to refill the new file, and scan again if a scan
+that is already running cannot be joined.  Do not skip objects
+that a scrub would treat as new while a rebuild is pending: the
+replaced file held their only mapping.  At mount, create the OI
+files that the scrub file expects and that are missing, instead
+of trusting a smaller count.  The lookup that found the
+corruption returns -EINPROGRESS so the caller retries.  The old
+container stays until a scan that started after the rebuild
+completes with no failure, so no FID is lost while the scrub
+runs.  Also fix a negative dentry leak in osd_oi_index_open(),
+and check the IAM create error in osd_oi_index_create_one().
+Add the OSD_IAM_ROOT_CORRUPT and OSD_IAM_LEAF_CORRUPT named
+fault points and sanity-scrub test_24.
 
+Test-Parameters: testlist=sanity-scrub
 Signed-off-by: Hongchao Zhang <hongchao@whamcloud.com>
+Assisted-by: DeepSeek:V4.1-Flash-1017 llm_code_and_review_tools
 Change-Id: Id16414455aa7da928e86a78cc47f7db2d6f7550b
 
 --- Review History ---
@@ -476,3 +486,83 @@ For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelin
 Patch Set 8: Code-Review-1
 
 (1 comment)
+
+--- Message (Hongchao Zhang, 2026-12-05 07:33:25.000000000) ---
+Uploaded patch set 9.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-05 07:36:08.000000000) ---
+Patch Set 9:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-05 07:45:58.000000000) ---
+Patch Set 9:
+
+(7 comments)
+
+7 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-05 08:00:17.000000000) ---
+Patch Set 9: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/138804/ : SUCCESS
+
+--- Message (patrick bot, 2026-12-06 06:56:05.000000000) ---
+Hashtag added: pw_shepherd
+
+--- Message (Gerrit AI review for Lustre, 2026-12-06 06:58:42.000000000) ---
+Patch Set 9:
+
+(6 comments)
+
+AI code review results below, please doublecheck
+
+Some concerns, see inline comments. The old/new OI lifetime has a refcount race and two scrub-coordination races that can lose OI mappings, and the stale-OI fallback can return -EINPROGRESS forever. While refreshing, the inline minors can be fixed at the same time.
+
+--- Message (patrick bot, 2026-12-06 07:15:30.000000000) ---
+Patch Set 9: Code-Review-1
+
+(1 comment)
+
+--- Message (patrick bot, 2026-12-06 07:23:33.000000000) ---
+Hashtag removed: pw_shepherd
+
+--- Message (wc-checkpatch, 2026-12-07 18:44:08.000000000) ---
+Patch Set 9: Code-Review-1
+
+This change cannot be cherry-picked to master.
+Please rebase the change locally and upload the rebased commit for review.
+
+--- Message (Hongchao Zhang, 2026-12-08 09:13:54.000000000) ---
+Uploaded patch set 10.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-08 09:17:00.000000000) ---
+Patch Set 10:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-08 09:22:49.000000000) ---
+Patch Set 10:
+
+(9 comments)
+
+9 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-08 09:58:03.000000000) ---
+Patch Set 10: Verified-1
+
+Build Failed 
+
+https://build.whamcloud.com/job/lustre-reviews/139049/ : FAILURE

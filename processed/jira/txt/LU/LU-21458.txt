@@ -1,0 +1,172 @@
+Key:        LU-21458
+Summary:    WBC: metadata writeback cache (V2)
+Link:       https://jira.whamcloud.com/browse/LU-21458
+Type:       New Feature
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Di Wang
+Reporter:   Di Wang
+Created:    Mon, 7 Dec 2026 05:12:45 +0000
+Updated:    Tue, 8 Dec 2026 16:42:33 +0000
+Attachments: Metadata write-back cache (v2).pdf
+
+--- Description ---
+Create a new ticket to track metadata writeback cache work without using MemFS.
+
+--- Comment (JIRAUSER24000, Tue, 8 Dec 2026 16:42:33 +0000) ---
+To avoid lock ping-pong on shared directories, we may:
+
+1. Take only the UPDATE bit in EX for the owner lock, and take LOOKUP and PERM in PR. Other clients can then share LOOKUP and PERM, so a path walk through an owned directory causes no conflict. A lookup of a name or a create in the directory still conflicts with UPDATE, so no client can miss a name that the owner has not sent yet.
+
+2. On a conflict from read-only access (stat, lookup, readdir), the MDT sends the owner a glimpse callback instead of a blocking callback. The owner sends only the changes of that directory and the older changes they depend on (for example its mkdir, or a rename into it), and keeps its lock. The MDT then answers the reader from disk, without giving the reader a lock, so the reader does not cache a directory that another client is writing. Readdir(due to LU-21140) or changes by other clients (create, unlink, rename) still use the normal callback, and the owner gives up the lock. 
+
+Any other thoughts here?
+
+--- Comment (adilger, Tue, 8 Dec 2026 05:56:51 +0000) ---
+The dependencies can be managed by ordering the batches.  The mkdir and create operations have orders, but other operations like setattr, chmod, utimensat, close do not have any ordering requirements.  So it would be possible to ensure that the parent FID is sent in the same or earlier batch (probably a shorter timeout on parent directories than files, so they are always sync'd to the MDT first, so the files could be sent in parallel.
+
+--- Comment (JIRAUSER24000, Tue, 8 Dec 2026 05:07:29 +0000) ---
+>Even with single MDT, the metadata operations targeted to the same MDT may still have dependencies. i.e. create a directory and create a file under this directory.
+
+Yes, if there are multiple batch RPC flush stream, it will need check dependency indeed. Thanks
+
+--- Comment (qian_wc, Tue, 8 Dec 2026 04:40:54 +0000) ---
+> force the cross-MDT operation to do synchronize operation, i.e. only cache the single MDT operation in this phase.
+
+Even with single MDT, the metadata operations targeted to the same MDT may still have dependencies. i.e. create a directory and create a file under this directory.
+
+--- Comment (JIRAUSER24000, Tue, 8 Dec 2026 02:58:55 +0000) ---
+>The plan for WBC modifying of existing directories has always been to do a readdir() to populate the cache after the EX lock is held, so that the client can make decisions about whether a name conflicts or not.
+
+Yes, this is also my thought for the existing directories.  Though I am not sure if any conflict need force the owned client to evict all of entry cache as what Oleg said.  
+
+>there will be special cases.. attributes in one inode can be a result of many operations on set of another inodes.
+
+Hmm, could you please describe the case? bzzz  
+
+> I found it must solve the dependency between metadata operations:
+
+I thought about this but no good idea yet, so the current plan is to force the cross-MDT operation to do synchronize operation, i.e. only cache the single MDT operation in this phase.
+
+--- Comment (qian_wc, Tue, 8 Dec 2026 02:35:03 +0000) ---
+I once thought about per MDT batched flush.
+
+But I found it must solve the dependency between metadata operations:
+
+i.e. a parent directory must be flushed to the metadata server before its children.
+
+This means if not solve this dependency, we can not do batched metadata updates in parallel among MDTs or per MDT. 
+
+We can only send batched RPC one by one if it has dependency between metadata operations.
+
+--- Comment (qian_wc, Mon, 7 Dec 2026 17:06:16 +0000) ---
+during WBC flush, the bottelneck should be MDT,  and also packing RPC for batching RPC should be pretty cheap, not sure if we should parallelizing the thread. Anyway, let me measure a bit.
+
+I have once tested IO500 mdtest-easy with MetaWBC with sync() "-Y" at the end of the phase, as there is only a single flush thread per BDI in linux kernel, the performance improvement is not so obvious.
+
+I don't remember whether we use batched RPC in the vfs ->write_inode(), if not, maybe the linux writebackframework can be imporved to pack the dirty inodes into the per MDT dirty list and flush them batchly and in parallel
+
+--- Comment (bzzz, Mon, 7 Dec 2026 16:23:29 +0000) ---
+it it isn't a log, then there will be special cases..  attributes in one inode can be a result of many operations on set of another inodes.
+
+--- Comment (adilger, Mon, 7 Dec 2026 16:17:14 +0000) ---
+The plan for WBC modifying of existing directories has always been to do a readdir() to populate the cache after the EX lock is held, so that the client can make decisions about whether a name conflicts or not.  However, it has always been for a second phase after the initial WBC "new directory" work is finished, since it is strictly a superset of that.
+
+--- Comment (adilger, Mon, 7 Dec 2026 16:11:49 +0000) ---
+green I don't necessarily think that the "log" here should be a list of every operation to be replayed, but rather a list of all the created/modified inodes, and the current attributes from each that need to be sent to the MDS. We shouldn't have 100 timestamp changes on the same inode sent to the MDS as 100 batched setattr records, but rather a single update to the most recent timestamp on the inode.  Same with a sequence of create, chown, chmod, projid, timestamp should all be possible to send in a single RPC derived from the current inode.
+
+It would make sense to keep an OBD_MD_FL_* or ATTR_* bitmap in each inode that tracks which attributes were updated, so that only the modified attributes in each inode are sent and the whole inode is not rewritten each time.
+
+--- Comment (JIRAUSER24000, Mon, 7 Dec 2026 16:05:50 +0000) ---
+>also please also consider how to combine with PCC, thus when memory is limited to cache Lustre inodes, dentries and page cache data, we can save the data even metadata in PCC.
+
+Sure I will think about that. Thanks.
+
+>However, Linux kernel write-back does not work very well. In current implementation, there is only one flush thread for each bdi. And there are some work to parallelizing filesystem write-back
+
+Yes, it will rely on its own wbc background thread (one per MDT), triggered by expire age, memory/grant pressure or flush syscall.  IMHO, during WBC flush, the bottelneck should be MDT,  and also packing RPC for batching RPC should be pretty cheap, not sure if we should parallelizing the thread. Anyway, let me measure a bit. thanks.
+
+>I'd like to comment on some parts of the details. Jinshan suggested to put the design docs under Documentation/ in Gerrit in markdown format
+
+Sure, please check https://review.whamcloud.com/c/fs/lustre-release/+/72203
+
+>mdtest or IO500 mdtest-easy, have the test called sync() at the end of thest phase?
+
+Yes, mdtest needs -Y for io500.  And I will measure this with the prototype. Thanks. 
+
+>Looking at the proposed create flow we see exactly the memfs workflow: there are no objects so we hold pages pinned to "something" and then once the actual create runs we attach them to the objects post creation - that was one of the core breakthroughs of the original wbc design/demo?
+
+Hmm, either we cache these pages in llite as the proposal (without memFS, but indeed similar as WBC v1),  or we mess with CLIO to make it handle "unown" pages, which seems troublesome for me which I do not see much benefits as well. Please correct me if I miss sth here.
+
+I also thought about letting client cache some FIDs for each OSTs, but then the client will start some QoS work, which seems not good to me.
+
+>The "we log all operations on all inodes" was the original idea proposed by Alex that I also played with early on, but it was actually kinda cumbersome to implement vs just holding the inode in its final state in the memory (adding a log to that should not be hard I guess?)
+
+Adding the log is not hard imho.  And keeping the log also give us some room to optimize the batch RPC list, for example create-then-unlink, create then rename, which is quite popular during training.
+
+>Also for existing inodes or directories we definitely need some ways to work on those locally,
+
+yeah, IMHO, it is about how to make MDT grant the EX lock for the existing directory. Hmm, we probably need some heuristic algorithm, for example if MDT detect the directory only be accessed by single client several times.
+
+>local changes do not invalidate local cache, even remote changes may be don't need to do that - a change server side might send what was changed to the client so the client can update the cached data. Say you create a name - that does not yank entire readdir cache. A natural thing here would be the ability to handle readdir entirely from dentry cache?
+
+Ah, this is a good idea, let me explore a bit, thanks
+
+--- Comment (bzzz, Mon, 7 Dec 2026 15:36:20 +0000) ---
+thanks, reading...
+
+--- Comment (gerrit, Mon, 7 Dec 2026 15:18:26 +0000) ---
+"wangdi " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72203
+
+Subject: LU-21458 doc: add the metadata write-back cache v2 design
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: e96f6843a82ea0af2fcd8c9e389e344d38be35e7
+
+--- Comment (green, Mon, 7 Dec 2026 09:40:18 +0000) ---
+I think this "no memfs" is a bit of an oversimplification claim?
+
+Looking at the proposed create flow we see exactly the memfs workflow: there are no objects so we hold pages pinned to "something" and then once the actual create runs we attach them to the objects post creation - that was one of the core breakthroughs of the original wbc design/demo?
+
+The "we log all operations on all inodes" was the original idea proposed by Alex that I also played with early on, but it was actually kinda cumbersome to implement vs just holding the inode in its final state in the memory (adding a log to that should not be hard I guess?)
+
+Where the logging is useful is various monitoring/changelog capabilities I guess?
+
+Also for existing inodes or directories we definitely need some ways to work on those locally, but there's so much more to it than "just log stuff' I feel like. We are probably much better off going in other directions like making cache more wholesome:
+
+local changes do not invalidate local cache, even remote changes may be don't need to do that - a change server side might send what was changed to the client so the client can update the cached data. Say you create a name - that does not yank entire readdir cache. A natural thing here would be the ability to handle readdir entirely from dentry cache?
+
+ 
+
+Things like that. I've been playing in this direction but had to put it on hold for 2.18 release some time ago
+
+--- Comment (qian_wc, Mon, 7 Dec 2026 09:09:33 +0000) ---
+BTW, for mdtest or IO500 mdtest-easy, have the test called sync() at the end of thest phase?
+
+--- Comment (adilger, Mon, 7 Dec 2026 08:04:30 +0000) ---
+Hi Di, I think the design looks mostly good, but I'd like to comment on some parts of the details.  Jinshan suggested to put the design docs under Documentation/ in Gerrit in markdown format, which allows inline comments on the design (unlike wiki.lustre.org) and the final design document can land in the tree for future reference.
+
+--- Comment (qian_wc, Mon, 7 Dec 2026 07:23:18 +0000) ---
+But this means that we drop to use the writeback framework in Linux kernel. Design and implement a new writeback engine specially for Lustre.
+
+However, Linux kernel write-back does not work very well. In current implementation, there is only one flush thread for each bdi. And there are some work to parallelizing filesystem write-back (https://lwn.net/Articles/1024402/).
+
+--- Comment (qian_wc, Mon, 7 Dec 2026 06:46:38 +0000) ---
+diwa  I just go through the design. I will read the design document carefully later.
+
+IIUC, the metaWBC log is a client-side in-memory log recording the metadata changes. I was once think about using a list to record the dirty sub files under a directory and flush them batchly.
+
+Your method using Metadata change log per MDT is a better solution.
+
+ 
+
+and also please also consider how to combine with PCC, thus when memory is limited to cache Lustre inodes, dentries and page cache data, we can save the data even metadata in PCC.
+
+--- Comment (JIRAUSER24000, Mon, 7 Dec 2026 05:15:03 +0000) ---
+adilger qian_wc bzzz  Any comments for this WBC design, and it also includes some performance numbers gain with the prototype.

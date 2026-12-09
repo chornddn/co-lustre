@@ -1,0 +1,86 @@
+Key:        LU-21416
+Summary:    lst list_group oopses on a large group
+Link:       https://jira.whamcloud.com/browse/LU-21416
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Cyril Bordage
+Reporter:   Cyril Bordage
+Created:    Thu, 3 Dec 2026 10:52:55 +0000
+Updated:    Thu, 3 Dec 2026 11:55:32 +0000
+
+--- Description ---
+Seen on master 834440df45 (v2_17_62-62), while addressing the review of LU-21392 (https://review.whamcloud.com/c/fs/lustre-release/+/71975).
+
+lst_groups_show_dump() puts all the nodes of a group in one Netlink message and never checks what nla_nest_start() and nla_put_string() return. When the skb is full, nla_nest_start() returns NULL and the next nla_nest_end() writes through it:
+
+BUG: kernel NULL pointer dereference, address: 0000000000000000
+#PF: supervisor write access in kernel mode
+Oops: 0002 [#1] PREEMPT SMP NOPTI
+CPU: 0 PID: 11778 Comm: lst Kdump: loaded Tainted: G OE ...
+RIP: 0010:lst_groups_show_dump+0x282/0x460 [lnet_selftest]
+Call Trace:
+ genl_dumpit+0x31/0x90
+ ...
+
+Each node takes about 44 bytes in the message, so a group of a few hundred nodes is enough, depending on the skb size.
+
+The same dump has two more problems:
+
+	the ->start(), ->dumpit() and ->done() handlers walk the group lists and change the group reference counts (grp_ref, not atomic) without console_session.ses_mutex, which the ioctl handlers hold;
+
+	the "groups" header is sent only with group 0, so it is missing when the first group named does not exist.
+
+Separately, "lst list_group NAME" prints the nodes under the name "(null)": LNET_SELFTEST_GROUP_ATTR_NODELIST has no key, and the YAML writer of liblnetconfig prints the header of such a nested list as "(null):", in a new sequence entry:
+
+groups:
+- small:
+- (null):
+    - nid: 12345-192.168.1.1@tcp
+      status: Active
+
+so lst shows:
+
+	1	0	0	0	1	(null)
+Group [ small ]
+No nodes found [ small ]
+Group [ (null) ]
+	12345-192.168.1.1@tcp: Active
+Total 1 nodes [ (null) ]
+
+Steps to reproduce (one node with lnet_selftest loaded)
+
+export LST_SESSION=$$
+lst new_session t
+# the console itself, and 2000 NIDs on a network that does not
+# exist, which fail at once (add_group reports them as errors)
+lst add_group big $(lctl list_nids | head -1) \
+    "10.255.[0-7].[1-250]@tcp99"
+lst list_group big --all     # oops
+
+--- Comment (gerrit, Thu, 3 Dec 2026 11:55:32 +0000) ---
+"Cyril Bordage " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72021
+
+Subject: LU-21416 lnet: send large selftest groups in several messages
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 0c8a1ad4a8db9331979fc2ca4f41d10ead5b1409
+
+--- Comment (gerrit, Thu, 3 Dec 2026 11:55:31 +0000) ---
+"Cyril Bordage " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72020
+
+Subject: LU-21416 lnet: no YAML header for a nested list without a key
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: d5bffcf98fb5c91a5806d62ededfe38077873964

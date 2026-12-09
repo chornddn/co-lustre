@@ -1,0 +1,172 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21468] mkfs.lustre: enable orphan_file on new ldiskfs targets</title>
+                <link>https://jira.whamcloud.com/browse/LU-21468</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;Enable the ext4 &lt;tt&gt;orphan_file&lt;/tt&gt; feature by default when mkfs.lustre formats a new ldiskfs MDT or OST, on servers whose kernel and e2fsprogs support it. Existing targets are not changed; they can add it offline with &lt;tt&gt;tune2fs -O orphan_file&lt;/tt&gt; as a follow-up.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Why"&gt;&lt;/a&gt;Why&lt;/h3&gt;
+
+&lt;p&gt;Without &lt;tt&gt;orphan_file&lt;/tt&gt;, every &lt;tt&gt;ext4_orphan_add()&lt;/tt&gt; and &lt;tt&gt;ext4_orphan_del()&lt;/tt&gt; takes the global &lt;tt&gt;s_orphan_lock&lt;/tt&gt; mutex and journals the superblock (&lt;tt&gt;s_last_orphan&lt;/tt&gt;) or the previous orphan's inode block, so every thread on a target serializes on one lock and one buffer. With &lt;tt&gt;orphan_file&lt;/tt&gt;, an orphan is a slot in a preallocated file, found without a lock starting from a per-CPU block; the linked list is used only when the file is full.&lt;/p&gt;
+
+&lt;p&gt;Upstream numbers (80-CPU server, SSD, N processes truncating files in parallel, "stress-orphan"): at 128 threads 206.5 s without the feature, 70.9 s with it, and 69.3 s with orphan handling disabled entirely. See 02f310fcf47f ("ext4: Speedup ext4 orphan inode handling") and 4a79a98c7b19 ("ext4: Improve scalability of ext4 orphan file handling"), both in 5.15.&lt;/p&gt;
+
+&lt;p&gt;Lustre servers add and remove orphans on common operations:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;Punch:&lt;/b&gt; &lt;tt&gt;osd_punch()&lt;/tt&gt; puts the inode on the orphan list for every OST or DoM truncate, and &lt;tt&gt;ldiskfs_truncate()&lt;/tt&gt; takes it off (&lt;tt&gt;lustre/osd-ldiskfs/osd_io.c&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Destroy of any inode with blocks&lt;/b&gt; (OST objects with data, DoM files, directories, inodes with an external xattr block): the final iput runs &lt;tt&gt;ext4_evict_inode()&lt;/tt&gt;, whose &lt;tt&gt;ext4_truncate()&lt;/tt&gt; adds the inode and whose &lt;tt&gt;ext4_orphan_del()&lt;/tt&gt; removes it.&lt;/li&gt;
+	&lt;li&gt;Objects written with preallocation (&lt;tt&gt;oo_prealloc_writes&lt;/tt&gt;) stay on the list until released.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;So the OSS and MDS service threads contend on &lt;tt&gt;s_orphan_lock&lt;/tt&gt; during truncate- and delete-heavy workloads.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Proposal"&gt;&lt;/a&gt;Proposal&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;In &lt;tt&gt;enable_default_ext4_features()&lt;/tt&gt; (&lt;tt&gt;lustre/utils/libmount_utils_ldiskfs.c&lt;/tt&gt;), add &lt;tt&gt;orphan_file&lt;/tt&gt; when &lt;tt&gt;is_e2fsprogs_feature_supp("-O orphan_file")&lt;/tt&gt; succeeds and the server's ldiskfs supports it. A user's &lt;tt&gt;&amp;#45;&amp;#45;mkfsoptions="-O ^orphan_file"&lt;/tt&gt; must still disable it.&lt;/li&gt;
+	&lt;li&gt;Kernel support cannot be read from &lt;tt&gt;/sys/fs/ldiskfs/features&lt;/tt&gt;, because ext4 has no &lt;tt&gt;orphan_file&lt;/tt&gt; entry there. Options:
+	&lt;ul&gt;
+		&lt;li&gt;a configure check for &lt;tt&gt;s_orphan_file_inum&lt;/tt&gt; in the kernel's &lt;tt&gt;ext4.h&lt;/tt&gt;, built into the server utilities;&lt;/li&gt;
+		&lt;li&gt;a &lt;tt&gt;features/orphan_file&lt;/tt&gt; sysfs entry added by an ldiskfs patch;&lt;/li&gt;
+		&lt;li&gt;a kernel version check.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;Nothing enables the feature today. Upstream e2fsprogs 1.47 enables &lt;tt&gt;orphan_file&lt;/tt&gt; for ext4 in &lt;tt&gt;mke2fs.conf&lt;/tt&gt;, but Lustre's e2fsprogs (&lt;tt&gt;master-lustre&lt;/tt&gt;) does not, and mkfs.lustre does not ask for it.&lt;/li&gt;
+	&lt;li&gt;Keep the default orphan file size: 2 MiB, or 512 blocks at 4 KiB. Kernels with 0a6ce20c1564 ("ext4: verify orphan file size is not too big", 6.18, Cc stable) and its follow-ups 7c11c56eb32e and daa099ec5ce3 refuse to mount an orphan file larger than max(512 blocks, 2 MiB), so do not raise &lt;tt&gt;orphan_file_size&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Versionrequirements"&gt;&lt;/a&gt;Version requirements&lt;/h3&gt;
+
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;Component&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;Has orphan_file&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;Does not&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;Kernel&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;upstream 5.15 and later; RHEL 9.0 and later (backported in 5.14.0-53.el9, BZ 2041486); RHEL 10; Ubuntu 22.04 (5.15), 24.04 and 26.04&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;RHEL 8 (4.18); Ubuntu 20.04 (5.4 to 5.11); SLES 15 SP2/SP3 (5.3.18); openEuler 22.03 (5.10); vanilla 5.4&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;e2fsprogs&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;1.47.0 and later, upstream and -wc (&lt;tt&gt;master-lustre&lt;/tt&gt; is 1.47.4-wc1)&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;1.46.x and older&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;ul&gt;
+	&lt;li&gt;Not yet checked: SLES 15 SP4/SP5 (5.14.21).&lt;/li&gt;
+	&lt;li&gt;Recommended kernel fix: 1524773425ae ("ext4: fix unttached inode after power cut with orphan file feature enabled", 6.6). RHEL 9.7 (5.14.0-611.55.1) and 9.8 (5.14.0-687.60.1) have it. RHEL 9.4 (5.14.0-427.42.1) does not, and 9.5/9.6 were not checked. Without it, an inode whose create failed can be left unattached after a crash. That path (ENOSPC while adding the name) is ext4's create, symlink and rename code, which osd-ldiskfs mostly does not use.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Compatibility"&gt;&lt;/a&gt;Compatibility&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;&lt;tt&gt;orphan_file&lt;/tt&gt; is a COMPAT feature, but the kernel sets the RO_COMPAT &lt;tt&gt;orphan_present&lt;/tt&gt; flag on every read-write mount and clears it at clean unmount. After a crash, a kernel without &lt;tt&gt;orphan_file&lt;/tt&gt; (RHEL 8 ldiskfs) can mount the target only read-only until e2fsck 1.47 or later has run.
+	&lt;ul&gt;
+		&lt;li&gt;This matters for failover pairs that run RHEL 8 and RHEL 9 nodes during a rolling upgrade.&lt;/li&gt;
+		&lt;li&gt;It also matters for downgrade: unmount cleanly first, or remove the feature with &lt;tt&gt;tune2fs -O ^orphan_file&lt;/tt&gt;.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;e2fsck older than 1.47.0 refuses the filesystem ("unsupported feature(s)"), because it checks COMPAT features too. Every node and rescue image that may run e2fsck on the target needs e2fsprogs 1.47.0 or later.&lt;/li&gt;
+	&lt;li&gt;e2fsck releases orphan-file entries with the same &lt;tt&gt;release_orphan_inode()&lt;/tt&gt; as the linked list, so the e2fsck bugs in &lt;a href="https://jira.whamcloud.com/browse/LU-20049" title="e2fsck do not handle properly orphan files" class="issue-link" data-issue-key="LU-20049"&gt;LU-20049&lt;/a&gt; (wrong free block count after truncating an orphan, ea_inode handling) apply to both.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Testing"&gt;&lt;/a&gt;Testing&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;mkfs.lustre:&lt;/b&gt;
+	&lt;ul&gt;
+		&lt;li&gt;New targets have &lt;tt&gt;orphan_file&lt;/tt&gt; (&lt;tt&gt;dumpe2fs -h&lt;/tt&gt;) on supporting kernels, and not on RHEL 8.&lt;/li&gt;
+		&lt;li&gt;&lt;tt&gt;&amp;#45;&amp;#45;mkfsoptions="-O ^orphan_file"&lt;/tt&gt; disables it.&lt;/li&gt;
+		&lt;li&gt;The conf-sanity test_32 upgrade images are unchanged.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;*Crash recovery with orphans in the &lt;a href="file:*" class="external-link" target="_blank" rel="nofollow noopener"&gt;file:*&lt;/a&gt;
+	&lt;ul&gt;
+		&lt;li&gt;Set up many open-unlinked files, punches in flight, and destroys of large objects, then fail the MDS and OSS (replay-single, replay-ost-single, recovery-small, insanity).&lt;/li&gt;
+		&lt;li&gt;After remount, the space must be freed and &lt;tt&gt;e2fsck -fn&lt;/tt&gt; must be clean.&lt;/li&gt;
+		&lt;li&gt;Repeat with a small &lt;tt&gt;orphan_file_size&lt;/tt&gt; so the orphan file fills and the linked-list fallback is used.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Full regression on targets with orphan_file&lt;/b&gt;, then &lt;tt&gt;e2fsck -fn&lt;/tt&gt; on every target: sanity, sanityn, sanity-dom, sanity-pfl, sanity-flr, sanity-hsm, sanity-quota (quota of truncated orphans), sanity-lfsck, sanity-scrub, conf-sanity and racer. OI scrub and LFSCK must leave the orphan file inode alone; it has no LMA and no name.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Interop:&lt;/b&gt; a target formatted on RHEL 9 should mount RW on RHEL 8 after a clean unmount, and mount only read-only after a crash until e2fsck has run. Also test downgrade with &lt;tt&gt;tune2fs -O ^orphan_file&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Hybrid flash/HDD targets (&lt;a href="https://jira.whamcloud.com/browse/LU-20924" title="hybrid ldiskfs: metadata not allocated in IOPS groups" class="issue-link" data-issue-key="LU-20924"&gt;LU-20924&lt;/a&gt;):&lt;/b&gt; the ldiskfs patch already treats the orphan file as metadata. Check that mke2fs puts its blocks in the IOPS (flash) groups.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Workloadstoshowthebenefit"&gt;&lt;/a&gt;Workloads to show the benefit&lt;/h3&gt;
+
+&lt;p&gt;Run an A/B comparison on the same hardware, formatted with and without &lt;tt&gt;orphan_file&lt;/tt&gt;. Use a many-core MDS/OSS with NVMe targets, so that the lock rather than the disk is the limit; on HDD OSTs the gain will be small.&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;io500 mdtest-hard-delete: 3901-byte files, so every delete destroys an object with data on an OST, or on the MDT with DoM. Also mdtest-easy-delete with DoM.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;rm -rf&lt;/tt&gt; of trees of many small non-empty files and directories.&lt;/li&gt;
+	&lt;li&gt;Many clients overwriting existing files with &lt;tt&gt;open(O_TRUNC)&lt;/tt&gt; or &lt;tt&gt;ftruncate()&lt;/tt&gt;, such as checkpoint overwrite, which causes one OST punch per stripe object.&lt;/li&gt;
+	&lt;li&gt;A local microbenchmark on a target mounted as ldiskfs: stress-orphan, or fs_mark with truncate and unlink. This separates the ldiskfs gain from Lustre overheads.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;Measure:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;punch and destroy rates, from the obdfilter and mdt stats;&lt;/li&gt;
+	&lt;li&gt;contention on &lt;tt&gt;s_orphan_lock&lt;/tt&gt; and the superblock buffer, with &lt;tt&gt;perf lock contention&lt;/tt&gt; or &lt;tt&gt;perf record -g&lt;/tt&gt; on the servers;&lt;/li&gt;
+	&lt;li&gt;journal statistics from &lt;tt&gt;/proc/fs/jbd2/*/info&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101300">LU-21468</key>
+            <summary>mkfs.lustre: enable orphan_file on new ldiskfs targets</summary>
+                <type id="4" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11310&amp;avatarType=issuetype">Improvement</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="ablagodarenko">Artem Blagodarenko</assignee>
+                                    <reporter username="adilger">Andreas Dilger</reporter>
+                        <labels>
+                    </labels>
+                <created>Mon, 7 Dec 2026 21:33:39 +0000</created>
+                <updated>Mon, 7 Dec 2026 21:33:43 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i074yf:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

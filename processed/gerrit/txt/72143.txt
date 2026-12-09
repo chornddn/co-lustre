@@ -1,0 +1,243 @@
+Change:     72143
+Subject:    LU-12669 ptlrpc: have LNet time out a silent server
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72143
+Change-Id:  I5ac4d91ba8d34e1087813fddd2b5eba230aed882
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      Maximilian Dilger
+Created:    2026-12-05 20:18:40.000000000
+Updated:    2026-12-09 00:23:22.000000000
+Patch Set:  3
+Insertions: +1696
+Deletions:  -22
+Comments:   35 (3 unresolved)
+
+--- Labels ---
+  Code-Review: (no votes)
+  Verified: jenkins: -1
+
+--- Reviewers ---
+  CC: Andreas Dilger, Gerrit AI review for Lustre
+  REVIEWER: Chris Horn, Serguei Smirnov, Timothy Day, patrick bot
+
+--- Commit Message ---
+LU-12669 ptlrpc: have LNet time out a silent server
+
+When an OSS dies, a read whose bulk was half received holds its
+reader until LNet closes the socket: sock_timeout (50 s) or TCP
+keepalive.  A read abandoned at its soft deadline also leaves the
+import connected, and requests with no soft deadline, such as lock
+enqueues, wait out their RPC timeout, 16 s or more, even after the
+import is failed.
+
+Add LNetPeerTimeout(), which closes each connection with a peer
+that has a message received in part, or data not acknowledged,
+and has heard nothing from that peer for the given seconds, and
+fails messages that waited that long for a connection.  While
+waits on other peers of the same net stall too, it times out none,
+as that is likelier the node's own NIC or host.  If none has
+stalled that long yet, the LND keeps checking every second until
+one could have, and reports back; LNetPeerTimeoutCancel() ends
+that early.  Only ksocklnd implements this, so it acts only for a
+server on a socklnd net the node is attached to: other LNDs
+return -EOPNOTSUPP, a routed server -ENETUNREACH.
+
+ptlrpc asks when a read is abandoned at its soft deadline, and
+once a second while LNet still holds its buffers, when an OST
+request has waited peer_stall_timeout for its reply, and when an
+import is lost.  If LNet timed out the server, the import fails
+and the OST requests still waiting for a reply expire at once.
+Only OSC imports ask while a request waits.  The watch holds an
+import reference and is ended when the import is invalidated, so
+it cannot keep an OSC device past its unmount.
+peer_stall_timeout sets the silence, 2 s by default, 0 to disable.
+A slow server, or a lock held by another client, still sends and
+acknowledges, so it keeps its connections.
+
+Also fix two cases that still kept I/O waiting after the server
+was timed out or lost:
+
+- Bulk resend, on the server.  A client that reconnects while an
+  OST_READ or OST_WRITE is in target_bulk_io() resends it at once.
+  The server dropped the resend as a duplicate of the request in
+  progress, but that request sees the reconnect, aborts its bulk
+  and sends no reply, so the client waited a whole RPC timeout
+  before it resent again.  Mark a request while it is in
+  target_bulk_io(), and do not count a marked request of an older
+  connection as the resend's request in progress.  The mark is
+  dropped under exp_rpc_lock only if no reconnect was seen, so a
+  request that goes on to commit and reply still makes its resend
+  a duplicate.  A reconnect before the request reaches
+  target_bulk_io() is not covered.
+
+- EC reads.  lov_ec_io_route() sent a read down the wait path,
+  which clears ci_ndelay, in two cases where parity could rebuild
+  the stripe, so the read waited until the OSS came back: a stripe
+  that was only slow-marked on an OST that was in fact dead, and a
+  dead stripe whose parity OSTs were slow-marked.  Return
+  LOV_EC_WAIT_SLOW for the first and keep the read no-delay with
+  no soft deadline, so a dead OST fails it at its hard timeout and
+  the restart rebuilds the stripe.  Decide a dead stripe with the
+  parity on reachable OSTs, here and in CIT_EC_RD.
+
+CosmoFlow on EC 4+2, 3 clients, one OSS powered off mid-epoch: all
+clients back at full rate after 2.8 to 3.7 s in three runs, against
+51.1 s with peer_stall_timeout=0.  An OSS that stops sending part
+way through an abandoned read is timed out 1.8 to 2.9 s after it
+went silent, against 37.6 s.  A client that stops receiving for
+3 s times out no server.  A live OSS cut off for 1.5 to 5 s, which
+is timed out and reconnects, costs a plain-file read 2.1 to 8.8 s;
+without the bulk resend fix it cost 19 to 67 s.
+
+Add recovery-small test_164a to test_164e for the LNet timeout
+(silent OSS, OSS silent part way through an abandoned read, busy
+OSS kept, client that cannot receive, no import kept past an
+unmount), test_165a and test_165b for the resend of a bulk read
+and write, and sanity-ec test_54ja and test_54jb for the two EC
+cases.
+
+Test-Parameters: osscount=2 ostcount=4 testlist=recovery-small env=ONLY=164,ONLY_REPEAT=5
+Test-Parameters: testlist=recovery-small env=ONLY=165,ONLY_REPEAT=20
+Test-Parameters: ostcount=8 testlist=sanity-ec env=ONLY="54ja 54jb",ONLY_REPEAT=5
+Test-Parameters: ostcount=8 testlist=sanity-ec
+Fixes: da6a28fc59a7 ("LU-793 ptlrpc: allow client to reconnect with RPC in progress")
+Fixes: b910f1fbd870 ("LU-12669 lov: slow and dead OST detection for degraded reads")
+Assisted-by: ClaudeCode:claude-opus-5.5 llm_code_and_review_tools
+Assisted-by: ClaudeCode:claude-fable-5.2 llm_code_and_review_tools
+Signed-off-by: Maximilian Dilger <mdilger@whamcloud.com>
+Change-Id: I5ac4d91ba8d34e1087813fddd2b5eba230aed882
+
+--- Review History ---
+
+--- Message (Maximilian Dilger, 2026-12-05 20:18:40.000000000) ---
+Uploaded patch set 1.
+
+--- Message (wc-checkpatch, 2026-12-05 20:22:04.000000000) ---
+Patch Set 1:
+
+(2 comments)
+
+2 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-05 20:22:28.000000000) ---
+Patch Set 1:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-05 20:42:48.000000000) ---
+Patch Set 1: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/138820/ : SUCCESS
+
+--- Message (Andreas Dilger, 2026-12-05 21:05:53.000000000) ---
+Patch Set 1:
+
+(1 comment)
+
+--- Message (patrick bot, 2026-12-06 08:50:33.000000000) ---
+Hashtag added: pw_shepherd
+
+--- Message (Gerrit AI review for Lustre, 2026-12-06 08:55:00.000000000) ---
+Patch Set 1:
+
+(7 comments)
+
+AI code review results below, please doublecheck
+
+Some concerns, see inline comments. Two items warrant a refresh: the probe flag also lands on MDC imports, and a local receive stall can be read as server silence. The minors inline can ride along.
+
+The patch adds a new LNet API (LNetPeerTimeout() plus lnd_timeout_peer and the socklnd watch list), and the ptlrpc code that uses it. Could the LNet/socklnd part go in its own patch so LNet maintainers can review it separately? Also, no test exercises peer_stall_timeout or the new import-failure path. Should sanity-ec or recovery-small get a case that stops an OSS mid-transfer, and one that checks a live but slow OSS keeps its import?
+
+--- Message (Maximilian Dilger, 2026-12-08 00:31:28.000000000) ---
+Uploaded patch set 2.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-08 00:34:29.000000000) ---
+Patch Set 2:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-08 00:42:54.000000000) ---
+Patch Set 2:
+
+(2 comments)
+
+2 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (patrick bot, 2026-12-08 04:25:00.000000000) ---
+Patch Set 2:
+
+(1 comment)
+
+--- Message (jenkins, 2026-12-08 05:05:06.000000000) ---
+Patch Set 2: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/139006/ : SUCCESS
+
+--- Message (patrick bot, 2026-12-08 07:32:14.000000000) ---
+Patch Set 2: Code-Review-1
+
+(1 comment)
+
+--- Message (patrick bot, 2026-12-08 07:42:31.000000000) ---
+Hashtag removed: pw_shepherd
+
+--- Message (Gerrit AI review for Lustre, 2026-12-08 14:21:44.000000000) ---
+Patch Set 2:
+
+(4 comments)
+
+AI code review results below, please doublecheck
+
+Some concerns, see inline comments. The main open point is the 2 s default and its scope, raised on patch set 1 and not yet answered. This revision also bundles three independently landable changes: the LNet peer timeout, the server-side bulk resend fix (its own Fixes: da6a28fc59a7), and the EC read routing fix in lov_io.c (its own Fixes: b910f1fbd870). Splitting the last two into their own changes would let them be reviewed, tested and backported separately, and the peer-timeout design discussion would not block them.
+
+--- Message (Maximilian Dilger, 2026-12-08 23:11:23.000000000) ---
+Uploaded patch set 3.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-08 23:14:20.000000000) ---
+Patch Set 3:
+
+(2 comments)
+
+2 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-08 23:14:45.000000000) ---
+Patch Set 3:
+
+Code-wise looks good to me.
+
+--- Message (Maximilian Dilger, 2026-12-08 23:16:55.000000000) ---
+Patch Set 1:
+
+(8 comments)
+
+--- Message (Maximilian Dilger, 2026-12-08 23:16:56.000000000) ---
+Patch Set 2:
+
+(6 comments)
+
+--- Message (Maximilian Dilger, 2026-12-08 23:16:57.000000000) ---
+Patch Set 3:
+
+(1 comment)
+
+--- Message (jenkins, 2026-12-09 00:23:22.000000000) ---
+Patch Set 3: Verified-1
+
+Build Failed 
+
+https://build.whamcloud.com/job/lustre-reviews/139125/ : FAILURE

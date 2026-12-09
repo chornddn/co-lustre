@@ -4,62 +4,87 @@
                 <project id="10000" key="LU">Lustre</project>
                     <description>&lt;h4&gt;&lt;a name="Motivation"&gt;&lt;/a&gt;Motivation&lt;/h4&gt;
 
-&lt;p&gt;Following the presentation of `parallel_tools.py` and its benchmark results at the conference LAD26, this proposal describes a standalone C utility for large-scale migration between Lustre OSTs.&lt;/p&gt;
+&lt;p&gt;Emptying or levelling OSTs with &lt;tt&gt;lfs find&lt;/tt&gt; and &lt;tt&gt;lfs migrate&lt;/tt&gt; rewrites every object of each file that has one object on the OST. It also leaves finding the files, closing the OST and taking it out of service to the administrator. Following the presentation of &lt;tt&gt;parallel_tools.py&lt;/tt&gt; and its benchmarks at LAD26, this ticket adds parallel OST evacuation and levelling to Lustre itself.&lt;/p&gt;
 
-&lt;p&gt;The goal is to extend the existing `lustre-migrate-file` C helper with parallel scheduling and job management, allowing administrators to evacuate selected OSTs and control migration load without requiring the Python scheduler.&lt;/p&gt;
+&lt;p&gt;The first proposal was a standalone C utility based on &lt;tt&gt;lustre-migrate-file&lt;/tt&gt; (&lt;a href="https://github.com/jguzdv/parallel-tools" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://github.com/jguzdv/parallel-tools&lt;/a&gt;). It is now integrated into &lt;tt&gt;lfs&lt;/tt&gt;, and it moves single OST objects instead of whole files.&lt;/p&gt;
 
-&lt;p&gt;Reference to the C- helper: &lt;a href="https://github.com/jguzdv/parallel-tools" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://github.com/jguzdv/parallel-tools&lt;/a&gt;&lt;/p&gt;
-&lt;h4&gt;&lt;a name="Proposedfunctionality"&gt;&lt;/a&gt;Proposed functionality&lt;/h4&gt;
-&lt;ul class="alternate" type="square"&gt;
-	&lt;li&gt;Parallel migration of multiple files using a configurable worker pool.&lt;/li&gt;
-	&lt;li&gt;Targeted evacuation of selected OSTs, with control over new mirror placement.&lt;/li&gt;
-	&lt;li&gt;Mirror management, including establishing a usable mirror outside the excluded OSTs before removing affected mirrors.&lt;/li&gt;
-	&lt;li&gt;Verification of the final layout and requested mirror count.&lt;/li&gt;
-	&lt;li&gt;Support for paths beyond `PATH_MAX` through descriptor-based path handling.&lt;/li&gt;
-	&lt;li&gt;Runtime adjustment of worker count and batch size.&lt;/li&gt;
-	&lt;li&gt;Retries for transient failures.&lt;/li&gt;
-	&lt;li&gt;Machine-readable per-file results identifying completed, failed, and unfinished work.&lt;/li&gt;
+&lt;h4&gt;&lt;a name="Design"&gt;&lt;/a&gt;Design&lt;/h4&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;Only the objects on the source OST are moved. The other objects of the file stay where they are.&lt;/li&gt;
+	&lt;li&gt;An object is copied into a one-stripe volatile file. Then the MDS swaps the two objects when it closes the lease (single-object layout swap).&lt;/li&gt;
+	&lt;li&gt;The swap is done only if no open for write broke the lease. So no writer can come in between, and no lock is taken: no PFL component is instantiated and no mirror becomes stale.&lt;/li&gt;
+	&lt;li&gt;A file that stays open for writing can be moved under a group lock instead.&lt;/li&gt;
+	&lt;li&gt;The new object is never put on its own OST or an excluded OST. It is also never put beside another copy of its data: another stripe of the same component, or a mirror or parity covering the same extent.&lt;/li&gt;
+	&lt;li&gt;The files on an OST are found by reading the OST as an LFU Object Stream. Each object names its file by the parent FID, so the namespace is not walked. Files are handled by FID, so there are no path length limits.&lt;/li&gt;
+	&lt;li&gt;A list of files can be given instead (&lt;tt&gt;--files-from&lt;/tt&gt;, &lt;tt&gt;-0&lt;/tt&gt;). This is how a client drains an OST of another OSS.&lt;/li&gt;
 &lt;/ul&gt;
 
 
-&lt;h4&gt;&lt;a name="Layoutsupportanddataprotection"&gt;&lt;/a&gt;Layout support and data protection&lt;/h4&gt;
+&lt;h4&gt;&lt;a name="Changes"&gt;&lt;/a&gt;Changes&lt;/h4&gt;
 
-&lt;p&gt;The utility should support migration of both mirrored files and files protected by erasure coding, including evacuation of selected OSTs while preserving the configured protection scheme.&lt;/p&gt;
-
-&lt;p&gt;Migration must use layout-specific procedures:&lt;/p&gt;
-
-&lt;p&gt;For mirrored layouts, establish a usable mirror outside the excluded OSTs before removing affected mirrors.&lt;/p&gt;
-
-&lt;p&gt;For erasure-coded layouts, relocate or reconstruct affected data and parity fragments while maintaining recoverability throughout the operation.&lt;/p&gt;
-
-&lt;p&gt;Verify the resulting placement and the required redundancy before reporting success.&lt;/p&gt;
-
-&lt;p&gt;Existing data or parity fragments must not be removed until the replacement state has been validated. Unsupported layouts or operations must be reported explicitly without silently reducing data protection.&lt;/p&gt;
-
-&lt;p&gt;Implementation will require identifying the Lustre versions and APIs that support erasure-coded layout inspection, migration, reconstruction, and validation. Checkpoint and recovery must account for partially completed operations for both protection schemes.&lt;/p&gt;
-&lt;h4&gt;&lt;a name="Checkpointandresume"&gt;&lt;/a&gt;Checkpoint and resume&lt;/h4&gt;
-
-&lt;p&gt;On a checkpoint request, the program would stop dispatching new work and let active operations reach safe stopping points. It would then save the configuration, pending work, and migration progress to a JSON file and exit.&lt;/p&gt;
-
-&lt;p&gt;A later invocation would load the checkpoint, validate file identities and migration state against the current filesystem, and continue unfinished work. The checkpoint must account for input paths that have not yet been processed, so resumption does not depend on the original input producer still running.&lt;/p&gt;
-&lt;h4&gt;&lt;a name="Implementation"&gt;&lt;/a&gt;Implementation&lt;/h4&gt;
-
-&lt;p&gt;The existing C helper provides the per-file migration logic using the native Lustre API. Development would focus on:&lt;/p&gt;
-&lt;ul class="alternate" type="square"&gt;
-	&lt;li&gt;Moving the migration-related scheduler functionality from Python into C.&lt;/li&gt;
-	&lt;li&gt;Replacing process-wide mutable state with per-job contexts.&lt;/li&gt;
-	&lt;li&gt;Removing working-directory changes.&lt;/li&gt;
-	&lt;li&gt;Reviewing the thread-safety of the Lustre API calls and their dependencies.&lt;/li&gt;
-	&lt;li&gt;Implementing checkpoint storage and recovery.&lt;/li&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-20908" title="Standalone multithreaded utility for parallel OST migration" class="issue-link" data-issue-key="LU-20908"&gt;LU-20908&lt;/a&gt; llite: swap one object at lease close (&lt;a href="https://review.whamcloud.com/71039" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/71039&lt;/a&gt;, merged): single-object swap at lease close.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-20908" title="Standalone multithreaded utility for parallel OST migration" class="issue-link" data-issue-key="LU-20908"&gt;LU-20908&lt;/a&gt; llapi: add llapi_ost_object_migrate() (&lt;a href="https://review.whamcloud.com/70470" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/70470&lt;/a&gt;): moves one object to another OST. Copies 64 MiB pieces with several threads, skips holes, and has a progress callback for bandwidth limits.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-20908" title="Standalone multithreaded utility for parallel OST migration" class="issue-link" data-issue-key="LU-20908"&gt;LU-20908&lt;/a&gt; lfs: add lfs drain to empty OSTs (&lt;a href="https://review.whamcloud.com/70471" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/70471&lt;/a&gt;).&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-20908" title="Standalone multithreaded utility for parallel OST migration" class="issue-link" data-issue-key="LU-20908"&gt;LU-20908&lt;/a&gt; lfs: add lfs rebalance to level OST free space (&lt;a href="https://review.whamcloud.com/71057" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/71057&lt;/a&gt;).&lt;/li&gt;
 &lt;/ul&gt;
 
 
-&lt;h4&gt;&lt;a name="Validation"&gt;&lt;/a&gt;Validation&lt;/h4&gt;
+&lt;p&gt;Dependencies:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-21192" title="OST objects that are never written have no parent FID" class="issue-link" data-issue-key="LU-21192"&gt;LU-21192&lt;/a&gt; (&lt;a href="https://review.whamcloud.com/70746" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/70746&lt;/a&gt;): the MDT sends the parent FID of new OST objects.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-11628" title="LFSCK doesn't recover missing PFID" class="issue-link" data-issue-key="LU-11628"&gt;LU-11628&lt;/a&gt; (&lt;a href="https://review.whamcloud.com/70747" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/70747&lt;/a&gt;): LFSCK gives OST objects a missing parent FID.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-20802" title="P2: OBJECT-scope read and lseek" class="issue-link" data-issue-key="LU-20802"&gt;LU-20802&lt;/a&gt; (&lt;a href="https://review.whamcloud.com/69511" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/69511&lt;/a&gt;): OBJECT I/O scope, to read one object of a striped file.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-20797" title="P1: SET/CLEAR I/O scope ioctl" class="issue-link" data-issue-key="LU-20797"&gt;LU-20797&lt;/a&gt; (merged): stable I/O scope.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-20613" title="llapi: ZFS backend for `llapi_scan_device()`" class="issue-link" data-issue-key="LU-20613"&gt;LU-20613&lt;/a&gt; / &lt;a href="https://jira.whamcloud.com/browse/LU-20730" title="LFU: llapi_scan_mount() to scan a filesystem's MDTs from a client" class="issue-link" data-issue-key="LU-20730"&gt;LU-20730&lt;/a&gt;: LFU Object Streams and the ZFS device scan.&lt;/li&gt;
+&lt;/ul&gt;
 
-&lt;p&gt;Testing would cover concurrent migrations, file changes during migration, transient failures, and checkpoint recovery. Performance comparisons would include parallel `lfs migrate` runs under equivalent conditions, building on the benchmarks presented at the conference.&lt;/p&gt;
-&lt;h4&gt;&lt;a name="Integrationquestion"&gt;&lt;/a&gt;Integration question&lt;/h4&gt;
 
-&lt;p&gt;Would the preferred upstream direction be a separate utility distributed with the Lustre client packages, or integration into the existing `lfs` tools?&lt;/p&gt;</description>
+&lt;h4&gt;&lt;a name="lfsdrain"&gt;&lt;/a&gt;lfs drain&lt;/h4&gt;
+
+&lt;p&gt;&lt;tt&gt;lfs drain --ost OST_LIST MOUNT&lt;/tt&gt;&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;Checks that the other OSTs have room, and closes the OSTs to new objects (&lt;tt&gt;no_create&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;Moves the objects with a pool of worker threads, to OSTs that the MDS chooses.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;--to-ost N&lt;/tt&gt; puts all objects on one OST, for a 1:1 replacement.&lt;/li&gt;
+	&lt;li&gt;A busy or changing file is retried later (&lt;tt&gt;-&lt;del&gt;retry-delay&lt;/tt&gt;, &lt;tt&gt;&lt;/del&gt;&lt;del&gt;max-retries&lt;/tt&gt;). After that it is moved under a group lock, unless &lt;tt&gt;&lt;/del&gt;-no-block&lt;/tt&gt; is given.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;-&lt;del&gt;bandwidth&lt;/tt&gt;, &lt;tt&gt;&lt;/del&gt;&lt;del&gt;io-size&lt;/tt&gt; and &lt;tt&gt;&lt;/del&gt;-io-threads&lt;/tt&gt; control the load.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;-&lt;del&gt;json&lt;/tt&gt; writes one result per file. &lt;tt&gt;&lt;/del&gt;-stats&lt;/tt&gt; prints the progress in YAML.&lt;/li&gt;
+	&lt;li&gt;A first SIGINT, SIGTERM or SIGHUP lets the files in progress finish; a second stops them too. An object is moved by one swap or not at all.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;-&lt;del&gt;deactivate&lt;/tt&gt; and &lt;tt&gt;&lt;/del&gt;&lt;del&gt;remove&lt;/tt&gt; take the OSTs out of service when they are empty: deactivate on the MDSs, &lt;tt&gt;lctl del_ost&lt;/tt&gt; on the MGS. &lt;tt&gt;&lt;/del&gt;&lt;del&gt;status&lt;/tt&gt;, &lt;tt&gt;&lt;/del&gt;&lt;del&gt;reactivate&lt;/tt&gt; and &lt;tt&gt;&lt;/del&gt;-dry-run&lt;/tt&gt; are also available.&lt;/li&gt;
+	&lt;li&gt;Objects that were never written and name no file make the drain stop, with a hint to run layout LFSCK.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h4&gt;&lt;a name="lfsrebalance"&gt;&lt;/a&gt;lfs rebalance&lt;/h4&gt;
+
+&lt;p&gt;&lt;tt&gt;lfs rebalance &lt;span class="error"&gt;&amp;#91;--pool POOL&amp;#93;&lt;/span&gt; MOUNT&lt;/tt&gt;&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;Levels the used space of the OSTs, or the free inodes with &lt;tt&gt;--inodes&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;OSTs that are fuller than the target by more than &lt;tt&gt;--tolerance&lt;/tt&gt; are the sources. A sample of their objects is moved until they are within the tolerance.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;-&lt;del&gt;threshold&lt;/tt&gt; sets a target use. &lt;tt&gt;&lt;/del&gt;-find&lt;/tt&gt; selects objects by size, uid, gid or projid.&lt;/li&gt;
+	&lt;li&gt;Busy files are skipped, never moved under a group lock.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;-&lt;del&gt;dry-run&lt;/tt&gt;, &lt;tt&gt;&lt;/del&gt;&lt;del&gt;bandwidth&lt;/tt&gt;, &lt;tt&gt;&lt;/del&gt;&lt;del&gt;threads&lt;/tt&gt;, &lt;tt&gt;&lt;/del&gt;&lt;del&gt;json&lt;/tt&gt; and &lt;tt&gt;&lt;/del&gt;-stats&lt;/tt&gt; work as for lfs drain.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h4&gt;&lt;a name="Requirements"&gt;&lt;/a&gt;Requirements&lt;/h4&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;The MDS must have the single-object swap at close (71039). Clients and MDS must be updated together: interoperability between development builds is not supported.&lt;/li&gt;
+	&lt;li&gt;Encrypted files are refused.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h4&gt;&lt;a name="Notdonecomparedwiththefirstproposal"&gt;&lt;/a&gt;Not done compared with the first proposal&lt;/h4&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;No checkpoint file. It is not needed: a drain keeps no state of its own, and when it is run again it reads the OSTs again and moves what is left. A stopped drain leaves the OSTs closed to new objects; &lt;tt&gt;--reactivate&lt;/tt&gt; returns them to service.&lt;/li&gt;
+	&lt;li&gt;No change of the worker count at run time.&lt;/li&gt;
+	&lt;li&gt;Erasure-coded files: the placement rules respect parity, but there is no reconstruction of data or parity fragments.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
                 <environment>Linux, Lustre client</environment>
         <key id="99722">LU-20908</key>
             <summary>Standalone multithreaded utility for parallel OST migration</summary>
@@ -76,38 +101,50 @@
                             <label>performance</label>
                     </labels>
                 <created>Thu, 8 Oct 2026 19:39:01 +0000</created>
-                <updated>Tue, 17 Nov 2026 15:30:44 +0000</updated>
+                <updated>Sat, 5 Dec 2026 22:03:17 +0000</updated>
                                             <version>Lustre 2.17.0</version>
                     <version>Lustre 2.16.1</version>
                                                         <due>Tue, 30 Nov 2027 00:00:00 +0000</due>
                             <votes>0</votes>
-                                    <watches>4</watches>
+                                    <watches>6</watches>
                                                                             <comments>
-                            <comment id="503099" author="JIRAUSER18021" created="Thu, 8 Oct 2026 22:39:24 +0000">&lt;p&gt;I believe the utilities mentioned as a reference are in &lt;a href="https://github.com/jguzdv/parallel-tools" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://github.com/jguzdv/parallel-tools&lt;/a&gt; repository. Please add it to the ticket description&lt;/p&gt;</comment>
-                            <comment id="505216" author="gerrit" created="Wed, 4 Nov 2026 23:35:42 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/70470" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/70470&lt;/a&gt;&lt;br/&gt;
-Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-20908" title="Standalone multithreaded utility for parallel OST migration" class="issue-link" data-issue-key="LU-20908"&gt;LU-20908&lt;/a&gt; utils: add llapi_ost_object_migrate()&lt;br/&gt;
+                            <comment id="508004" author="gerrit" created="Sat, 5 Dec 2026 22:03:17 +0000">&lt;p&gt;"Sergey N &amp;lt;noskov@uni-mainz.de&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/72145" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/72145&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-20908" title="Standalone multithreaded utility for parallel OST migration" class="issue-link" data-issue-key="LU-20908"&gt;LU-20908&lt;/a&gt; mdc: never swap whole layouts at close on old MDTs&lt;br/&gt;
 Project: fs/lustre-release&lt;br/&gt;
 Branch: master&lt;br/&gt;
 Current Patch Set: 1&lt;br/&gt;
-Commit: 20c626358b03ae865e6972eadcfc3081f5bbb1af&lt;/p&gt;</comment>
-                            <comment id="505217" author="gerrit" created="Wed, 4 Nov 2026 23:35:43 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/70471" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/70471&lt;/a&gt;&lt;br/&gt;
-Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-20908" title="Standalone multithreaded utility for parallel OST migration" class="issue-link" data-issue-key="LU-20908"&gt;LU-20908&lt;/a&gt; utils: add lustre-migrate to empty OSTs&lt;br/&gt;
-Project: fs/lustre-release&lt;br/&gt;
-Branch: master&lt;br/&gt;
-Current Patch Set: 1&lt;br/&gt;
-Commit: 90a6b1ad56c45c5bccf05ef8688d5038d0378e2e&lt;/p&gt;</comment>
-                            <comment id="506021" author="gerrit" created="Tue, 17 Nov 2026 01:38:03 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/71039" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/71039&lt;/a&gt;&lt;br/&gt;
+Commit: 793c9eab31a7807e0400626c2e6401798300c44f&lt;/p&gt;</comment>
+                            <comment id="507808" author="gerrit" created="Thu, 3 Dec 2026 19:56:47 +0000">&lt;p&gt;"Oleg Drokin &amp;lt;green@whamcloud.com&amp;gt;" merged in patch &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/71039/" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/71039/&lt;/a&gt;&lt;br/&gt;
 Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-20908" title="Standalone multithreaded utility for parallel OST migration" class="issue-link" data-issue-key="LU-20908"&gt;LU-20908&lt;/a&gt; llite: swap one object at lease close&lt;br/&gt;
 Project: fs/lustre-release&lt;br/&gt;
 Branch: master&lt;br/&gt;
-Current Patch Set: 1&lt;br/&gt;
-Commit: 035f16291b9fdd70c989ab502609d43546503331&lt;/p&gt;</comment>
+Current Patch Set: &lt;br/&gt;
+Commit: b1f244b5db3bd55e3a9bc8b998599f47f8b5a584&lt;/p&gt;</comment>
                             <comment id="506042" author="gerrit" created="Tue, 17 Nov 2026 15:30:44 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/71057" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/71057&lt;/a&gt;&lt;br/&gt;
 Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-20908" title="Standalone multithreaded utility for parallel OST migration" class="issue-link" data-issue-key="LU-20908"&gt;LU-20908&lt;/a&gt; lfs: add lfs rebalance to level OST free space&lt;br/&gt;
 Project: fs/lustre-release&lt;br/&gt;
 Branch: master&lt;br/&gt;
 Current Patch Set: 1&lt;br/&gt;
 Commit: 9d1eead7b110fdad3465d12f596ea2e75adff77b&lt;/p&gt;</comment>
+                            <comment id="506021" author="gerrit" created="Tue, 17 Nov 2026 01:38:03 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/71039" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/71039&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-20908" title="Standalone multithreaded utility for parallel OST migration" class="issue-link" data-issue-key="LU-20908"&gt;LU-20908&lt;/a&gt; llite: swap one object at lease close&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 035f16291b9fdd70c989ab502609d43546503331&lt;/p&gt;</comment>
+                            <comment id="505217" author="gerrit" created="Wed, 4 Nov 2026 23:35:43 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/70471" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/70471&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-20908" title="Standalone multithreaded utility for parallel OST migration" class="issue-link" data-issue-key="LU-20908"&gt;LU-20908&lt;/a&gt; utils: add lustre-migrate to empty OSTs&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 90a6b1ad56c45c5bccf05ef8688d5038d0378e2e&lt;/p&gt;</comment>
+                            <comment id="505216" author="gerrit" created="Wed, 4 Nov 2026 23:35:42 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/70470" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/70470&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-20908" title="Standalone multithreaded utility for parallel OST migration" class="issue-link" data-issue-key="LU-20908"&gt;LU-20908&lt;/a&gt; utils: add llapi_ost_object_migrate()&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 20c626358b03ae865e6972eadcfc3081f5bbb1af&lt;/p&gt;</comment>
+                            <comment id="503099" author="JIRAUSER18021" created="Thu, 8 Oct 2026 22:39:24 +0000">&lt;p&gt;I believe the utilities mentioned as a reference are in &lt;a href="https://github.com/jguzdv/parallel-tools" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://github.com/jguzdv/parallel-tools&lt;/a&gt; repository. Please add it to the ticket description&lt;/p&gt;</comment>
                     </comments>
                 <issuelinks>
                             <issuelinktype id="10011">

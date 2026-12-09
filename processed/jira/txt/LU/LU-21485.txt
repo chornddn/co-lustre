@@ -1,0 +1,24 @@
+Key:        LU-21485
+Summary:    LFSCK fails with -EFAULT or overruns a zio_buf in __osd_xattr_load()
+Link:       https://jira.whamcloud.com/browse/LU-21485
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Kaitlin Hoang
+Reporter:   Kaitlin Hoang
+Created:    Tue, 8 Dec 2026 21:28:04 +0000
+Updated:    Tue, 8 Dec 2026 21:28:04 +0000
+
+--- Description ---
+__osd_xattr_load_by_oid() reads an object's xattr SA without holding a lock on the object. It calls sa_size(), allocates a buffer of that size, copies the SA with sa_lookup() and decodes it with nvlist_unpack(). sa_lookup() copies the attribute's current size and ignores the buffer length it is given. So if another thread changes the SA between sa_size() and sa_lookup(), the read goes wrong. A hard link that adds or removes a linkEA entry is enough.
+
+The read can fail in 2 ways:
+
+	If the SA grew but still fits in the buffer's rounding, nvlist_unpack() sees a truncated nvlist and fails with -EFAULT. The otable iterator stops, and the LFSCK or OI scrub status becomes "failed". With debug=+lfsck the log shows: oit engine fail to locate next at ...: rc = -14
+
+	If the SA grew past the rounding, the copy overruns the buffer and corrupts the next slab object. With slub_debug: BUG zio_buf_comb_1024 (...): Right Redzone overwritten
+
+The callers that read by object number are the otable iterator (LFSCK and OI scrub) and osd_get_fid_by_oid(). The second is used for namespace LFSCK directory entry checks and for lookups of entries without a FID. This lockless read has been there since 2.11 (LU-7585).
+
+We hit this in about 1 of every 100 to 800 LFSCK dry runs on a 2-MDT ZFS filesystem, while other threads created and removed cross-MDT hard links. That was on 2.15 with ZFS 2.1.7, and master has the same code. A short delay between sa_size() and sa_lookup() reproduces it quickly.

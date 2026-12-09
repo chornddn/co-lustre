@@ -7,45 +7,62 @@ Branch:     master
 Status:     NEW
 Owner:      Andrew Perepechko
 Created:    2026-12-02 14:48:50.000000000
-Updated:    2026-12-02 15:40:42.000000000
-Patch Set:  1
-Insertions: +65
-Deletions:  -13
-Comments:   0 (0 unresolved)
+Updated:    2026-12-08 08:54:08.000000000
+Patch Set:  3
+Insertions: +102
+Deletions:  -17
+Comments:   12 (0 unresolved)
 
 --- Labels ---
   Code-Review: (no votes)
-  Verified: jenkins: +1
+  Verified: jenkins: -1
+
+--- Reviewers ---
+  CC: Gerrit AI review for Lustre
+  REVIEWER: Alexander Zarochentsev, Sergey Cheremencev, [inactive] Sergey Cheremencev, patrick bot
 
 --- Commit Message ---
 LU-21396 utils: pick the deepest mountpoint matching a path
 
 When a Lustre client is mounted on a directory inside another
 Lustre client mount, a path below the inner mount point resolved
-to the outer filesystem: lfs df printed the outer mount point and
-lfs getname the outer filesystem name.
+to the outer filesystem, e.g. lfs df printed the outer mount point.
 
 get_root_path_slow() stopped at the first mount point matching the
-requested path, and /proc/mounts lists the outer mount first. Keep
-scanning and remember the deepest mount point matching the path,
-and use it when no other criterion (index, fsname, dev) matched.
+requested path, and /proc/mounts lists the outer mount first. When
+the path is the lookup key, pick the deepest Lustre mount point
+containing it (the last one of equally deep entries, which covers
+the others) by comparing names only, and stat just that one, so an
+unrelated mount on an unreachable server is not touched (LU-18738).
+A Lustre mount on "/" contains every absolute path. This filter
+applies only to lookups by path; lookups by fsname, dev or index
+are unchanged. If the deepest mount point is inaccessible, the
+lookup fails rather than returning a shallower mount, which does
+not hold the path.
 
 get_root_path_fast() matched a subdirectory of the cached mount
 point as well, so restrict a cache hit to an exact mount point
-match and let get_root_path_slow() find the right one.
+match and let get_root_path_slow() find the right one. st_dev
+cannot tell the mounts apart: all mounts of one filesystem share
+it. A lookup of a path below a mount point thus re-reads
+/proc/mounts on each call, with one statx of the matching mount
+point and none of the other mounts.
 
-get_root_path_slow() now also serves the lookups that used to hit
-the cache, so when the mount point found is the cached one, open
-the root fd into the cache there as get_root_path_fast() does.
-Otherwise every such WANT_FD call opened a new fd that the caller
-never closes, and llapi_fid_test in sanity test_154g ran out of
-file descriptors.
+When the mount point found by get_root_path_slow() is the cached
+one, open the root fd into the cache there as get_root_path_fast()
+does. Otherwise every such WANT_FD call opened a new fd that the
+caller never closes (llapi_fid_test in sanity test_154g).
 
 conf-sanity: add test_177 which mounts the filesystem a second
 time below its own mount point and checks that lfs df reports the
-nested mount point. Both paths go to one lfs invocation, so the
-second lookup goes through the mount point cache.
+nested mount point for both mount roots and for a directory below
+the inner one. All paths go to one lfs df invocation, so the later
+lookups go through the mount point cache. lfs getname -i only
+checks that the inner mount is a separate client instance: it asks
+the superblock of the opened path and does not use the mount table.
 
+Fixes: 08892438473f ("LU-13732 lfs: fid2path should match the root path correctly")
+Fixes: 4fd7d5585d33 ("LU-15833 llapi: don't use realpath in llapi_search_fsname()")
 HPE-bug-id: LUS-13523
 Signed-off-by: Andrew Perepechko <andrew.perepechko@hpe.com>
 Reviewed-by: Alexander Zarochentsev <alexander.zarochentsev@hpe.com>
@@ -192,3 +209,257 @@ Patch Set 1:
 Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=138445&commit=Apply+Filter
 
 Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=138445#redirect
+
+--- Message (Maloo, 2026-12-02 16:18:14.000000000) ---
+Patch Set 1:
+
+Failed enforced test review-dne-zfs-subtest-change on RHEL 9.7 / x86_64 uploaded by Onyx Autotest 2 from onyx-157vm7: https://testing.whamcloud.com/test_sessions/f9c8b4d7-11a3-4411-88d5-e1a4e620f6bd ran 3 tests.  1 tests failed: conf-sanity.
+
+--- Message (Maloo, 2026-12-02 16:18:43.000000000) ---
+Patch Set 1:
+
+Failed enforced test review-dne-subtest-change on RHEL 9.7 / x86_64 uploaded by Onyx Autotest 2 from onyx-159vm109: https://testing.whamcloud.com/test_sessions/9dce26f5-7ef9-40f4-a3f1-de81b1a1774d ran 3 tests.  1 tests failed: conf-sanity.
+
+--- Message (Maloo, 2026-12-02 20:35:19.000000000) ---
+Patch Set 1:
+
+Failed enforced test review-dne-zfs-part-7 on RHEL 9.8 / x86_64 uploaded by Onyx Autotest 2 from onyx-156vm167: https://testing.whamcloud.com/test_sessions/db72744b-35f3-4c52-88be-84dc4a1ee654 ran 11 tests.  1 tests failed: sanity-quota.
+
+--- Message (Maloo, 2026-12-03 02:06:05.000000000) ---
+Patch Set 1: Verified-1
+
+Passed enforced test review-ldiskfs-arm on RHEL 8.10 / x86_64, Rocky 9.8 / aarch64 uploaded by Onyx Autotest 2 from onyx-180vm56: https://testing.whamcloud.com/test_sessions/1bc4352e-420a-405f-95a6-c244d8a0c417 ran 6 tests.
+
+--- Message (Gerrit AI review for Lustre, 2026-12-03 02:14:53.000000000) ---
+Patch Set 1:
+
+(4 comments)
+
+AI code review results below, please doublecheck
+
+Some concerns, see inline comments. The nested-mount fix is correct, but the slow-path loop no longer stops at the first match, so it can now block on an unrelated, unreachable Lustre mount. That needs a refresh; the other inline items can be handled at the same time.
+
+--- Message (patrick bot, 2026-12-03 02:16:15.000000000) ---
+Hashtag added: pw_shepherd
+
+--- Message (patrick bot, 2026-12-03 02:28:33.000000000) ---
+Patch Set 1: Code-Review-1
+
+(1 comment)
+
+--- Message (patrick bot, 2026-12-03 02:38:43.000000000) ---
+Hashtag removed: pw_shepherd
+
+--- Message (Andrew Perepechko, 2026-12-07 11:41:48.000000000) ---
+Uploaded patch set 2.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Andrew Perepechko, 2026-12-07 11:43:08.000000000) ---
+Patch Set 1:
+
+(5 comments)
+
+--- Message (Andrew Perepechko, 2026-12-07 11:43:12.000000000) ---
+Patch Set 2:
+
+PS2: rebased on master 1250f14c5a and addressed the PS1 review.
+
+- get_root_path_slow(): when the lookup key is a path, mount points are matched by name only and only the deepest match is statx'ed (the last of equally deep ones), so an unrelated Lustre mount on an unreachable server is not touched (LU-18738). A Lustre mount on "/" is handled. If the deepest matching mount is inaccessible, the lookup fails instead of returning a shallower mount. Lookups by fsname, dev or index are unchanged.
+- The cache answers exact mount-point lookups only, because all mounts of one filesystem share st_dev. A lookup below a mount point re-reads /proc/mounts each call: one statx of the matching mount, none of the others.
+- conf-sanity test_177 runs stopall before setup and cleans up after itself, which fixes the review-dne(-zfs)-subtest-change failures. It now also checks a directory below the inner mount with lfs df and lfs getname -i.
+- Added Fixes: tags. No version gate: the change is client-only and tested on the local client.
+
+Testbed (VERBOSE=true, MDSCOUNT=2): conf-sanity 177 fails without the fix and passes with it; sanity 154g passes; strace shows no statx of an unrelated mount. The PS1 review-dne-zfs-part-7 sanity-quota TIMEOUT is LU-21200 and unrelated to this change.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-07 11:44:53.000000000) ---
+Patch Set 2:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-07 11:46:56.000000000) ---
+Patch Set 2:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-12-07 12:17:12.000000000) ---
+Patch Set 2: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/138913/ : SUCCESS
+
+--- Message (Maloo, 2026-12-07 12:18:39.000000000) ---
+Patch Set 2:
+
+#### The following sessions will be run for Build 138913 (patch #2):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=138913&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=138913#redirect
+
+--- Message (wc-checkpatch, 2026-12-07 18:44:32.000000000) ---
+Patch Set 2: Code-Review-1
+
+This change cannot be cherry-picked to master.
+Please rebase the change locally and upload the rebased commit for review.
+
+--- Message (Maloo, 2026-12-07 19:35:07.000000000) ---
+Patch Set 2:
+
+Failed enforced test review-dne-subtest-change on RHEL 9.7 / x86_64 uploaded by Onyx Autotest from onyx-159vm56: https://testing.whamcloud.com/test_sessions/ecf7cf7a-3344-462c-81e3-d3a32bb42c6c ran 3 tests.  1 tests failed: conf-sanity.
+
+--- Message (Maloo, 2026-12-07 19:49:34.000000000) ---
+Patch Set 2:
+
+Failed enforced test review-dne-zfs-subtest-change on RHEL 9.7 / x86_64 uploaded by Onyx Autotest from onyx-155vm186: https://testing.whamcloud.com/test_sessions/4220ab3d-cf23-437f-aa68-5cbd52e890b3 ran 3 tests.  1 tests failed: conf-sanity.
+
+--- Message (Maloo, 2026-12-07 21:58:16.000000000) ---
+Patch Set 2:
+
+Failed enforced test review-zfs on RHEL 8.10 / x86_64 uploaded by Trevis Autotest from trevis-154vm24: https://testing.whamcloud.com/test_sessions/dfef1b8f-77cd-41c1-b8e2-eb596ca5e8e9 ran 8 tests.  1 tests failed: sanity-quota.
+
+--- Message (Maloo, 2026-12-08 03:24:12.000000000) ---
+Patch Set 2: Verified-1
+
+Passed enforced test review-dne-part-3 on RHEL 10.2 / x86_64 uploaded by Onyx Autotest from onyx-155vm160: https://testing.whamcloud.com/test_sessions/e3448133-937e-4abd-96ad-867c36ae9d41 ran 3 tests.
+
+--- Message (Gerrit AI review for Lustre, 2026-12-08 03:30:46.000000000) ---
+Patch Set 2:
+
+(1 comment)
+
+AI code review results below, please doublecheck
+
+The get_root_path_slow()/get_root_path_fast() changes look correct to me. My only question is about the commit message's lfs getname claim, inline. It can be fixed whenever the patch is next refreshed.
+
+--- Message (Andrew Perepechko, 2026-12-08 08:04:04.000000000) ---
+Uploaded patch set 3.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-08 08:04:56.000000000) ---
+Patch Set 3:
+
+Looks good to me.
+
+--- Message (Andrew Perepechko, 2026-12-08 08:05:10.000000000) ---
+Patch Set 2:
+
+(1 comment)
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-08 08:08:19.000000000) ---
+Patch Set 3:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-08 08:54:08.000000000) ---
+Patch Set 3: Verified-1
+
+Build Failed 
+
+https://build.whamcloud.com/job/lustre-reviews/139041/ : FAILURE

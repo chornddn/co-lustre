@@ -1,0 +1,65 @@
+Key:        LU-21443
+Summary:    sanity test_104e: exports stats printed twice for one NID (duplicate nid_stat)
+Link:       https://jira.whamcloud.com/browse/LU-21443
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Maloo
+Created:    Sat, 5 Dec 2026 04:58:09 +0000
+Updated:    Mon, 7 Dec 2026 10:51:13 +0000
+
+--- Description ---
+This issue was created by maloo for Patrickbot 
+
+This issue relates to the following test suite run: https://testing.whamcloud.com/test_sets/7e458a29-dfcd-4d6f-b50c-55aba89b1617
+
+test_104e failed with the following error:
+
+(1) mds1 missing stats from mdt.lustre-MDT0000.exports.0@lo.stats mdt.lustre-MDT0000.exports.10.240.46.42@tcp.stats mdt.lustre-MDT0000.exports.10.240.46.44@tcp.stats mdt.lustre-MDT0000.exports.10.240.46.9@tcp.stats: CMD: trevis-155vm175 runas -u 500 -g 50
+
+Test session details:
+
+Client
+
+Lustre: 2.17.62.165
+
+Branch: master
+
+Build: https://build.whamcloud.com/job/lustre-reviews/138634
+
+Kernel: 4.18.0-553.177.1.el8_10.x86_64
+
+Server
+
+Lustre: 2.17.62.165
+
+Branch: master
+
+Build: https://build.whamcloud.com/job/lustre-reviews/138634
+
+Kernel: 4.18.0-553.177.1.el8_10_lustre.x86_64
+
+sanity test_104e (added by LU-20903) fails intermittently in review-ldiskfs: the non-root netlink "lctl get_param mdt.*.exports..stats" prints the stats block of one export NID twice, so the count of snapshot_time lines is one more than the number of params.
+
+Seen twice on 2026-12-04, on two unrelated changes (72040 ps2 session bdf05bcc-7093-4716-b622-62d256614a57, and 71859 ps3 session 440df4db-6e3f-4082-9475-ca951bcd74a7, whose retest passed). Neither change touches the stats code (72040 only adds a cond_resched in cfs_hash_for_each_relax).
+
+In both logs the duplicated block is the same NID listed twice with start_time (ls_init) 7 us (72040) and 23 us (71859) apart and snapshot_time 2 to 3 us apart. So these are two distinct lprocfs_stats objects for one NID created at nearly the same instant at mount time, not a netlink re-emission of one object. Suspect: obd_nid_stats_get() in lustre/obdclass/obd_config.c does an rhltable_lookup() and then rhltable_insert_key() without a lock, and rhltable allows duplicate keys. Two connects from the same NID racing in lprocfs_exp_setup() can both miss the lookup and both insert, leaving two nid_stat entries (and two stats files) for one NID. This is a server race, not a test bug. Fix idea: serialize lookup and insert with obd_nid_lock, or use an insert that fails on an existing key.
+
+Not verified by reproduction.
+
+Raised by Patch Watcher run pw-engineer-72040-ps2-3fc68a4577d4 on https://review.whamcloud.com/72040
+
+VVVVVVV DO NOT REMOVE LINES BELOW, Added by Maloo for auto-association VVVVVVV
+
+sanity test_104e - (1) mds1 missing stats from mdt.lustre-MDT0000.exports.0@lo.stats mdt.lustre-MDT0000.exports.10.240.46.42@tcp.stats mdt.lustre-MDT0000.exports.10.240.46.44@tcp.stats mdt.lustre-MDT0000.exports.10.240.46.9@tcp.stats: CMD: trevis-155vm175 runas -u 500 -g 50
+
+--- Comment (JIRAUSER24100, Mon, 7 Dec 2026 10:51:13 +0000) ---
+Reproduced on master (1250f14c5a, rocky9 server VM plus a client VM with 16 mounts). Each iteration restarted MDT0000 and then counted the stats blocks a non-root (Netlink) lctl get_param prints for mdt..exports..stats. The 0@lo stats were printed twice in 4 of 16 restarts, with start_time about 100 us apart. The 0@lo exports are the server's own client mount and the OST LWPs, which all reconnect together after the restart. In CI it is a client NID, after an MDT restart earlier in sanity.
+
+The cause is the race the description suspects. obd_nid_stats_get() does rhltable_lookup() and rhltable_insert_key() without a lock, and rhltable accepts duplicate keys. Two connects from one NID can both miss and both insert, and each then allocates its own stats. The losing entry's debugfs_create_dir() fails with -EEXIST, so its files (stats, ldlm_stats, open_files) are created in the debugfs root. They were still there after the Lustre modules were reloaded, which leaves dangling debugfs entries on the server. rhltable does not count a duplicate key in nelems, so the NID_STATS line in hash_stats does not show it.
+
+Holding obd_nid_lock around the lookup and insert stopped it: 0 duplicates in 40 restarts with the same setup. At a 25% rate per restart, 0 of 40 by chance is about 1e-5.
+
+That locking is already part of https://review.whamcloud.com/66621 (LU-20357 "obdclass: clear idle NID statistics on server"): its obd_nid_stats_insert() does the lookup and insert under obd_nid_lock. So no second patch has been uploaded for this ticket. LU-21443 is fixed when 66621 lands. If 66621 is not going to land soon, the two-line lock could be split out and landed ahead of it to stop the sanity test_104e retests (about 15 failures on 13 changes in the last 30 days).

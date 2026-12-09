@@ -3,13 +3,12 @@ Summary:    sanity test_398k, 398l failed
 Link:       https://jira.whamcloud.com/browse/LU-17068
 Type:       Bug
 Priority:   Minor
-Status:     Resolved
-Resolution: Cannot Reproduce
+Status:     Reopened
+Resolution: Unresolved
 Assignee:   WC Triage
 Reporter:   Maloo
 Created:    Thu, 31 Aug 2023 08:28:53 +0000
-Updated:    Mon, 5 Oct 2026 21:05:20 +0000
-Resolved:   Mon, 5 Oct 2026 21:05:20 +0000
+Updated:    Tue, 8 Dec 2026 11:07:19 +0000
 
 --- Description ---
 This issue was created by maloo for Xinliang Liu 
@@ -36,6 +35,47 @@ VVVVVVV DO NOT REMOVE LINES BELOW, Added by Maloo for auto-association VVVVVVV
 
 sanity test_398k - file is not 0 bytes in size
 
+--- Comment (panda, Tue, 8 Dec 2026 11:07:19 +0000) ---
+Root cause analysis (the same failure was analysed for HPE's 2.17 branch, where 398k/398l fail on every run; master fails the same way).
+
+What happens
+
+The 8 MiB O_DIRECT write to the file striped -o 0,1,0,1 -S 1M is split into stripe chunks, and with parallel DIO all chunks are submitted at once. OST0 returns -ENOSPC, but the chunks that go to OST1 commit (ofd_commitrw_write() rc=0). The client reports the error correctly (ll_file_io_generic()) ... io complete with rc: -28, result: 0), but the file size is taken from the OST objects, so it ends at the last OST1 chunk: 8 MiB in 398k, 7 MiB in 398l. A failed write therefore leaves the file extended with holes and partial data.
+
+Why a simple "truncate back on error" is not enough
+
+	Truncating after the write has finished (back to max(old size, first failed offset)) races with other writers: another write can complete in that window, and the truncate would cut data from a write that returned success.
+
+	Parallel DIO is lockless: vvp_io_rw_lock() adds CEF_NEVER for DIO unless ci_dio_lock is set, and ll_direct_IO_impl() submits chunks in parallel only for lockless writes. The client holds no extent lock; the OST takes one per BRW. Holding a client PW lock on [pos, EOF] while the client's own lockless chunks reach the OST would make the OST send a blocking AST for a lock that stays in use until those chunks complete, which ends in an eviction.
+
+Possible solutions
+
+	A. Locked (sequential) DIO for writes that extend the file. When pos + count is past the current size, set ci_dio_lock, so chunks are sent one after another under a client PW lock. A failed chunk stops the write before later chunks are sent, so the file cannot grow past the failure, no truncate is needed, and the short write comes from the existing sequential path. Writes inside the file keep parallel submission. Cost: large streaming DIO writes that grow a file, the main use of parallel DIO, lose parallel submission; this needs a performance check (e.g. IOR DIO, file per process and shared file).
+
+	B. Keep parallel submission and truncate conditionally. After a failure, run a truncate (setattr) io; its PW [first failed offset, EOF] lock does conflict with other writers' server-side locks. Inside it, truncate only if the size still equals the end of our own landed chunks, and skip it otherwise. No performance cost, but a narrow window remains: another client's write that overlaps the failed range, completes after ours and leaves the size unchanged would be cut. The truncate also has to pass ATTR_FILE (group locks), account for chunks still in flight when submission fails part way, and the io must not be restarted after a short write.
+
+	C. Report a short write only, never truncate, and change 398k/398l to accept the larger file. Smallest change and no race, but after ENOSPC the file keeps data and holes past the reported end of the write, which is what the tests are meant to catch.
+
+--- Comment (adilger, Tue, 8 Dec 2026 07:33:52 +0000) ---
+[Claude] This reproduces every time (2/2) on master v2_17_63 (b6ff3440dbdd), and on a master-next candidate stack, whenever the test is not skipped:
+
+FAIL sanity test_398k: file is not 0 bytes in size
+FAIL sanity test_398l: file is not 1M in size
+
+Setup: a single ltvm VM (rocky9, 1 MDT, 2 x 500 MB OSTs), "auster sanity --only '398k 398l'" with MAXFREE=4500000. In 398k, the buffered dd fills OST0 and gets ENOSPC. The parallel DIO write of 8 x 8 MiB (stripe -o 0,1,0,1) then also gets ENOSPC, but it leaves the file at 8388608 bytes instead of 0:
+
+dd: error writing '/mnt/lustre/f398k.sanity': No space left on device
+/mnt/lustre/f398k.sanity has size 8388608, not 0
+
+So the chunks that went to OST1 were written even though the overall DIO write failed.
+
+Most CI sessions skip this test, because lov kbytesavail is larger than the default MAXFREE (300000 * OSTCOUNT). That is why it failed only a few times in Maloo with this error: first between 2023-08-26 and 2023-09-05, when this ticket was raised, and last on 2024-12-09 (4 failures each of 398k and 398l). The other 398k/398l failures in Maloo are "dd should fill OST0" (about 110 each), a different problem where OST0 is too large to fill. LU-20710 tracks the "test_398l returned 1" signature.
+
+Reopening, since it can be reproduced.
+
+--- Comment (adilger, Mon, 5 Oct 2026 21:05:20 +0000) ---
+[Claude] has not failed since 2024-12-09, most recent failure was https://testing.whamcloud.com/test_sets/7ab8541b-5eb8-4cb6-abb4-a8b9a2404ea6
+
 --- Comment (xinliang, Thu, 31 Aug 2023 08:57:32 +0000) ---
 Sanity tests 398k and 398l are always skipped on the current CI. But they fail when running them. 
 
@@ -48,6 +88,3 @@ https://review.whamcloud.com/c/fs/lustre-release/+/52177
 https://testing.whamcloud.com/test_sets/7a0c9736-a660-4cea-a4b5-bcb4f4c8d6d5
 
 @paf0186 any ideas on this?
-
---- Comment (adilger, Mon, 5 Oct 2026 21:05:20 +0000) ---
-[Claude] has not failed since 2024-12-09, most recent failure was https://testing.whamcloud.com/test_sets/7ab8541b-5eb8-4cb6-abb4-a8b9a2404ea6

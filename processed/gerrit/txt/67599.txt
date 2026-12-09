@@ -7,15 +7,15 @@ Branch:     master
 Status:     NEW
 Owner:      Vandana Rungta
 Created:    2026-07-28 17:49:43.000000000
-Updated:    2026-11-26 06:15:16.000000000
-Patch Set:  19
-Insertions: +349
-Deletions:  -5
-Comments:   109 (4 unresolved)
+Updated:    2026-12-09 01:35:48.000000000
+Patch Set:  20
+Insertions: +462
+Deletions:  -13
+Comments:   118 (0 unresolved)
 
 --- Labels ---
   Code-Review: (no votes)
-  Verified: Maloo: +1; jenkins: +1
+  Verified: jenkins: -1
 
 --- Reviewers ---
   CC: kg.xu, Lustre RISC-V Builder, Gerrit AI review for Lustre, patrick bot
@@ -49,18 +49,36 @@ Send these closes from a per-superblock workqueue instead:
   what the cancel lets through (an ELC'd conflicting open, the cancel
   reply).  A kernel thread stops waiting once the import is not FULL; a
   user thread or nfsd (ELC) waits as before.  If the MDT is reachable
-  but the queue has not started the close, the waiter sends it itself,
-  so closes parked on a down MDT cannot hold up closes to healthy ones.
-- eviction: ll_prune_aliases() pins the aliases' parent dentries, and
-  ll_prune_negative_children() the directory's own alias, and drops
-  the pins from the workqueue when that can kill them, so the whole
+  but the queue has not started the close, the waiter sends it itself
+  after a second, so closes parked on a down MDT delay these closes to
+  healthy ones but do not stop them.  The open handle is detached when
+  the lock is cancelled, as before, and only the MDS_CLOSE is deferred,
+  so an open never reuses a handle whose close is pending.  After an
+  eviction the import is invalid and the close fails at once, so every
+  caller, including ll_imp_inval, waits for it.
+- eviction: ll_prune_aliases() pins the parents of up to four unused
+  aliases, and ll_prune_negative_children() the directory's own alias,
+  and drops the pins from the workqueue when that can kill them, so the
   cascade runs there.  The cancel's own final iput, and two other
   iputs on the cancel path, go through ll_iput_later(), which defers
   the iput when the inode has a cached open handle.
 
-The closes are still sent, so no open handle or setattr is lost.  The
-queue is flushed in ll_kill_super(), before the dcache is shrunk, and
-in ll_put_super(), before the MDC export is torn down.
+The closes are still sent, so no open handle or setattr is lost.  At
+umount, ll_kill_super() stops the queue before the dcache is shrunk:
+it runs what is queued, and from then on cancels put and close
+directly, as before, so no queued put or close outlives the flush or
+reaches cl_sb_fini().
+
+Known limits, both narrower than the parked ldlm_bl threads they
+replace:
+- while the import is not FULL (e.g. the MDT is recovering), a kernel
+  thread does not wait for the close, so the lock cancel can reach the
+  MDT before it; a conflicting open in that window can see the old
+  handle (ETXTBSY for a cached exec handle, EBUSY for a lease).
+- ll_close_wq runs at most max_active (256) works at once; beyond that
+  many closes parked on one down MDT, deferred puts for every MDT wait
+  for it, and an OPEN-lock close to a healthy MDT waits a second
+  before its canceller sends it itself.
 
 Measured on a 2-MDT filesystem with MDT0001 stopped:
 - test_172 (lru_size=1 on MDT0001): unpatched, an ldlm_bl thread waits
@@ -1098,3 +1116,76 @@ Patch Set 19:
 
 --- Message (patrick bot, 2026-11-26 06:15:16.000000000) ---
 Hashtag removed: pw_shepherd
+
+--- Message (Andreas Dilger, 2026-12-05 20:29:40.000000000) ---
+Patch Set 19:
+
+@timday@thelustrecollective.com, @azhuravlev@thelustrecollective.com, @kxu@ddn.com: this change is P1 for the 2.18.0 release (landing priority). Could you please review it? It still needs two +1 reviews to be ready to land.
+
+--- Message (patrick bot, 2026-12-05 20:35:34.000000000) ---
+Patch Set 19:
+
+(1 comment)
+
+--- Message (patrick bot, 2026-12-05 20:35:44.000000000) ---
+Hashtag added: pw_shepherd
+
+--- Message (Keguang Xu, 2026-12-07 05:37:56.000000000) ---
+Patch Set 19: Code-Review-1
+
+(2 comments)
+
+--- Message (patrick bot, 2026-12-07 05:45:03.000000000) ---
+Hashtag removed: pw_shepherd
+
+--- Message (Vandana Rungta, 2026-12-08 23:38:58.000000000) ---
+Uploaded patch set 20.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Vandana Rungta, 2026-12-08 23:39:01.000000000) ---
+Patch Set 20:
+
+Patchset 20: fixes for Keguang's two comments and the four AI comments on patchset 19 (replies inline).
+
+- umount: the close queue is stopped, not only flushed, before the dcache is shrunk and before cl_sb_fini(); after that, cancels put and close directly.
+- eviction: the open handle is detached when the OPEN lock is cancelled, as a direct close does, and only the MDS_CLOSE is deferred; with IMPF_INVALID every caller, ll_imp_inval included, sends or waits for the close.
+- also from an independent review: the eviction wait is a timed loop that re-checks the import; no deferral of s_root's put; nothing pinned once umount has stopped the queue.
+- file.c: ll_md_real_close() is split into ll_md_detach_och() and ll_md_close_och(); no change for its other callers.
+
+Lab (master 7c3c9f8814): test_172/test_173 PASS (FAIL unpatched); recovery-small 172,173 followed by sanityn 76 PASS; full recovery-small 117 pass / 1 fail / 10 skip (test_156 "client not evicted by ost1", which also fails unpatched on this setup and passed once in three runs), 157 onward 9/0/2; 20 evictions with racing opens and 20 umounts with cancels in flight: no errors.
+
+Two known limits are now in the commit message: while an import is not FULL a kernel-thread canceller does not wait for the close, so the cancel can overtake it (a conflicting open may then see the old handle); and past 256 closes parked on one down MDT the queue is full. In the lab, with 400 closes parked on a down MDT1, MDT0's OPEN-lock cancels drained at the same rate as unpatched (85 -> 3 locks in about 120s both ways), and five MDT0 failovers with an LRU-aged exec handle gave no failed write open.
+
+--- Message (Vandana Rungta, 2026-12-08 23:39:01.000000000) ---
+Patch Set 19:
+
+(6 comments)
+
+Replies inline; addressed in patchset 20.
+
+--- Message (wc-checkpatch, 2026-12-08 23:46:06.000000000) ---
+Patch Set 20:
+
+Looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-08 23:49:11.000000000) ---
+Patch Set 20:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-09 00:42:42.000000000) ---
+Patch Set 20: Verified-1
+
+Build Failed 
+
+https://build.whamcloud.com/job/lustre-reviews/139130/ : FAILURE
+
+--- Message (Vandana Rungta, 2026-12-09 01:35:48.000000000) ---
+Patch Set 20:
+
+BUILD
+
+The x86_64 server el9.9 failure is in the ZFS 2.4.0 build, not Lustre: zfs-2.4.0/include/os/linux/kernel/linux/dcache_compat.h zpl_d_drop_aliases(): 'struct dentry' has no member named 'd_u'. The same error broke lustre-reviews 139121, 139125 and 139132-139134 for other changes; later builds pass.

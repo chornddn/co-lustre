@@ -7,56 +7,44 @@ Branch:     master
 Status:     NEW
 Owner:      Keguang Xu
 Created:    2026-11-12 06:31:04.000000000
-Updated:    2026-12-01 19:30:20.000000000
-Patch Set:  10
-Insertions: +286
-Deletions:  -72
-Comments:   66 (0 unresolved)
+Updated:    2026-12-08 16:55:39.000000000
+Patch Set:  13
+Insertions: +432
+Deletions:  -79
+Comments:   80 (3 unresolved)
 Hashtags:   pw_shepherd
 
 --- Labels ---
-  Code-Review: Patrick Farrell: +1
-  Verified: jenkins: +1
+  Code-Review: (no votes)
+  Verified: Maloo: +1; jenkins: +1
 
 --- Reviewers ---
-  CC: Marc Vef, Gerrit AI review for Lustre, patrick bot
-  REVIEWER: Lai Siyao, Zhenyu Xu, Andreas Dilger, Patrick Farrell
+  CC: Gerrit AI review for Lustre
+  REVIEWER: Lai Siyao, Zhenyu Xu, Andreas Dilger, Alex Zhuravlev, Patrick Farrell, patrick bot
 
 --- Commit Message ---
 LU-21197 llite: avoid DIO buffer for length-only unaligned I/O
 
 When only the I/O length is not page-aligned, the user pages already
 map 1:1 onto file pages.  Unaligned DIO still copied the whole range
-through a bounce buffer and required unaligned DIO support.  That
-cost is unnecessary: this case is standard direct I/O without a
-bounce buffer, as clients sent it before unaligned DIO existed, and
-skipping the copy substantially improves performance.
+through a bounce buffer and required unaligned DIO support.
 
-Add ll_dio_needs_buf() and split use_dio_buf (needs an internal
-bounce buffer) from unaligned (needs llite.unaligned_dio and the
-unaligned_dio connect flag).  Skip the bounce buffer when the file
-offset and every user segment start on a page boundary and only the
-last segment ends mid-page.  Non user-backed iterators and encrypted
-files keep the old rule and need a buffer unless fully aligned.
-Mark I/O unaligned only if it needs a buffer and does not start on
-a page boundary with only the last page partial.
+Add ll_dio_needs_buf() and split use_dio_buf from unaligned.  Skip
+the bounce buffer when the file offset and every user segment start
+on a page boundary and only the last segment ends mid-page.  Mark
+I/O unaligned only when a buffer is needed and the I/O is not
+length-only.  Length-only DIO then works with servers without
+unaligned DIO and with llite.unaligned_dio=0, where it failed with
+-EINVAL before.  AIO that is not fully page-aligned is still refused
+(LU-18032).
 
-So length-only DIO stays DIO with servers without unaligned DIO and
-with llite.unaligned_dio=0, where it failed with -EINVAL before.
-AIO that is not fully page-aligned is still refused (LU-18032).
+Also send encrypted I/O through the DIO buffer.  Since LU-19602,
+designated-mirror length-only DIO used the user page; osc_brw then
+decrypts a full encryption unit in place past the request length.
 
-Also fix designated-mirror partial-tail I/O on encrypted files.
-Since LU-19602, an encrypted file, a single page-aligned user buffer
-and a short length clear unaligned, so the user page is used for the
-DIO.  On a read with the key, osc_brw_prep_request() rounds bp_count
-up to LUSTRE_ENCRYPTION_UNIT_SIZE, and osc_brw_fini_request() then
-decrypts the whole unit in place and writes past the end of the user
-buffer within the same page.  Send that case through the DIO buffer
-instead.
-
-is_unaligned_directio() loops per segment only when a buffer is
-needed, so segments that do not need one stay on the standard DIO
-path without a bounce buffer.
+A length-only DIO read of an uninitialized component zeroes into the
+caller's pages.  Zero only the I/O range at submit so bytes past the
+request are kept.
 
 Single client VM (1 MDT, 3 OSTs), fio psync O_DIRECT, 1 process,
 1-stripe file, median of 10 x 10s runs, baseline and patched
@@ -73,16 +61,14 @@ alternated, no unaligned DIO server simulated with fail_loc:
 Against the old server the baseline buffers the whole read, so
 later reads hit the page cache and are not comparable.
 
-Add OBD_FAIL_OSC_NO_UNALIGNED_DIO so tests can force
-ci_allow_unaligned_dio off. sanity/119C checks that length-only
-I/O needs neither a buffer nor unaligned DIO support, also with no
-server support and with unaligned_dio=0; sanity/119r keeps the
-copy fail_loc path; sanity-flr/220 covers designated-mirror
-partial-tail I/O.
+Add OBD_FAIL_OSC_NO_UNALIGNED_DIO.  sanity/119C covers length-only
+I/O; sanity/119r keeps the copy fail_loc path; sanity-flr/220-221
+cover designated-mirror length-only DIO and hole reads that must
+not clear past the I/O length.
 
 Fixes: a0010d7f388a ("LU-19602 clio: keep mirror DIO tails out of page cache")
 Signed-off-by: Keguang Xu <kxu@ddn.com>
-Assisted-by: Augment:opus-5-5/gemini-4-neon
+Assisted-by: Augment:opus-5-5/gemini-4-neon ltvm
 Change-Id: I28bbe0018efc1918c652e9122508902cccc96fbb
 
 --- Review History ---
@@ -1703,5 +1689,451 @@ Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-r
 
 --- Message (Patrick Farrell, 2026-12-01 19:30:20.000000000) ---
 Patch Set 10: Code-Review+1
+
+(1 comment)
+
+--- Message (Maloo, 2026-12-02 19:18:14.000000000) ---
+Patch Set 10: Verified+1
+
+Passed enforced test review-ldiskfs-arm on RHEL 8.10 / x86_64, Rocky 9.8 / aarch64 uploaded by Onyx Autotest 2 from onyx-180vm43: https://testing.whamcloud.com/test_sessions/15b56fdb-a334-407f-8b7d-a531aec2dd67 ran 6 tests.
+
+--- Message (Gerrit AI review for Lustre, 2026-12-02 19:26:37.000000000) ---
+Patch Set 10:
+
+(1 comment)
+
+AI code review results below, please doublecheck
+
+Looks good; I couldn't find a correctness problem in the user-page vs. DIO-buffer split. The comments below are minor and can wait for the next refresh; this doesn't need a re-spin for them.
+
+The encrypted designated-mirror read case, where a single page-aligned buffer has a short length, has no regression test. sanity-flr test_220 only uses an unencrypted file. If the patch is refreshed, consider adding a case to sanity-sec.sh near test_66c: a designated-mirror O_DIRECT read of a partial tail with the key loaded, plus a check that the bytes after the user buffer are left untouched.
+
+--- Message (patrick bot, 2026-12-03 00:13:27.000000000) ---
+Patch Set 10: Code-Review-1
+
+(1 comment)
+
+--- Message (patrick bot, 2026-12-03 00:53:28.000000000) ---
+Hashtag removed: pw_shepherd
+
+--- Message (patrick bot, 2026-12-03 00:59:34.000000000) ---
+Hashtag added: pw_shepherd
+
+--- Message (Keguang Xu, 2026-12-03 01:07:01.000000000) ---
+Patch Set 11: Commit message was updated.
+
+Copied Votes:
+* Code-Review+1, Code-Review-1 (copy condition: "changekind:NO_CHANGE OR **changekind:NO_CODE_CHANGE** OR changekind:TRIVIAL_REBASE OR **changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE** OR is:MIN")
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR **changekind:NO_CODE_CHANGE**")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-03 01:12:41.000000000) ---
+Patch Set 11:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-03 01:23:55.000000000) ---
+Patch Set 11:
+
+Looks good to me.
+
+--- Message (patrick bot, 2026-12-03 01:31:23.000000000) ---
+Patch Set 11:
+
+(1 comment)
+
+--- Message (patrick bot, 2026-12-03 01:59:00.000000000) ---
+Patch Set 11: -Code-Review
+
+(1 comment)
+
+--- Message (wc-checkpatch, 2026-12-03 20:51:38.000000000) ---
+Patch Set 11: Code-Review-1
+
+This change cannot be cherry-picked to master.
+Please rebase the change locally and upload the rebased commit for review.
+
+--- Message (patrick bot, 2026-12-04 00:00:02.000000000) ---
+Patch Set 11:
+
+(1 comment)
+
+--- Message (patrick bot, 2026-12-04 09:39:17.000000000) ---
+Patch Set 11:
+
+(1 comment)
+
+--- Message (Keguang Xu, 2026-12-05 01:35:20.000000000) ---
+Uploaded patch set 12.
+
+Outdated Votes:
+* Code-Review+1, Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-05 01:38:23.000000000) ---
+Patch Set 12:
+
+Looks good to me.
+
+--- Message (Keguang Xu, 2026-12-05 01:39:30.000000000) ---
+Patch Set 12:
+
+(1 comment)
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-05 01:39:53.000000000) ---
+Patch Set 12:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-05 02:10:13.000000000) ---
+Patch Set 12: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/138801/ : SUCCESS
+
+--- Message (Maloo, 2026-12-05 02:10:47.000000000) ---
+Patch Set 12:
+
+#### The following sessions will be run for Build 138801 (patch #12):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=138801&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=138801#redirect
+
+--- Message (Maloo, 2026-12-06 00:57:46.000000000) ---
+Patch Set 12:
+
+Failed enforced test review-zfs on RHEL 8.10 / x86_64 uploaded by Onyx Autotest 2 from onyx-157vm323: https://testing.whamcloud.com/test_sessions/cdb38cac-d506-4afe-8a99-55abef60e4c3 ran 8 tests.  1 tests failed: sanity-quota.
+
+--- Message (patrick bot, 2026-12-06 01:15:20.000000000) ---
+Patch Set 12:
+
+(1 comment)
+
+--- Message (Maloo, 2026-12-06 04:36:02.000000000) ---
+Patch Set 12:
+
+Failed enforced test review-dne-zfs-part-1 on RHEL 9.8 / x86_64 uploaded by Onyx Autotest 2 from onyx-143vm11: https://testing.whamcloud.com/test_sessions/124cf577-1e66-444f-8c10-db276d31a3aa ran 3 tests.  1 tests failed: sanity.
+
+--- Message (Autotest, 2026-12-06 04:51:16.000000000) ---
+Patch Set 12:
+
+Onyx Autotest retesting enforced review-dne-zfs-part-1 session on el9.8-x86_64/zfs servers and clients for build 138801 patch 12. Requested by Patrickbot because of LU-21443.
+
+--- Message (Maloo, 2026-12-06 05:56:48.000000000) ---
+Patch Set 12: Verified-1
+
+Passed enforced test review-dne-part-3 on RHEL 10.2 / x86_64 uploaded by Onyx Autotest 2 from onyx-158vm143: https://testing.whamcloud.com/test_sessions/385c8f20-e526-4958-aa77-59922ffff4e6 ran 3 tests.
+
+--- Message (Gerrit AI review for Lustre, 2026-12-06 06:10:32.000000000) ---
+Patch Set 12:
+
+(1 comment)
+
+AI code review results below, please doublecheck
+
+Some concerns, see inline. With the bounce buffer gone for length-only reads, any layer that fills a whole transient page now writes into the caller's memory past the requested length. lov_page_init_empty() is one such path, and it is reachable through designated-mirror reads.
+
+--- Message (Maloo, 2026-12-06 11:10:45.000000000) ---
+Patch Set 12:
+
+Passed enforced test review-dne-zfs-part-1 on RHEL 9.8 / x86_64 uploaded by Onyx Autotest from onyx-140vm19: https://testing.whamcloud.com/test_sessions/b8be5291-e3b6-411e-a614-a507826cd167 ran 3 tests.
+
+--- Message (Keguang Xu, 2026-12-07 04:49:10.000000000) ---
+Uploaded patch set 13.
+
+Outdated Votes:
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Keguang Xu, 2026-12-07 04:50:15.000000000) ---
+Patch Set 13:
+
+(1 comment)
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-07 04:52:13.000000000) ---
+Patch Set 13:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-07 04:59:53.000000000) ---
+Patch Set 13:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-12-07 05:14:28.000000000) ---
+Patch Set 13: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/138883/ : SUCCESS
+
+--- Message (Maloo, 2026-12-07 05:15:27.000000000) ---
+Patch Set 13:
+
+#### The following sessions will be run for Build 138883 (patch #13):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=138883&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=138883#redirect
+
+--- Message (Maloo, 2026-12-07 16:42:14.000000000) ---
+Patch Set 13:
+
+Failed enforced test review-dne-part-2 on RHEL 9.7 / x86_64 uploaded by Onyx Autotest from onyx-157vm187: https://testing.whamcloud.com/test_sessions/c365140b-5b84-4b78-8a53-699a4a4c9782 ran 11 tests.  1 tests failed: sanity-ec.
+
+--- Message (Autotest, 2026-12-07 17:15:06.000000000) ---
+Patch Set 13:
+
+Onyx Autotest retesting enforced review-dne-part-2 session on el9.7-x86_64/ldiskfs servers and clients for build 138883 patch 13. Requested by Patrickbot because of LU-20973.
+
+--- Message (Marc Vef, 2026-12-07 17:47:14.000000000) ---
+Removed cc <GERRIT_ACCOUNT_1055>.
+
+--- Message (Maloo, 2026-12-07 20:44:44.000000000) ---
+Patch Set 13: Verified-1
+
+Passed enforced test review-dne-part-3 on RHEL 10.2 / x86_64 uploaded by Trevis Autotest from trevis-152vm5: https://testing.whamcloud.com/test_sessions/3c73f986-0d19-490b-a492-ca1672fbaaa4 ran 3 tests.
+
+--- Message (Gerrit AI review for Lustre, 2026-12-07 20:59:29.000000000) ---
+Patch Set 13:
+
+(2 comments)
+
+AI code review results below, please doublecheck
+
+Looks good; two optional nits inline for whenever the patch is next refreshed. There's no need to re-spin for them.
+
+--- Message (Maloo, 2026-12-07 21:56:06.000000000) ---
+Patch Set 13: Verified+1
+
+Passed enforced test review-dne-part-2 on RHEL 9.7 / x86_64 uploaded by Onyx Autotest from onyx-155vm29: https://testing.whamcloud.com/test_sessions/646686eb-da7b-4e5a-9e30-9b98039d18d9 ran 11 tests.
+
+--- Message (patrick bot, 2026-12-08 04:24:47.000000000) ---
+Patch Set 13:
+
+(1 comment)
+
+--- Message (patrick bot, 2026-12-08 16:55:39.000000000) ---
+Patch Set 13:
 
 (1 comment)

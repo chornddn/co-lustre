@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Sergey Noskov
 Reporter:   Sergey Noskov
 Created:    Thu, 8 Oct 2026 19:39:01 +0000
-Updated:    Tue, 17 Nov 2026 15:30:44 +0000
+Updated:    Sat, 5 Dec 2026 22:03:17 +0000
 Labels:     migration_improvements, ost, performance
 Links:      Related: is related to LU-21192; Related: is related to LU-11628
 Attachments: LU-20908-lfs-drain-throughput.pdf
@@ -19,81 +19,102 @@ Linux, Lustre client
 --- Description ---
 Motivation
 
-Following the presentation of `parallel_tools.py` and its benchmark results at the conference LAD26, this proposal describes a standalone C utility for large-scale migration between Lustre OSTs.
+Emptying or levelling OSTs with lfs find and lfs migrate rewrites every object of each file that has one object on the OST. It also leaves finding the files, closing the OST and taking it out of service to the administrator. Following the presentation of parallel_tools.py and its benchmarks at LAD26, this ticket adds parallel OST evacuation and levelling to Lustre itself.
 
-The goal is to extend the existing `lustre-migrate-file` C helper with parallel scheduling and job management, allowing administrators to evacuate selected OSTs and control migration load without requiring the Python scheduler.
+The first proposal was a standalone C utility based on lustre-migrate-file (https://github.com/jguzdv/parallel-tools). It is now integrated into lfs, and it moves single OST objects instead of whole files.
 
-Reference to the C- helper: https://github.com/jguzdv/parallel-tools
+Design
 
-Proposed functionality
+	Only the objects on the source OST are moved. The other objects of the file stay where they are.
 
-	Parallel migration of multiple files using a configurable worker pool.
+	An object is copied into a one-stripe volatile file. Then the MDS swaps the two objects when it closes the lease (single-object layout swap).
 
-	Targeted evacuation of selected OSTs, with control over new mirror placement.
+	The swap is done only if no open for write broke the lease. So no writer can come in between, and no lock is taken: no PFL component is instantiated and no mirror becomes stale.
 
-	Mirror management, including establishing a usable mirror outside the excluded OSTs before removing affected mirrors.
+	A file that stays open for writing can be moved under a group lock instead.
 
-	Verification of the final layout and requested mirror count.
+	The new object is never put on its own OST or an excluded OST. It is also never put beside another copy of its data: another stripe of the same component, or a mirror or parity covering the same extent.
 
-	Support for paths beyond `PATH_MAX` through descriptor-based path handling.
+	The files on an OST are found by reading the OST as an LFU Object Stream. Each object names its file by the parent FID, so the namespace is not walked. Files are handled by FID, so there are no path length limits.
 
-	Runtime adjustment of worker count and batch size.
+	A list of files can be given instead (--files-from, -0). This is how a client drains an OST of another OSS.
 
-	Retries for transient failures.
+Changes
 
-	Machine-readable per-file results identifying completed, failed, and unfinished work.
+	LU-20908 llite: swap one object at lease close (https://review.whamcloud.com/71039, merged): single-object swap at lease close.
 
-Layout support and data protection
+	LU-20908 llapi: add llapi_ost_object_migrate() (https://review.whamcloud.com/70470): moves one object to another OST. Copies 64 MiB pieces with several threads, skips holes, and has a progress callback for bandwidth limits.
 
-The utility should support migration of both mirrored files and files protected by erasure coding, including evacuation of selected OSTs while preserving the configured protection scheme.
+	LU-20908 lfs: add lfs drain to empty OSTs (https://review.whamcloud.com/70471).
 
-Migration must use layout-specific procedures:
+	LU-20908 lfs: add lfs rebalance to level OST free space (https://review.whamcloud.com/71057).
 
-For mirrored layouts, establish a usable mirror outside the excluded OSTs before removing affected mirrors.
+Dependencies:
 
-For erasure-coded layouts, relocate or reconstruct affected data and parity fragments while maintaining recoverability throughout the operation.
+	LU-21192 (https://review.whamcloud.com/70746): the MDT sends the parent FID of new OST objects.
 
-Verify the resulting placement and the required redundancy before reporting success.
+	LU-11628 (https://review.whamcloud.com/70747): LFSCK gives OST objects a missing parent FID.
 
-Existing data or parity fragments must not be removed until the replacement state has been validated. Unsupported layouts or operations must be reported explicitly without silently reducing data protection.
+	LU-20802 (https://review.whamcloud.com/69511): OBJECT I/O scope, to read one object of a striped file.
 
-Implementation will require identifying the Lustre versions and APIs that support erasure-coded layout inspection, migration, reconstruction, and validation. Checkpoint and recovery must account for partially completed operations for both protection schemes.
+	LU-20797 (merged): stable I/O scope.
 
-Checkpoint and resume
+	LU-20613 / LU-20730: LFU Object Streams and the ZFS device scan.
 
-On a checkpoint request, the program would stop dispatching new work and let active operations reach safe stopping points. It would then save the configuration, pending work, and migration progress to a JSON file and exit.
+lfs drain
 
-A later invocation would load the checkpoint, validate file identities and migration state against the current filesystem, and continue unfinished work. The checkpoint must account for input paths that have not yet been processed, so resumption does not depend on the original input producer still running.
+lfs drain --ost OST_LIST MOUNT
 
-Implementation
+	Checks that the other OSTs have room, and closes the OSTs to new objects (no_create).
 
-The existing C helper provides the per-file migration logic using the native Lustre API. Development would focus on:
+	Moves the objects with a pool of worker threads, to OSTs that the MDS chooses.
 
-	Moving the migration-related scheduler functionality from Python into C.
+	--to-ost N puts all objects on one OST, for a 1:1 replacement.
 
-	Replacing process-wide mutable state with per-job contexts.
+	A busy or changing file is retried later (-retry-delay, max-retries). After that it is moved under a group lock, unless -no-block is given.
 
-	Removing working-directory changes.
+	-bandwidth, io-size and -io-threads control the load.
 
-	Reviewing the thread-safety of the Lustre API calls and their dependencies.
+	-json writes one result per file. -stats prints the progress in YAML.
 
-	Implementing checkpoint storage and recovery.
+	A first SIGINT, SIGTERM or SIGHUP lets the files in progress finish; a second stops them too. An object is moved by one swap or not at all.
 
-Validation
+	-deactivate and remove take the OSTs out of service when they are empty: deactivate on the MDSs, lctl del_ost on the MGS. status, reactivate and -dry-run are also available.
 
-Testing would cover concurrent migrations, file changes during migration, transient failures, and checkpoint recovery. Performance comparisons would include parallel `lfs migrate` runs under equivalent conditions, building on the benchmarks presented at the conference.
+	Objects that were never written and name no file make the drain stop, with a hint to run layout LFSCK.
 
-Integration question
+lfs rebalance
 
-Would the preferred upstream direction be a separate utility distributed with the Lustre client packages, or integration into the existing `lfs` tools?
+lfs rebalance [--pool POOL] MOUNT
 
---- Comment (JIRAUSER18021, Thu, 8 Oct 2026 22:39:24 +0000) ---
-I believe the utilities mentioned as a reference are in https://github.com/jguzdv/parallel-tools repository. Please add it to the ticket description
+	Levels the used space of the OSTs, or the free inodes with --inodes.
 
---- Comment (gerrit, Wed, 4 Nov 2026 23:35:42 +0000) ---
-"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70470
+	OSTs that are fuller than the target by more than --tolerance are the sources. A sample of their objects is moved until they are within the tolerance.
 
-Subject: LU-20908 utils: add llapi_ost_object_migrate()
+	-threshold sets a target use. -find selects objects by size, uid, gid or projid.
+
+	Busy files are skipped, never moved under a group lock.
+
+	-dry-run, bandwidth, threads, json and -stats work as for lfs drain.
+
+Requirements
+
+	The MDS must have the single-object swap at close (71039). Clients and MDS must be updated together: interoperability between development builds is not supported.
+
+	Encrypted files are refused.
+
+Not done compared with the first proposal
+
+	No checkpoint file. It is not needed: a drain keeps no state of its own, and when it is run again it reads the OSTs again and moves what is left. A stopped drain leaves the OSTs closed to new objects; --reactivate returns them to service.
+
+	No change of the worker count at run time.
+
+	Erasure-coded files: the placement rules respect parity, but there is no reconstruction of data or parity fragments.
+
+--- Comment (gerrit, Sat, 5 Dec 2026 22:03:17 +0000) ---
+"Sergey N " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72145
+
+Subject: LU-20908 mdc: never swap whole layouts at close on old MDTs
 
 Project: fs/lustre-release
 
@@ -101,12 +122,25 @@ Branch: master
 
 Current Patch Set: 1
 
-Commit: 20c626358b03ae865e6972eadcfc3081f5bbb1af
+Commit: 793c9eab31a7807e0400626c2e6401798300c44f
 
---- Comment (gerrit, Wed, 4 Nov 2026 23:35:43 +0000) ---
-"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70471
+--- Comment (gerrit, Thu, 3 Dec 2026 19:56:47 +0000) ---
+"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/71039/
 
-Subject: LU-20908 utils: add lustre-migrate to empty OSTs
+Subject: LU-20908 llite: swap one object at lease close
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 
+
+Commit: b1f244b5db3bd55e3a9bc8b998599f47f8b5a584
+
+--- Comment (gerrit, Tue, 17 Nov 2026 15:30:44 +0000) ---
+"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71057
+
+Subject: LU-20908 lfs: add lfs rebalance to level OST free space
 
 Project: fs/lustre-release
 
@@ -114,7 +148,7 @@ Branch: master
 
 Current Patch Set: 1
 
-Commit: 90a6b1ad56c45c5bccf05ef8688d5038d0378e2e
+Commit: 9d1eead7b110fdad3465d12f596ea2e75adff77b
 
 --- Comment (gerrit, Tue, 17 Nov 2026 01:38:03 +0000) ---
 "Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71039
@@ -129,10 +163,10 @@ Current Patch Set: 1
 
 Commit: 035f16291b9fdd70c989ab502609d43546503331
 
---- Comment (gerrit, Tue, 17 Nov 2026 15:30:44 +0000) ---
-"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71057
+--- Comment (gerrit, Wed, 4 Nov 2026 23:35:43 +0000) ---
+"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70471
 
-Subject: LU-20908 lfs: add lfs rebalance to level OST free space
+Subject: LU-20908 utils: add lustre-migrate to empty OSTs
 
 Project: fs/lustre-release
 
@@ -140,4 +174,20 @@ Branch: master
 
 Current Patch Set: 1
 
-Commit: 9d1eead7b110fdad3465d12f596ea2e75adff77b
+Commit: 90a6b1ad56c45c5bccf05ef8688d5038d0378e2e
+
+--- Comment (gerrit, Wed, 4 Nov 2026 23:35:42 +0000) ---
+"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/70470
+
+Subject: LU-20908 utils: add llapi_ost_object_migrate()
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 20c626358b03ae865e6972eadcfc3081f5bbb1af
+
+--- Comment (JIRAUSER18021, Thu, 8 Oct 2026 22:39:24 +0000) ---
+I believe the utilities mentioned as a reference are in https://github.com/jguzdv/parallel-tools repository. Please add it to the ticket description

@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Cyril Bordage
 Reporter:   Etienne Aujames
 Created:    Fri, 3 Feb 2023 17:04:13 +0000
-Updated:    Wed, 26 Jul 2023 10:18:06 +0000
+Updated:    Mon, 7 Dec 2026 15:19:28 +0000
 Labels:     LNet, ko2iblnd, lnet, router
 Attachments: vmcore-dmesg_hide_router272a_20221209_152308_1.txt, vmcore-dmesg_hide_router272a_20221220_213634_1.txt
 
@@ -72,6 +72,38 @@ Here what I understood with the lnet/ko2iblnd sources:
 4. After that, the server is not able to send any messages to the router because peer_buffer_credits Can someone help me with this ?
 
 I am not used to debug LNet/ko2iblnd.
+
+--- Comment (cbordage, Mon, 7 Dec 2026 15:19:28 +0000) ---
+Finally, some progress here. AI helped me to identify and fix the bug! It was reproduced and the behavior was checked with drgn to confirm AI analysis.
+
+Next you will find AI analysis.
+
+The memory is held by closed o2iblnd connections that the router cannot free yet. A connection is only freed when the last message received on it has been processed, and the router keeps unprocessed messages from servers waiting for router credits.
+
+What leads to the OOM:
+
+	A compute node becomes slow but stays alive, so the router keeps it up and keeps queuing messages for it.
+
+	These messages hold the router credits (peer_buffer_credits) of the servers that sent them. Once a server has used all its router credits, its next messages wait on the router's queue for that peer (lp_rtrq) and are not processed. Each one still holds its receive buffer, and with it a reference on its o2iblnd connection.
+
+	The router stops returning credits to that server, so the server's sends time out. The server closes the connection and opens a new one, with fresh credits, and its next messages wait on the router in turn.
+
+	Each closed connection stays allocated on the router, QP and CQ included (about 3 MB each), until all its waiting messages are processed. With many servers reconnecting faster than the queue drains, the closed connections pile up until the router runs out of memory.
+
+Messages received on a closed connection can no longer be delivered as sent: an RDMA PUT or GET cannot fetch its data any more, and the sender has already failed it.
+
+--- Comment (gerrit, Mon, 7 Dec 2026 15:12:48 +0000) ---
+"Cyril Bordage " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72202
+
+Subject: LU-16530 lnet: drop routed msgs queued on a closed conn
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 500160cd8c54c33a73c2f226c348560292149921
 
 --- Comment (eaujames, Wed, 26 Jul 2023 10:18:06 +0000) ---
 Here some context for logs:

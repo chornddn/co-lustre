@@ -1,0 +1,74 @@
+Key:        LU-21483
+Summary:    LFU: device stream scans only inside each read
+Link:       https://jira.whamcloud.com/browse/LU-21483
+Type:       Improvement
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Hiroshi Nishida
+Created:    Tue, 8 Dec 2026 17:12:55 +0000
+Updated:    Tue, 8 Dec 2026 17:39:47 +0000
+Links:      Related: is related to  LU-20730; Related: is related to  LU-21455
+
+--- Description ---
+llapi_scan_open() with LFU_SOURCE_DEVICE scans inside llapi_scan_read(): lfu_dev_read() runs the backend's sb_scan_chunk() until the caller's buffer is full, then returns. Nothing scans while the consumer works on what it read, so the scan time and the consumer's time add up. This is what LU-21455 fixes for the namespace stream.
+
+A read that fills the buffer part way through a scan unit also costs a restart: the next read seeks to the block group that holds its cursor and walks the group's inode table again up to that point. With small reads this dominates.
+
+Measured on a one-node VM (4 vCPU), an unmounted ldiskfs MDT image with 249,706 objects, page cache warm, median of 3 runs. Same library build in every arm.
+
+Restart cost, no work per object:
+
+slots per read
+reads
+time
+
+1
+1315
+2.27 s
+
+8
+165
+0.41 s
+
+64
+21
+0.20 s
+
+Skipping inodes below the cursor in the backend recovers only a quarter of it (1 slot: 2.50 s to 1.87 s), because libext2fs walks the table again either way.
+
+Overlap, 64 slots per read, CPU work per object in the consumer. "Producer" is a reader thread in front of the consumer, with the current API, which is the most the library change can give:
+
+work per object
+current
+producer
+
+1 us
+0.49 s
+0.29 s
+
+2 us
+0.75 s
+0.54 s
+
+5 us
+1.47 s
+1.29 s
+
+lfs find --device on the same image: 0.70 s when it prints every object, 0.29 s when nothing matches, 0.25 s for the scan alone. Most of a printing run is lfs find's own work, during which the scan waits.
+
+Proposed change, as in LU-21455: a thread of the stream's own runs sb_scan_chunk() and fills chunks from a pool bounded by the last read's max_slots. llapi_scan_read() copies them out. The scan keeps its place across reads, so the restart goes away. A read from any cursor but the stream's own stops the thread and starts it again at that cursor. The thread is the only user of the backend's worker context. lsop_filter then runs in that thread, not the caller's, so llapi_scan_open(3) has to say so, as it already does for a namespace walk. No interface changes.
+
+--- Comment (gerrit, Tue, 8 Dec 2026 17:39:47 +0000) ---
+"Hiroshi Nishida " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72302
+
+Subject: LU-21483 llapi: keep a device scan going between reads
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: dcc10f297f374bf41e24f121d44514f0ca93cbde

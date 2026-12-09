@@ -35,17 +35,87 @@ after drop_caches the zero files are still all zeros
                         <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
                     <statusCategory id="2" key="new" colorName="default" />
                                     <resolution id="-1">Unresolved</resolution>
-                                        <assignee username="wc-triage">WC Triage</assignee>
+                                        <assignee username="bobijam">Zhenyu Xu</assignee>
                                     <reporter username="hnishida">Hiroshi Nishida</reporter>
                         <labels>
                             <label>FLR</label>
                     </labels>
                 <created>Sun, 29 Nov 2026 21:40:43 +0000</created>
-                <updated>Sun, 29 Nov 2026 21:40:49 +0000</updated>
+                <updated>Tue, 8 Dec 2026 06:12:07 +0000</updated>
                                                                                 <due />
                             <votes>0</votes>
-                                    <watches>1</watches>
-                                                                                <issuelinks>
+                                    <watches>3</watches>
+                                                                            <comments>
+                            <comment id="508380" author="gerrit" created="Tue, 8 Dec 2026 06:09:13 +0000">&lt;p&gt;"Zhenyu Xu &amp;lt;bobijam@whamcloud.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/72265" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/72265&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21362" title="FLR: mirror delete right after a buffered write leaves the file as zeros" class="issue-link" data-issue-key="LU-21362"&gt;LU-21362&lt;/a&gt; utils: flush before splitting a mirror&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: c8fca028f30b1a0d22280c99ddd27423aa3ee50e&lt;/p&gt;</comment>
+                            <comment id="508379" author="bobijam" created="Tue, 8 Dec 2026 06:01:30 +0000">&lt;h3&gt;&lt;a name="Rootcause"&gt;&lt;/a&gt;Root cause&lt;/h3&gt;
+
+&lt;p&gt;Deleting or splitting a mirror changes the file's layout version, and the&lt;br/&gt;
+MDS pushes the new version to the OST objects of the &lt;b&gt;surviving&lt;/b&gt; mirror.&lt;br/&gt;
+After mdd_xattr_split() succeeds, mdd_object_pfid_replace() rewrites&lt;br/&gt;
+filter_fid on those objects, and lod_obj_stripe_replace_parent_fid_cb()&lt;br/&gt;
+sets ff_layout_version = lo-&amp;gt;ldo_layout_gen.&lt;/p&gt;
+
+&lt;p&gt;A buffered write that was never synced still has its pages dirty in the&lt;br/&gt;
+client page cache.  Every OSC extent was stamped with the layout version&lt;br/&gt;
+at the time its page was dirtied (ext-&amp;gt;oe_layout_version in osc_cache.c,&lt;br/&gt;
+sent with the BRW in osc_request.c).  The split does not flush those&lt;br/&gt;
+pages, so their writeback still carries the old version and&lt;br/&gt;
+ofd_verify_layout_version() refuses it with -ESTALE.  The client then&lt;br/&gt;
+drops the pages, and nothing is logged: vvp_vmpage_error() only warned&lt;br/&gt;
+for -EIO/-EINTR/-ESHUTDOWN, and vvp_prune() only had a CDEBUG for the&lt;br/&gt;
+failed writeback.&lt;/p&gt;
+
+&lt;p&gt;That explains the reported conditions: sync/fdatasync gets the pages out&lt;br/&gt;
+before the layout changes; O_DIRECT and mmap leave no dirty pages; a&lt;br/&gt;
+16MiB file, or a sleep before the delete, lets the periodic writeback&lt;br/&gt;
+win; and a delete from another client loses the writer's data because&lt;br/&gt;
+the writer's dirty pages are dropped when its layout lock is cancelled.&lt;/p&gt;
+
+&lt;p&gt;Log from an unpatched 2.17.63 (debug=+inode +layout), one file, 2MiB&lt;br/&gt;
+buffered write, then "lfs mirror delete --mirror-id 2":&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;ofd_object_ff_update:      [0x240000400:0xf:0x0] layout version 0x0 -&amp;gt; 0x3
+osp_xattr_set:             [0x240000400:0xf:0x0] set xattr 'trusted.fid' size 52
+ofd_verify_layout_version: 0x4/0x0 -&amp;gt; 0x3, rc: -116
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;The first write stamped the object with version 3, the split pushed&lt;br/&gt;
+version 4, and the dirty-page writeback was then refused.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Fix"&gt;&lt;/a&gt;Fix&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;lfs: flush the cached pages of all clients under the write lease&lt;br/&gt;
+  before the split (llapi_file_flush() in mirror_split()), as mirror&lt;br/&gt;
+  extend, migrate and resync already do.&lt;/li&gt;
+	&lt;li&gt;llite: report a dirty page that is dropped because its write failed&lt;br/&gt;
+  (add -ESTALE to vvp_vmpage_error(), and warn from vvp_prune() when the&lt;br/&gt;
+  writeback fails), so that a loss of this kind is no longer silent.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Resultswiththepatch"&gt;&lt;/a&gt;Results with the patch&lt;/h3&gt;
+
+&lt;p&gt;New sanity-flr test_214: 2MiB buffered write to a two-mirror file, then&lt;br/&gt;
+mirror delete or split -d, drop_caches, cmp, 10 iterations.&lt;/p&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;without the fix: the test fails, 5-6 of 10 files read back as zeros&lt;/li&gt;
+	&lt;li&gt;with the fix: the test passes, 0 of 20 files lost&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;Verified on 2.17.63 (1 MDT, 2 OSTs, ldiskfs) and on 2.16.0-ddn66 and&lt;br/&gt;
+2.14.0-ddn267 clients, where the same failure was reproduced first.&lt;/p&gt;</comment>
+                    </comments>
+                <issuelinks>
                             <issuelinktype id="10011">
                     <name>Related</name>
                                             <outwardlinks description="is related to ">

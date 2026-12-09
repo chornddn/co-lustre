@@ -5,10 +5,10 @@ Type:       Bug
 Priority:   Medium
 Status:     Open
 Resolution: Unresolved
-Assignee:   WC Triage
+Assignee:   Zhenyu Xu
 Reporter:   Hiroshi Nishida
 Created:    Sun, 29 Nov 2026 21:40:43 +0000
-Updated:    Sun, 29 Nov 2026 21:40:49 +0000
+Updated:    Tue, 8 Dec 2026 06:12:07 +0000
 Labels:     FLR
 Links:      Related: is related to  LU-21152
 
@@ -35,3 +35,97 @@ It also happened with 2.17.60_127 modules and 2.17.60_134 lfs (10 of 10). lfs mi
 It looks like the dirty pages of the write are dropped, not flushed, when the layout changes at the split (LL_LEASE_LAYOUT_SPLIT on lease release). The delete does not fail or warn.
 
 On this MDS, lfs mirror delete first gets -EINVAL for the file itself as the victim (LU-21152) and then splits into a volatile file. I have not checked whether the volatile path matters.
+
+--- Comment (gerrit, Tue, 8 Dec 2026 06:09:13 +0000) ---
+"Zhenyu Xu " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72265
+
+Subject: LU-21362 utils: flush before splitting a mirror
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: c8fca028f30b1a0d22280c99ddd27423aa3ee50e
+
+--- Comment (bobijam, Tue, 8 Dec 2026 06:01:30 +0000) ---
+Root cause
+
+Deleting or splitting a mirror changes the file's layout version, and the
+
+MDS pushes the new version to the OST objects of the surviving mirror.
+
+After mdd_xattr_split() succeeds, mdd_object_pfid_replace() rewrites
+
+filter_fid on those objects, and lod_obj_stripe_replace_parent_fid_cb()
+
+sets ff_layout_version = lo->ldo_layout_gen.
+
+A buffered write that was never synced still has its pages dirty in the
+
+client page cache.  Every OSC extent was stamped with the layout version
+
+at the time its page was dirtied (ext->oe_layout_version in osc_cache.c,
+
+sent with the BRW in osc_request.c).  The split does not flush those
+
+pages, so their writeback still carries the old version and
+
+ofd_verify_layout_version() refuses it with -ESTALE.  The client then
+
+drops the pages, and nothing is logged: vvp_vmpage_error() only warned
+
+for -EIO/-EINTR/-ESHUTDOWN, and vvp_prune() only had a CDEBUG for the
+
+failed writeback.
+
+That explains the reported conditions: sync/fdatasync gets the pages out
+
+before the layout changes; O_DIRECT and mmap leave no dirty pages; a
+
+16MiB file, or a sleep before the delete, lets the periodic writeback
+
+win; and a delete from another client loses the writer's data because
+
+the writer's dirty pages are dropped when its layout lock is cancelled.
+
+Log from an unpatched 2.17.63 (debug=+inode +layout), one file, 2MiB
+
+buffered write, then "lfs mirror delete --mirror-id 2":
+
+ofd_object_ff_update:      [0x240000400:0xf:0x0] layout version 0x0 -> 0x3
+osp_xattr_set:             [0x240000400:0xf:0x0] set xattr 'trusted.fid' size 52
+ofd_verify_layout_version: 0x4/0x0 -> 0x3, rc: -116
+
+The first write stamped the object with version 3, the split pushed
+
+version 4, and the dirty-page writeback was then refused.
+
+Fix
+
+	lfs: flush the cached pages of all clients under the write lease
+
+  before the split (llapi_file_flush() in mirror_split()), as mirror
+
+  extend, migrate and resync already do.
+
+	llite: report a dirty page that is dropped because its write failed
+
+  (add -ESTALE to vvp_vmpage_error(), and warn from vvp_prune() when the
+
+  writeback fails), so that a loss of this kind is no longer silent.
+
+Results with the patch
+
+New sanity-flr test_214: 2MiB buffered write to a two-mirror file, then
+
+mirror delete or split -d, drop_caches, cmp, 10 iterations.
+
+	without the fix: the test fails, 5-6 of 10 files read back as zeros
+
+	with the fix: the test passes, 0 of 20 files lost
+
+Verified on 2.17.63 (1 MDT, 2 OSTs, ldiskfs) and on 2.16.0-ddn66 and
+
+2.14.0-ddn267 clients, where the same failure was reproduced first.

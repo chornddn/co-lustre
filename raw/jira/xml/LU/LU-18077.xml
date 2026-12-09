@@ -24,12 +24,59 @@
                         <labels>
                     </labels>
                 <created>Tue, 30 Jul 2024 00:08:13 +0000</created>
-                <updated>Sat, 14 Nov 2026 05:55:02 +0000</updated>
+                <updated>Thu, 3 Dec 2026 17:54:21 +0000</updated>
                                             <version>Lustre 2.16.0</version>
+                    <version>Lustre 2.18.0</version>
                                                         <due />
                             <votes>0</votes>
-                                    <watches>11</watches>
+                                    <watches>13</watches>
                                                                             <comments>
+                            <comment id="507721" author="gerrit" created="Thu, 3 Dec 2026 17:54:21 +0000">&lt;p&gt;"Jian Yu &amp;lt;yujian@nvidia.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/72038" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/72038&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-18077" title="Do not resend cancel requests over replay boundary" class="issue-link" data-issue-key="LU-18077"&gt;LU-18077&lt;/a&gt; ldlm: drop cancel RPCs across lock replay&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 0a50ee62f3f92201431ba23fa9131c9f460da1fa&lt;/p&gt;</comment>
+                            <comment id="507673" author="yujian" created="Thu, 3 Dec 2026 00:55:18 +0000">&lt;p&gt;Hi &lt;a href="https://jira.whamcloud.com/secure/ViewProfile.jspa?name=ys" class="user-hover" rel="ys"&gt;ys&lt;/a&gt;,&lt;/p&gt;
+
+&lt;p&gt;&lt;b&gt;Here is an analysis from Claude:&lt;/b&gt;&lt;/p&gt;
+
+&lt;p&gt;You are right: after a replay, none of these cancel RPCs are useful. The server does not know those locks. The client cancelled them locally, so &lt;tt&gt;ldlm_chain_lock_for_replay()&lt;/tt&gt; skipped them, because they are unlinked or &lt;tt&gt;BL_DONE&lt;/tt&gt;. The problem is that nothing stops these RPCs, and on current master they are still sent:&lt;/p&gt;
+&lt;ul class="alternate" type="square"&gt;
+	&lt;li&gt;In flight at disconnect (&lt;tt&gt;imp_sending_list&lt;/tt&gt;): &lt;tt&gt;ptlrpc_resend()&lt;/tt&gt; resends them in &lt;tt&gt;LUSTRE_IMP_RECOVER&lt;/tt&gt;, after the lock replay. Cancel RPCs from &lt;tt&gt;ldlm_cli_cancel_req()&lt;/tt&gt; do not have &lt;tt&gt;rq_no_resend&lt;/tt&gt;. Only the OSP cross-MDT cancels have &lt;tt&gt;rq_allow_replay&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;Created while disconnected or in recovery (&lt;tt&gt;imp_delayed_list&lt;/tt&gt;): &lt;tt&gt;ptlrpc_wake_delayed()&lt;/tt&gt; sends them when the import becomes FULL. &lt;tt&gt;ptlrpc_import_delay_req()&lt;/tt&gt; does not drop them, because a replay does not change &lt;tt&gt;imp_generation&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;So the server gets every one of them, and the handle lookup in &lt;tt&gt;ldlm_request_cancel()&lt;/tt&gt; fails for each. With many cached locks this overloads the canceld threads, as in &lt;a href="https://jira.whamcloud.com/browse/LU-18072" title="Lock cancel resending overwhelms ldlm canceld thread" class="issue-link" data-issue-key="LU-18072"&gt;&lt;del&gt;LU-18072&lt;/del&gt;&lt;/a&gt;.&lt;/p&gt;
+
+&lt;p&gt;We cannot simply mark cancels &lt;tt&gt;rq_no_resend&lt;/tt&gt;, or drop them all on reconnect, because the server does not always lose the locks:&lt;/p&gt;
+&lt;ul class="alternate" type="square"&gt;
+	&lt;li&gt;Reconnect without replay: the server did not restart, so the connect reply has no &lt;tt&gt;MSG_CONNECT_RECOVERING&lt;/tt&gt;. The import goes straight to &lt;tt&gt;LUSTRE_IMP_RECOVER&lt;/tt&gt;, and the same requests are resent. The server export still holds the locks, and the resent cancel is the only thing that releases them.&lt;/li&gt;
+	&lt;li&gt;Reconnect during the same recovery: if the import disconnects in &lt;tt&gt;REPLAY_LOCKS&lt;/tt&gt; and reconnects to the same recovering server, it runs the lock replay again. The server keeps the locks it already got in the first pass. A cancel created after the first pass is for a lock the server still has.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;If we drop the cancel in these cases, the lock stays granted on the server until a conflicting request sends a blocking AST.&lt;/p&gt;
+
+&lt;p&gt;From the request's point of view, all these cases look the same. &lt;tt&gt;imp_generation&lt;/tt&gt; does not change in any of them, and &lt;tt&gt;imp_conn_cnt&lt;/tt&gt; increases on every reconnect. So we need a marker that changes only when the server lost the locks of the import.&lt;/p&gt;
+
+&lt;p&gt;&lt;b&gt;Proposed fix:&lt;/b&gt;&lt;br/&gt;
+Add &lt;tt&gt;imp_lock_replay_gen&lt;/tt&gt; to &lt;tt&gt;struct obd_import&lt;/tt&gt;. &lt;tt&gt;ptlrpc_connect_interpret()&lt;/tt&gt; increases it under &lt;tt&gt;imp_lock&lt;/tt&gt; only when the server lost our locks:&lt;/p&gt;
+
+&lt;p&gt;a new server instance in recovery: &lt;tt&gt;MSG_CONNECT_RECOVERING&lt;/tt&gt; without &lt;tt&gt;MSG_CONNECT_RECONNECT&lt;/tt&gt;;&lt;br/&gt;
+a new server handle during recovery: &lt;tt&gt;MSG_CONNECT_RECONNECT&lt;/tt&gt; with a changed handle and &lt;tt&gt;MSG_CONNECT_RECOVERING&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;A reconnect to the same recovering server (&lt;tt&gt;-EALREADY&lt;/tt&gt; on the server, same handle) does not change it.&lt;br/&gt;
+&lt;tt&gt;ldlm_cli_cancel_list()&lt;/tt&gt; reads the counter once, after all its locks are cancelled locally. It stamps every cancel RPC it sends with that value and sets &lt;tt&gt;rq_no_resend_replay&lt;/tt&gt;. If the list needs several RPCs, a replay between them drops the later ones too. Requests with &lt;tt&gt;rq_allow_replay&lt;/tt&gt; are not stamped.&lt;/p&gt;
+
+&lt;p&gt;&lt;tt&gt;ptlrpc_import_delay_req()&lt;/tt&gt; fails a stamped request with &lt;tt&gt;-ESTALE&lt;/tt&gt; once the import's counter has moved. This one check covers new sends, the delayed list, and the requests that &lt;tt&gt;ptlrpc_resend()&lt;/tt&gt; resends, without walking any list. &lt;tt&gt;ldlm_cli_cancel_req()&lt;/tt&gt; treats &lt;tt&gt;-ESTALE&lt;/tt&gt; like &lt;tt&gt;LUSTRE_ESTALE&lt;/tt&gt;, so it is not an error.&lt;/p&gt;
+
+&lt;p&gt;&lt;b&gt;Why this is safe:&lt;/b&gt; the counter is increased before the import enters &lt;tt&gt;LUSTRE_IMP_REPLAY&lt;/tt&gt;, so before the lock replay walks the namespace and takes the resource locks. A lock is cancelled locally under its resource lock before its cancel RPC reads the counter. So a request with an old value always belongs to a lock that was not replayed, and dropping it cannot leave a lock on the server. If the increase races with a cancel, the request gets the new value and is sent, which costs only one useless RPC. Reconnects where the server kept the locks never change the counter, so their cancels are resent as they are today. There is no wire protocol change.&lt;/p&gt;
+
+&lt;p&gt;&lt;b&gt;Test:&lt;/b&gt; new replay-single test_139. It gets unused MDC locks, stops MDT0000, and clears the MDC LRU while the MDT is down. Then it restarts the MDT, waits for recovery, and checks in the mdc stats that the client sent no &lt;tt&gt;ldlm_cancel&lt;/tt&gt; RPC after recovery. It fails without the fix ("1 cancel RPCs resent after lock replay") and passes with it.&lt;/p&gt;
+
+&lt;p&gt;Could you please review the approach above to see if there are any issues? If it looks good, I can push the Claude-generated patch to Gerrit.&lt;/p&gt;</comment>
                             <comment id="503841" author="ys" created="Mon, 19 Oct 2026 17:20:25 +0000">&lt;p&gt;Hi Oleg,&lt;/p&gt;
 
 &lt;p&gt;After replay, I think none of the cancel requests should be sent, since the locks they refer to are either unused (ELC) or already canceled locally. So I don't quite understand why we still need a generation/flag to filter them — could you clarify which path would make them still necessary?&lt;/p&gt;</comment>

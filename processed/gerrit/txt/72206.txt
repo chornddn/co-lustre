@@ -1,0 +1,123 @@
+Change:     72206
+Subject:    LU-21244 ldlm: add a server-side write quiesce
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72206
+Change-Id:  I6bfd6809ffbd18e635186acd75d75e54daf35224
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      John Grasso
+Created:    2026-12-07 15:24:20.000000000
+Updated:    2026-12-08 14:19:40.000000000
+Patch Set:  1
+Insertions: +1235
+Deletions:  -6
+Comments:   9 (0 unresolved)
+Topic:      write-quiesce
+Hashtags:   pw_shepherd
+
+--- Labels ---
+  Code-Review: (no votes)
+  Verified: Maloo: +1; jenkins: +1
+
+--- Reviewers ---
+  CC: Gerrit AI review for Lustre
+
+--- Commit Message ---
+LU-21244 ldlm: add a server-side write quiesce
+
+An administrator sometimes needs every client to stop caching writes
+for a target, and to know when no client holds dirty data for it,
+without unmounting or evicting the clients. Setting
+osc.*.max_dirty_mb=0 on the clients, also with set_param -P, stops new
+caching but does not flush what is already dirty and gives no
+per-target readout, and eviction discards whatever a client has
+cached.
+
+The write barrier (lctl barrier_freeze) does not cover this: it
+freezes metadata updates on the MDTs for a snapshot, while this is
+about OST and DoM data that clients cache, per target, with a readout
+of when no client holds any.
+
+The lock protocol already provides this: a client caches writes only
+under a write lock, and writes its dirty pages back before it cancels
+one. Add a write quiesce per server namespace:
+
+ldlm.namespaces.<target>.write_quiesce (sysfs, rw, seconds)
+  N > 0 starts a quiesce, or resets a running one, to end N seconds
+  from now (at most 14400); 0 ends it, and it ends by itself.
+  While it is in effect, new write lock enqueues from clients (extent
+  PW, EX and GROUP, and IBITS locks with the DOM bit) are refused with
+  -EINPROGRESS. The client resends, so write() waits instead of
+  failing. Replays, intents other than IBITS, reads, server-to-server
+  exports and clients without OBD_CONNECT_EINPROGRESS are not
+  refused. Each write of N > 0 also queues a pass, on
+  system_long_wq, that sends a blocking AST for every write lock
+  client exports hold.
+
+ldlm.namespaces.<target>.write_quiesce_stats (debugfs, YAML)
+  seconds left, enqueues refused, client exports, the write locks and
+  GROUP locks client exports hold, and up to 64 exports holding them.
+  Write locks are counted per export as they are hashed, so reading
+  it walks the exports, not their locks.
+
+The pass sends its ASTs through one flow-controlled request set, so
+a client that does not answer does not hold up the others, see
+ldlm_quiesce_produce(). GROUP locks are counted but cannot be called
+back.
+
+No barrier is added to the enqueue path. The enqueue checks the
+quiesce, then counts and hashes its lock, inside one RCU read-side
+section, and the pass waits for a grace period after the quiesce is
+set before it walks exp_lock_hash: either the enqueue sees the quiesce
+or the pass finds its lock. See ldlm_handle_enqueue(). A write lock
+the quiesce lets through (a replay, a client without
+OBD_CONNECT_EINPROGRESS) queues one more pass, a second later, so it
+is called back too. A pass that cannot finish is queued again.
+
+The tunable is a single value in sysfs; the stats are several lines,
+so they are in debugfs, as ldlm.namespaces.*.pool.state is.
+
+Test-Parameters: testlist=sanityn env=ONLY=127,ONLY_REPEAT=10
+Test-Parameters: testlist=sanity-dom,recovery-small,replay-single
+Signed-off-by: John Grasso <johgras@amazon.com>
+Assisted-by: ClaudeCode:claude-opus-5-5
+Change-Id: I6bfd6809ffbd18e635186acd75d75e54daf35224
+
+--- Review History ---
+
+--- Message (John Grasso, 2026-12-07 15:24:20.000000000) ---
+Uploaded patch set 1.
+
+--- Message (wc-checkpatch, 2026-12-07 15:25:23.000000000) ---
+Patch Set 1:
+
+Looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-07 15:31:39.000000000) ---
+Patch Set 1:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-07 16:08:25.000000000) ---
+Patch Set 1: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/138931/ : SUCCESS
+
+--- Message (patrick bot, 2026-12-08 05:37:29.000000000) ---
+Hashtag added: pw_shepherd
+
+--- Message (Gerrit AI review for Lustre, 2026-12-08 05:48:13.000000000) ---
+Patch Set 1:
+
+(4 comments)
+
+AI code review results below, please doublecheck
+
+Some concerns, see inline. The two (defect) items are fixed later in this relation chain, by 72207 (0be1ec7d26b6 "LU-21244 mdt: apply write quiesce to Data-on-MDT locks") and 72208 (5f443f19102b "LU-21244 ldlm: hold off callback evictions during write quiesce"). Until they land, this patch on its own does not deliver what its commit message and man pages promise for DoM files and for evictions. Should the three changes land together, or should this patch tone down those claims? The rest are optional minors.
+
+--- Message (John Grasso, 2026-12-08 14:19:40.000000000) ---
+Patch Set 1:
+
+(5 comments)
