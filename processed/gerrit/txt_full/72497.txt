@@ -1,0 +1,79 @@
+Change:     72497
+Subject:    LU-21524 osd-zfs: do not read a dir cursor after destroy
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72497
+Change-Id:  I11178a15adc656379891013b5c2d8f1c3d7b9b3a
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      Kaitlin Hoang
+Created:    2026-12-10 18:43:39.000000000
+Updated:    2026-12-10 18:54:31.000000000
+Patch Set:  1
+Insertions: +107
+Deletions:  -11
+Comments:   0 (0 unresolved)
+
+--- Labels ---
+  Code-Review: (no votes)
+  Patch-Lock: (no votes)
+  Verified: (no votes)
+
+--- Commit Message ---
+LU-21524 osd-zfs: do not read a dir cursor after destroy
+
+LFSCK iterates directories without a lock that would stop them from
+being removed.  osd_destroy() frees a removed directory under
+down_write(oo_guard), and dbuf_free_range() zeroes its cached blocks,
+including the ZAP header and leaf the LFSCK cursor still holds.  The
+next zap_cursor_retrieve() read the zeroed blocks.  With ZFS 2.4.0 it
+dropped the zeroed leaf, found the zeroed ZAP header and returned
+-EIO, and LFSCK failed:
+
+  lfsck_master_dir_engine()) ... fail to locate next ...: rc = -5
+
+With ZFS 2.1.7 it kept the zeroed leaf, and zap_leaf_lookup_closest()
+looped forever on its chunk chain, followed by RCU stalls and a hung
+MDS:
+
+  zap_leaf_lookup_closest <- zap_cursor_retrieve
+   <- osd_index_retrieve_skip_dots <- osd_dir_it_next
+   <- lfsck_master_dir_engine
+
+Client readdir does not hit this, since rmdir revokes its DLM lock
+first, and osd-ldiskfs frees the blocks only at the final iput.
+
+Read the ZAP cursor in osd_dir_it_* under down_read(oo_guard), and
+return -ENOENT if the directory was destroyed, as osd_dir_lookup()
+already does.  osd_dir_it_rec() drops oo_guard before it can start a
+transaction, since osd_destroy() takes it inside one.  LFSCK takes a
+destroyed directory as done, not as a failure.
+
+The guard costs every directory iteration.  Reading a 1M-entry
+directory with "ls -f" took +2.7% wall time with one reader and +3.0%
+with 8 readers, with no change in MDS CPU time.  Guarding only the
+LFSCK iterators would need a new internal dirent attribute.  Taking
+the directory lock in LFSCK would deadlock with a repair transaction
+in osd_dir_it_rec().
+
+Add sanity-lfsck test_2k, which removes a directory after LFSCK,
+slowed down with OBD_FAIL_LFSCK_DELAY2, has read its first entry.
+
+Fixes: 2acb75c36511 ("LU-2449 osd: osd-zfs to handle ./.. properly")
+Signed-off-by: Kaitlin Hoang <kthoang@amazon.com>
+Assisted-by: Claude:claude-opus-5-5
+Change-Id: I11178a15adc656379891013b5c2d8f1c3d7b9b3a
+
+--- Review History ---
+
+--- Message (Kaitlin Hoang, 2026-12-10 18:43:39.000000000) ---
+Uploaded patch set 1.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-10 18:47:14.000000000) ---
+Patch Set 1:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-10 18:54:31.000000000) ---
+Patch Set 1:
+
+Looks good to me.

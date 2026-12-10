@@ -1,0 +1,84 @@
+Key:        LU-21532
+Summary:    target: async last_rcvd updates in tgt_client_data_update() cause eviction or delayed recovery on crash
+Link:       https://jira.whamcloud.com/browse/LU-21532
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Jinshan Xiong
+Created:    Thu, 10 Dec 2026 19:18:45 +0000
+Updated:    Thu, 10 Dec 2026 19:18:45 +0000
+Links:      Related: is related to  LU-14708; Related: is related to  LU-15588
+
+--- Description ---
+Problem
+
+Both client slot creation (tgt_client_new()) and deletion (tgt_client_del()) update last_rcvd asynchronously through tgt_client_data_update(). Instead of forcing a synchronous commit, tgt_client_data_update() sets exp->exp_need_sync = 1 and relies on a later modifying transaction on the same export to flush last_rcvd.
+
+Two paths violate that assumption because no modifying transaction runs before client- or recovery-visible state changes. If the server crashes before the backend commits naturally:
+
+	Connect + LDLM_ENQUEUE: a newly connected client (including an OSC waking from LUSTRE_IMP_IDLE) is missing from last_rcvd on reboot and gets evicted, dropping newly granted locks and any data cached or dirtied under them.
+
+	Disconnect: a disconnected client's stale UUID remains in last_rcvd on reboot, so recovery waits out the full recovery timeout for a client that will not reconnect (and rejects new connects with -EBUSY in the meantime).
+
+Note: LU-14708 originally proposed making last_rcvd updates synchronous (https://review.whamcloud.com/43834 patchset 1), but landed as the client-side imp_no_cached_data workaround (commit 71f8e5d6506f) for 2.16, leaving both gaps below open on master.
+
+Shared Root Cause (v2_17_63 / b6ff3440db)
+
+tgt_client_data_update() (lustre/target/tgt_lastrcvd.c:604-670) writes ted->ted_lcd inside dt_trans_start_local() (line 635) and only sets th->th_sync = 1 if tgt_new_client_cb_add() fails (lines 647-655). Normally it leaves the write async, attaches tgt_cb_new_client() (lines 553-574), and sets exp->exp_need_sync = 1.
+
+The only readers of exp->exp_need_sync are transaction paths: ofd_trans_create() (lustre/ofd/ofd_trans.c:60), lustre/target/out_handler.c:833, and tgt_last_commit_cb_add() (lustre/target/tgt_lastrcvd.c:1027, used by tgt_last_rcvd_update() at line 1547).
+
+Case 1: Client Eviction When LDLM_ENQUEUE Replies Before last_rcvd Commits
+
+	On initial mount, or when an OSC wakes from LUSTRE_IMP_IDLE (ptlrpc_disconnect_idle_interpret() zeroes imp->imp_remote_handle at lustre/ptlrpc/import.c:2328-2340; ptlrpc_reconnect_if_idle() at lustre/ptlrpc/client.c:1019-1044 reconnects with MSG_CONNECT_INITIAL via lustre/ptlrpc/import.c:993-994, 1088-1093), the target creates a fresh export and calls tgt_client_new() -> tgt_client_data_update() (lustre/ofd/ofd_obd.c:372-379, lustre/mdt/mdt_handler.c:8081, lustre/target/tgt_lastrcvd.c:1130).
+
+	On the connect reply, ptlrpc_connect_interpret() saves imp_remote_handle and sets IMPF_NO_CACHED_DATA (lustre/ptlrpc/import.c:1501-1505).
+
+	Modifying RPCs flush last_rcvd before replying via exp->exp_need_sync, so they are covered. However, tgt_enqueue() calls ldlm_handle_enqueue() without starting a transaction or checking exp->exp_need_sync (lustre/target/tgt_handler.c:1550-1564; e.g., ofd_intent_policy() at lustre/ofd/ofd_dlm.c:176-255 also starts no transaction).
+
+	On the LDLM_ENQUEUE reply, after_reply() unconditionally clears IMPF_NO_CACHED_DATA (lustre/ptlrpc/client.c:1780-1782) — even when no lock is actually retained (such as glimpse/AGL or an aborted enqueue).
+
+	If the server crashes before tgt_client_new()'s write commits (and any prior tgt_client_del() had already committed), tgt_clients_data_init() skips the zeroed slot (lustre/target/tgt_lastrcvd.c:1735-1739). The client receives -EBUSY during OBDF_RECOVERING (lustre/ldlm/ldlm_lib.c:1766-1806), then connects without MSG_CONNECT_RECONNECT or MSG_CONNECT_RECOVERING after recovery finishes. Because IMPF_NO_CACHED_DATA is clear, ptlrpc_connect_interpret() marks it LUSTRE_IMP_EVICTED (lustre/ptlrpc/import.c:1612-1620), invalidating locks and cached/dirty pages (e.g., IMP_EVENT_INVALIDATE at lustre/osc/osc_request.c:4172-4193).
+
+	Why LU-14708 does not prevent this: LU-14708 is client-side only. Once a lock is granted, the client cannot safely skip eviction without risking conflicting locks after recovery. Waking from LUSTRE_IMP_IDLE hits this readily because the first RPC after OST_CONNECT is typically LDLM_ENQUEUE.
+
+Case 2: Recovery Stalled When tgt_client_del() Has Not Committed
+
+This affects every non-failover disconnect path calling tgt_client_del(): clean unmount, eviction (exp_failed set), and idle disconnect (LUSTRE_IMP_IDLE).
+
+	tgt_disconnect() (lustre/target/tgt_handler.c:1216-1229) -> target_handle_disconnect() (lustre/ldlm/ldlm_lib.c:2030-2056) -> obd_disconnect() and server_disconnect_export() (lustre/ldlm/ldlm_lib.c:800-838) tear down the export and reply without syncing storage.
+
+	ofd_obd_disconnect() (lustre/ofd/ofd_obd.c:428-440) and mdt_export_cleanup() (lustre/mdt/mdt_handler.c:7946-7949) call tgt_client_del() (lustre/target/tgt_lastrcvd.c:1186-1265) at the end of export cleanup.
+
+	tgt_client_del() calls tgt_server_data_update(env, tgt, 0) (sync = 0, lines 1237 and 744), zeroes ted->ted_lcd->lcd_uuid (line 1252), and calls tgt_client_data_update(env, exp) (line 1255). exp->exp_need_sync is set to 1 as a side effect, but no further transactions run on the export to flush it; it stays 1 until natural commit triggers tgt_cb_new_client() (lustre/target/tgt_lastrcvd.c:566-571).
+
+	On restart after a crash in this window, tgt_clients_data_init() (lustre/target/tgt_lastrcvd.c:1735-1773) reloads the stale UUID, inflating obd_max_recoverable_clients from N live clients to N + 1.
+
+	target_recovery_init() (lustre/ldlm/ldlm_lib.c:3372-3389) launches the recovery thread, which blocks in target_recovery_overseer(lut, check_for_recovery_ready, exp_connect_healthy) before replay_request_or_update() or lock replay (lustre/ldlm/ldlm_lib.c:3182-3213).
+
+	After all N live clients reconnect, obd_connected_clients == obd_max_recoverable_clients (lustre/ldlm/ldlm_lib.c:1998-2000) is never met, so check_for_recovery_ready() (lustre/ldlm/ldlm_lib.c:2872-2879) keeps returning 0 and target_recovery_overseer() stays in wait_event_timeout() (lustre/ldlm/ldlm_lib.c:2723-2726).
+
+	Recovery advances only after target_recovery_expired() sets OBDF_RECOVERY_EXPIRED (lustre/ldlm/ldlm_lib.c:3360-3362) and class_disconnect_stale_exports() evicts the export with exp_in_recovery == 0 (lustre/ldlm/ldlm_lib.c:2472-2475, 2747-2766), bumping obd_stale_clients (lustre/obdclass/genops.c:1565-1566) and enabling OBDF_VERSION_RECOV.
+	
+		If N >= 1, obd_recovery_timer starts on the first non-lightweight connect (lustre/ldlm/ldlm_lib.c:1748-1749, 2313-2340) and waits for the full obd_recovery_timeout (seeded from the soft recovery timeout / IR factor at lustre/target/tgt_mount.c:2785-2804, extendable up to obd_recovery_time_hard at lustre/ldlm/ldlm_lib.c:2452-2468).
+
+		If N == 0, the timer is not armed at boot; the target logs "in recovery but waiting for the first client to connect" every 600s (lustre/ldlm/ldlm_lib.c:2657-2664) until a new client connects, starts the timer, and receives -EBUSY until obd_recovery_timeout expires (lustre/ldlm/ldlm_lib.c:1772-1806).
+
+	
+	
+
+	An import in LUSTRE_IMP_IDLE (ptlrpc_disconnect_and_idle_import(), lustre/ptlrpc/import.c:2369-2424) also stays absent unless local I/O wakes it. Imperative Recovery does not wake it: ptlrpc_recover_import() (lustre/ptlrpc/recover.c:317-335) calls ptlrpc_set_import_discon(), which only acts on LUSTRE_IMP_FULL (lustre/ptlrpc/import.c:178), leaving IMPF_FORCE_VERIFY set with -EALREADY, and ptlrpc_pinger_process_import() (lustre/ptlrpc/pinger.c:243-251) skips LUSTRE_IMP_IDLE.
+
+Expected Behavior
+
+	A client holding a newly granted LDLM lock after initial connect or wake from LUSTRE_IMP_IDLE is already durable in last_rcvd and can replay the lock instead of being evicted.
+
+	After a target finishes disconnecting a client (or within a bounded commit policy), a crash and restart does not block recovery waiting for that client.
+
+Possible Approaches / Notes
+
+	Connect / LDLM_ENQUEUE: when exp->exp_need_sync is set in tgt_enqueue(), wait for / force commit of tgt_client_new()'s last_rcvd transaction before replying with a granted lock. Separately, after_reply() (lustre/ptlrpc/client.c:1780-1782) can avoid clearing IMPF_NO_CACHED_DATA when an LDLM_ENQUEUE reply grants no lock (e.g., glimpse or aborted enqueue).
+
+	Disconnect: either pass a sync flag from tgt_client_del() to tgt_client_data_update() (weighing latency and commit load on staggered disconnects against the sync-storm note at lustre/target/tgt_lastrcvd.c:641-646), or trigger a coalesced/delayed commit to bound the window. If the delete stays async, keep the tgt_new_client_cb_add() export reference (class_export_cb_get(exp) at lustre/target/tgt_lastrcvd.c:586) so the lut_client_bitmap slot is not reused before the zeroing write commits.

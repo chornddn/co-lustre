@@ -1,0 +1,135 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21532] target: async last_rcvd updates in tgt_client_data_update() cause eviction or delayed recovery on crash</title>
+                <link>https://jira.whamcloud.com/browse/LU-21532</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Problem"&gt;&lt;/a&gt;Problem&lt;/h3&gt;
+
+&lt;p&gt;Both client slot creation (&lt;tt&gt;tgt_client_new()&lt;/tt&gt;) and deletion (&lt;tt&gt;tgt_client_del()&lt;/tt&gt;) update &lt;tt&gt;last_rcvd&lt;/tt&gt; asynchronously through &lt;tt&gt;tgt_client_data_update()&lt;/tt&gt;. Instead of forcing a synchronous commit, &lt;tt&gt;tgt_client_data_update()&lt;/tt&gt; sets &lt;tt&gt;exp-&amp;gt;exp_need_sync = 1&lt;/tt&gt; and relies on a later modifying transaction on the same export to flush &lt;tt&gt;last_rcvd&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;Two paths violate that assumption because no modifying transaction runs before client- or recovery-visible state changes. If the server crashes before the backend commits naturally:&lt;/p&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;&lt;b&gt;Connect + &lt;tt&gt;LDLM_ENQUEUE&lt;/tt&gt;:&lt;/b&gt; a newly connected client (including an OSC waking from &lt;tt&gt;LUSTRE_IMP_IDLE&lt;/tt&gt;) is missing from &lt;tt&gt;last_rcvd&lt;/tt&gt; on reboot and gets &lt;b&gt;evicted&lt;/b&gt;, dropping newly granted locks and any data cached or dirtied under them.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Disconnect:&lt;/b&gt; a disconnected client's stale UUID remains in &lt;tt&gt;last_rcvd&lt;/tt&gt; on reboot, so recovery &lt;b&gt;waits out the full recovery timeout&lt;/b&gt; for a client that will not reconnect (and rejects new connects with &lt;tt&gt;-EBUSY&lt;/tt&gt; in the meantime).&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;Note: &lt;a href="https://jira.whamcloud.com/browse/LU-14708" title="updates to last_rcvd on new client connect and disconnect should be synchronous" class="issue-link" data-issue-key="LU-14708"&gt;&lt;del&gt;LU-14708&lt;/del&gt;&lt;/a&gt; originally proposed making &lt;tt&gt;last_rcvd&lt;/tt&gt; updates synchronous (&lt;a href="https://review.whamcloud.com/43834" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/43834&lt;/a&gt; patchset 1), but landed as the client-side &lt;tt&gt;imp_no_cached_data&lt;/tt&gt; workaround (commit &lt;tt&gt;71f8e5d6506f&lt;/tt&gt;) for 2.16, leaving both gaps below open on &lt;tt&gt;master&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="SharedRootCause%28v21763%2Fb6ff3440db%29"&gt;&lt;/a&gt;Shared Root Cause (v2_17_63 / b6ff3440db)&lt;/h3&gt;
+
+&lt;p&gt;&lt;tt&gt;tgt_client_data_update()&lt;/tt&gt; (&lt;tt&gt;lustre/target/tgt_lastrcvd.c:604-670&lt;/tt&gt;) writes &lt;tt&gt;ted-&amp;gt;ted_lcd&lt;/tt&gt; inside &lt;tt&gt;dt_trans_start_local()&lt;/tt&gt; (line 635) and only sets &lt;tt&gt;th-&amp;gt;th_sync = 1&lt;/tt&gt; if &lt;tt&gt;tgt_new_client_cb_add()&lt;/tt&gt; fails (lines 647-655). Normally it leaves the write async, attaches &lt;tt&gt;tgt_cb_new_client()&lt;/tt&gt; (lines 553-574), and sets &lt;tt&gt;exp-&amp;gt;exp_need_sync = 1&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;The only readers of &lt;tt&gt;exp-&amp;gt;exp_need_sync&lt;/tt&gt; are transaction paths: &lt;tt&gt;ofd_trans_create()&lt;/tt&gt; (&lt;tt&gt;lustre/ofd/ofd_trans.c:60&lt;/tt&gt;), &lt;tt&gt;lustre/target/out_handler.c:833&lt;/tt&gt;, and &lt;tt&gt;tgt_last_commit_cb_add()&lt;/tt&gt; (&lt;tt&gt;lustre/target/tgt_lastrcvd.c:1027&lt;/tt&gt;, used by &lt;tt&gt;tgt_last_rcvd_update()&lt;/tt&gt; at line 1547).&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Case1%3AClientEvictionWhen%7B%7BLDLMENQUEUE%7D%7DRepliesBefore%7B%7Blastrcvd%7D%7DCommits"&gt;&lt;/a&gt;Case 1: Client Eviction When &lt;tt&gt;LDLM_ENQUEUE&lt;/tt&gt; Replies Before &lt;tt&gt;last_rcvd&lt;/tt&gt; Commits&lt;/h3&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;On initial mount, or when an OSC wakes from &lt;tt&gt;LUSTRE_IMP_IDLE&lt;/tt&gt; (&lt;tt&gt;ptlrpc_disconnect_idle_interpret()&lt;/tt&gt; zeroes &lt;tt&gt;imp-&amp;gt;imp_remote_handle&lt;/tt&gt; at &lt;tt&gt;lustre/ptlrpc/import.c:2328-2340&lt;/tt&gt;; &lt;tt&gt;ptlrpc_reconnect_if_idle()&lt;/tt&gt; at &lt;tt&gt;lustre/ptlrpc/client.c:1019-1044&lt;/tt&gt; reconnects with &lt;tt&gt;MSG_CONNECT_INITIAL&lt;/tt&gt; via &lt;tt&gt;lustre/ptlrpc/import.c:993-994, 1088-1093&lt;/tt&gt;), the target creates a fresh export and calls &lt;tt&gt;tgt_client_new()&lt;/tt&gt; -&amp;gt; &lt;tt&gt;tgt_client_data_update()&lt;/tt&gt; (&lt;tt&gt;lustre/ofd/ofd_obd.c:372-379&lt;/tt&gt;, &lt;tt&gt;lustre/mdt/mdt_handler.c:8081&lt;/tt&gt;, &lt;tt&gt;lustre/target/tgt_lastrcvd.c:1130&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;On the connect reply, &lt;tt&gt;ptlrpc_connect_interpret()&lt;/tt&gt; saves &lt;tt&gt;imp_remote_handle&lt;/tt&gt; and sets &lt;tt&gt;IMPF_NO_CACHED_DATA&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/import.c:1501-1505&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;Modifying RPCs flush &lt;tt&gt;last_rcvd&lt;/tt&gt; before replying via &lt;tt&gt;exp-&amp;gt;exp_need_sync&lt;/tt&gt;, so they are covered. However, &lt;tt&gt;tgt_enqueue()&lt;/tt&gt; calls &lt;tt&gt;ldlm_handle_enqueue()&lt;/tt&gt; without starting a transaction or checking &lt;tt&gt;exp-&amp;gt;exp_need_sync&lt;/tt&gt; (&lt;tt&gt;lustre/target/tgt_handler.c:1550-1564&lt;/tt&gt;; e.g., &lt;tt&gt;ofd_intent_policy()&lt;/tt&gt; at &lt;tt&gt;lustre/ofd/ofd_dlm.c:176-255&lt;/tt&gt; also starts no transaction).&lt;/li&gt;
+	&lt;li&gt;On the &lt;tt&gt;LDLM_ENQUEUE&lt;/tt&gt; reply, &lt;tt&gt;after_reply()&lt;/tt&gt; unconditionally clears &lt;tt&gt;IMPF_NO_CACHED_DATA&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/client.c:1780-1782&lt;/tt&gt;) — even when no lock is actually retained (such as glimpse/AGL or an aborted enqueue).&lt;/li&gt;
+	&lt;li&gt;If the server crashes before &lt;tt&gt;tgt_client_new()&lt;/tt&gt;'s write commits (and any prior &lt;tt&gt;tgt_client_del()&lt;/tt&gt; had already committed), &lt;tt&gt;tgt_clients_data_init()&lt;/tt&gt; skips the zeroed slot (&lt;tt&gt;lustre/target/tgt_lastrcvd.c:1735-1739&lt;/tt&gt;). The client receives &lt;tt&gt;-EBUSY&lt;/tt&gt; during &lt;tt&gt;OBDF_RECOVERING&lt;/tt&gt; (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:1766-1806&lt;/tt&gt;), then connects without &lt;tt&gt;MSG_CONNECT_RECONNECT&lt;/tt&gt; or &lt;tt&gt;MSG_CONNECT_RECOVERING&lt;/tt&gt; after recovery finishes. Because &lt;tt&gt;IMPF_NO_CACHED_DATA&lt;/tt&gt; is clear, &lt;tt&gt;ptlrpc_connect_interpret()&lt;/tt&gt; marks it &lt;tt&gt;LUSTRE_IMP_EVICTED&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/import.c:1612-1620&lt;/tt&gt;), invalidating locks and cached/dirty pages (e.g., &lt;tt&gt;IMP_EVENT_INVALIDATE&lt;/tt&gt; at &lt;tt&gt;lustre/osc/osc_request.c:4172-4193&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Why &lt;a href="https://jira.whamcloud.com/browse/LU-14708" title="updates to last_rcvd on new client connect and disconnect should be synchronous" class="issue-link" data-issue-key="LU-14708"&gt;&lt;del&gt;LU-14708&lt;/del&gt;&lt;/a&gt; does not prevent this:&lt;/b&gt; &lt;a href="https://jira.whamcloud.com/browse/LU-14708" title="updates to last_rcvd on new client connect and disconnect should be synchronous" class="issue-link" data-issue-key="LU-14708"&gt;&lt;del&gt;LU-14708&lt;/del&gt;&lt;/a&gt; is client-side only. Once a lock is granted, the client cannot safely skip eviction without risking conflicting locks after recovery. Waking from &lt;tt&gt;LUSTRE_IMP_IDLE&lt;/tt&gt; hits this readily because the first RPC after &lt;tt&gt;OST_CONNECT&lt;/tt&gt; is typically &lt;tt&gt;LDLM_ENQUEUE&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;h3&gt;&lt;a name="Case2%3ARecoveryStalledWhen%7B%7Btgtclientdel%28%29%7D%7DHasNotCommitted"&gt;&lt;/a&gt;Case 2: Recovery Stalled When &lt;tt&gt;tgt_client_del()&lt;/tt&gt; Has Not Committed&lt;/h3&gt;
+
+&lt;p&gt;This affects every non-failover disconnect path calling &lt;tt&gt;tgt_client_del()&lt;/tt&gt;: clean unmount, eviction (&lt;tt&gt;exp_failed&lt;/tt&gt; set), and idle disconnect (&lt;tt&gt;LUSTRE_IMP_IDLE&lt;/tt&gt;).&lt;/p&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;&lt;tt&gt;tgt_disconnect()&lt;/tt&gt; (&lt;tt&gt;lustre/target/tgt_handler.c:1216-1229&lt;/tt&gt;) -&amp;gt; &lt;tt&gt;target_handle_disconnect()&lt;/tt&gt; (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:2030-2056&lt;/tt&gt;) -&amp;gt; &lt;tt&gt;obd_disconnect()&lt;/tt&gt; and &lt;tt&gt;server_disconnect_export()&lt;/tt&gt; (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:800-838&lt;/tt&gt;) tear down the export and reply without syncing storage.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;ofd_obd_disconnect()&lt;/tt&gt; (&lt;tt&gt;lustre/ofd/ofd_obd.c:428-440&lt;/tt&gt;) and &lt;tt&gt;mdt_export_cleanup()&lt;/tt&gt; (&lt;tt&gt;lustre/mdt/mdt_handler.c:7946-7949&lt;/tt&gt;) call &lt;tt&gt;tgt_client_del()&lt;/tt&gt; (&lt;tt&gt;lustre/target/tgt_lastrcvd.c:1186-1265&lt;/tt&gt;) at the end of export cleanup.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;tgt_client_del()&lt;/tt&gt; calls &lt;tt&gt;tgt_server_data_update(env, tgt, 0)&lt;/tt&gt; (&lt;tt&gt;sync = 0&lt;/tt&gt;, lines 1237 and 744), zeroes &lt;tt&gt;ted-&amp;gt;ted_lcd-&amp;gt;lcd_uuid&lt;/tt&gt; (line 1252), and calls &lt;tt&gt;tgt_client_data_update(env, exp)&lt;/tt&gt; (line 1255). &lt;tt&gt;exp-&amp;gt;exp_need_sync&lt;/tt&gt; is set to 1 as a side effect, but no further transactions run on the export to flush it; it stays 1 until natural commit triggers &lt;tt&gt;tgt_cb_new_client()&lt;/tt&gt; (&lt;tt&gt;lustre/target/tgt_lastrcvd.c:566-571&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;On restart after a crash in this window, &lt;tt&gt;tgt_clients_data_init()&lt;/tt&gt; (&lt;tt&gt;lustre/target/tgt_lastrcvd.c:1735-1773&lt;/tt&gt;) reloads the stale UUID, inflating &lt;tt&gt;obd_max_recoverable_clients&lt;/tt&gt; from &lt;tt&gt;N&lt;/tt&gt; live clients to &lt;tt&gt;N + 1&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;target_recovery_init()&lt;/tt&gt; (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:3372-3389&lt;/tt&gt;) launches the recovery thread, which blocks in &lt;tt&gt;target_recovery_overseer(lut, check_for_recovery_ready, exp_connect_healthy)&lt;/tt&gt; before &lt;tt&gt;replay_request_or_update()&lt;/tt&gt; or lock replay (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:3182-3213&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;After all &lt;tt&gt;N&lt;/tt&gt; live clients reconnect, &lt;tt&gt;obd_connected_clients == obd_max_recoverable_clients&lt;/tt&gt; (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:1998-2000&lt;/tt&gt;) is never met, so &lt;tt&gt;check_for_recovery_ready()&lt;/tt&gt; (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:2872-2879&lt;/tt&gt;) keeps returning 0 and &lt;tt&gt;target_recovery_overseer()&lt;/tt&gt; stays in &lt;tt&gt;wait_event_timeout()&lt;/tt&gt; (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:2723-2726&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;Recovery advances only after &lt;tt&gt;target_recovery_expired()&lt;/tt&gt; sets &lt;tt&gt;OBDF_RECOVERY_EXPIRED&lt;/tt&gt; (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:3360-3362&lt;/tt&gt;) and &lt;tt&gt;class_disconnect_stale_exports()&lt;/tt&gt; evicts the export with &lt;tt&gt;exp_in_recovery == 0&lt;/tt&gt; (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:2472-2475, 2747-2766&lt;/tt&gt;), bumping &lt;tt&gt;obd_stale_clients&lt;/tt&gt; (&lt;tt&gt;lustre/obdclass/genops.c:1565-1566&lt;/tt&gt;) and enabling &lt;tt&gt;OBDF_VERSION_RECOV&lt;/tt&gt;.
+	&lt;ul&gt;
+		&lt;li&gt;If &lt;tt&gt;N &amp;gt;= 1&lt;/tt&gt;, &lt;tt&gt;obd_recovery_timer&lt;/tt&gt; starts on the first non-lightweight connect (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:1748-1749, 2313-2340&lt;/tt&gt;) and waits for the full &lt;tt&gt;obd_recovery_timeout&lt;/tt&gt; (seeded from the soft recovery timeout / IR factor at &lt;tt&gt;lustre/target/tgt_mount.c:2785-2804&lt;/tt&gt;, extendable up to &lt;tt&gt;obd_recovery_time_hard&lt;/tt&gt; at &lt;tt&gt;lustre/ldlm/ldlm_lib.c:2452-2468&lt;/tt&gt;).&lt;/li&gt;
+		&lt;li&gt;If &lt;tt&gt;N == 0&lt;/tt&gt;, the timer is not armed at boot; the target logs &lt;tt&gt;"in recovery but waiting for the first client to connect"&lt;/tt&gt; every 600s (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:2657-2664&lt;/tt&gt;) until a new client connects, starts the timer, and receives &lt;tt&gt;-EBUSY&lt;/tt&gt; until &lt;tt&gt;obd_recovery_timeout&lt;/tt&gt; expires (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:1772-1806&lt;/tt&gt;).&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;An import in &lt;tt&gt;LUSTRE_IMP_IDLE&lt;/tt&gt; (&lt;tt&gt;ptlrpc_disconnect_and_idle_import()&lt;/tt&gt;, &lt;tt&gt;lustre/ptlrpc/import.c:2369-2424&lt;/tt&gt;) also stays absent unless local I/O wakes it. Imperative Recovery does not wake it: &lt;tt&gt;ptlrpc_recover_import()&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/recover.c:317-335&lt;/tt&gt;) calls &lt;tt&gt;ptlrpc_set_import_discon()&lt;/tt&gt;, which only acts on &lt;tt&gt;LUSTRE_IMP_FULL&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/import.c:178&lt;/tt&gt;), leaving &lt;tt&gt;IMPF_FORCE_VERIFY&lt;/tt&gt; set with &lt;tt&gt;-EALREADY&lt;/tt&gt;, and &lt;tt&gt;ptlrpc_pinger_process_import()&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/pinger.c:243-251&lt;/tt&gt;) skips &lt;tt&gt;LUSTRE_IMP_IDLE&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;h3&gt;&lt;a name="ExpectedBehavior"&gt;&lt;/a&gt;Expected Behavior&lt;/h3&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;A client holding a newly granted LDLM lock after initial connect or wake from &lt;tt&gt;LUSTRE_IMP_IDLE&lt;/tt&gt; is already durable in &lt;tt&gt;last_rcvd&lt;/tt&gt; and can replay the lock instead of being evicted.&lt;/li&gt;
+	&lt;li&gt;After a target finishes disconnecting a client (or within a bounded commit policy), a crash and restart does not block recovery waiting for that client.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;h3&gt;&lt;a name="PossibleApproaches%2FNotes"&gt;&lt;/a&gt;Possible Approaches / Notes&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;Connect / &lt;tt&gt;LDLM_ENQUEUE&lt;/tt&gt;:&lt;/b&gt; when &lt;tt&gt;exp-&amp;gt;exp_need_sync&lt;/tt&gt; is set in &lt;tt&gt;tgt_enqueue()&lt;/tt&gt;, wait for / force commit of &lt;tt&gt;tgt_client_new()&lt;/tt&gt;'s &lt;tt&gt;last_rcvd&lt;/tt&gt; transaction before replying with a granted lock. Separately, &lt;tt&gt;after_reply()&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/client.c:1780-1782&lt;/tt&gt;) can avoid clearing &lt;tt&gt;IMPF_NO_CACHED_DATA&lt;/tt&gt; when an &lt;tt&gt;LDLM_ENQUEUE&lt;/tt&gt; reply grants no lock (e.g., glimpse or aborted enqueue).&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Disconnect:&lt;/b&gt; either pass a &lt;tt&gt;sync&lt;/tt&gt; flag from &lt;tt&gt;tgt_client_del()&lt;/tt&gt; to &lt;tt&gt;tgt_client_data_update()&lt;/tt&gt; (weighing latency and commit load on staggered disconnects against the sync-storm note at &lt;tt&gt;lustre/target/tgt_lastrcvd.c:641-646&lt;/tt&gt;), or trigger a coalesced/delayed commit to bound the window. If the delete stays async, keep the &lt;tt&gt;tgt_new_client_cb_add()&lt;/tt&gt; export reference (&lt;tt&gt;class_export_cb_get(exp)&lt;/tt&gt; at &lt;tt&gt;lustre/target/tgt_lastrcvd.c:586&lt;/tt&gt;) so the &lt;tt&gt;lut_client_bitmap&lt;/tt&gt; slot is not reused before the zeroing write commits.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101370">LU-21532</key>
+            <summary>target: async last_rcvd updates in tgt_client_data_update() cause eviction or delayed recovery on crash</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="jinshanx">Jinshan Xiong</reporter>
+                        <labels>
+                    </labels>
+                <created>Thu, 10 Dec 2026 19:18:45 +0000</created>
+                <updated>Thu, 10 Dec 2026 19:18:45 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="64401">LU-14708</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="68826">LU-15588</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i075dz:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>
