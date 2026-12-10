@@ -1,0 +1,159 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21512] Small buffered appends issue a synchronous 1-page OST read per new page since LU-20285 (~20x slower 1 KiB writes on 2.14 / 2.16)</title>
+                <link>https://jira.whamcloud.com/browse/LU-21512</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Summary"&gt;&lt;/a&gt;Summary&lt;/h3&gt;
+
+&lt;p&gt;Since &lt;a href="https://jira.whamcloud.com/browse/LU-20285" title="replaces an indirect heuristic (vui_ra_valid flag) with a direct check of the I/O type (CIT_FAULT)" class="issue-link" data-issue-key="LU-20285"&gt;&lt;del&gt;LU-20285&lt;/del&gt;&lt;/a&gt; ("llite: identify mmap use case by checking CIT_FAULT", &lt;a href="https://review.whamcloud.com/66029" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/66029&lt;/a&gt;, GCP-250), small buffered appends issue one synchronous single-page READ RPC to the OST for every new page, even when the page is beyond EOF. 1 KiB sequential buffered appends on a 2.14 client dropped from ~105k IOPS to ~5k IOPS (~20x). 2.16 shows the same RPC pattern.&lt;/p&gt;
+&lt;h3&gt;&lt;a name="Affectedversions"&gt;&lt;/a&gt;Affected versions&lt;/h3&gt;
+&lt;ul&gt;
+	&lt;li&gt;2.14: every build that contains &lt;a href="https://jira.whamcloud.com/browse/LU-20285" title="replaces an indirect heuristic (vui_ra_valid flag) with a direct check of the I/O type (CIT_FAULT)" class="issue-link" data-issue-key="LU-20285"&gt;&lt;del&gt;LU-20285&lt;/del&gt;&lt;/a&gt; (DDN 2.14.0-ddn255-1 and later: 256, 259, 262, 265). 2.14.0-ddn216 and 2.14.0-ddn255 are not affected.&lt;/li&gt;
+	&lt;li&gt;2.16: 2.16.0-ddn56b and 2.16.0-ddn64 (same logic in ll_io_read_page()).&lt;/li&gt;
+	&lt;li&gt;master / master-next: still present (checked 2026-11-03).&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Changeresponsible"&gt;&lt;/a&gt;Change responsible&lt;/h3&gt;
+
+&lt;p&gt;In &lt;tt&gt;ll_io_read_page()&lt;/tt&gt; (&lt;tt&gt;lustre/llite/rw.c&lt;/tt&gt;):&lt;/p&gt;
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-java"&gt;
+-	struct vvp_io *vio = vvp_env_io(env);
+-	bool mmap = !vio-&amp;gt;vui_ra_valid;
++	bool mmap = !!(io-&amp;gt;ci_type == CIT_FAULT);
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+&lt;p&gt;When &lt;tt&gt;ll_write_begin()&lt;/tt&gt; prepares a partially written page, it reads the page through &lt;tt&gt;ll_io_read_page()&lt;/tt&gt;. On that path &lt;tt&gt;vui_ra_valid&lt;/tt&gt; is false. Before &lt;a href="https://jira.whamcloud.com/browse/LU-20285" title="replaces an indirect heuristic (vui_ra_valid flag) with a direct check of the I/O type (CIT_FAULT)" class="issue-link" data-issue-key="LU-20285"&gt;&lt;del&gt;LU-20285&lt;/del&gt;&lt;/a&gt; this was treated as "mmap", so no readahead/read RPC was issued for the append. Now &lt;tt&gt;mmap&lt;/tt&gt; is false, so every new page in an append goes down the regular read path and sends a 1-page READ RPC.&lt;/p&gt;
+&lt;h3&gt;&lt;a name="Reproducer"&gt;&lt;/a&gt;Reproducer&lt;/h3&gt;
+
+&lt;p&gt;Single-threaded, buffered, one OST:&lt;/p&gt;
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-java"&gt;
+lfs setstripe -c 1 -i 0 $D/ost0
+rm -f $D/ost0/*
+lctl set_param llite.*.read_ahead_stats=clear osc.*.rpc_stats=clear
+fio --name=app0 --directory=$D/ost0 --rw=write --bs=1k --size=100m \
+    --ioengine=psync --direct=0 --end_fsync=1
+lctl get_param llite.*.read_ahead_stats osc.*.rpc_stats
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+&lt;p&gt;Client settings: max_dirty_mb=64, checksums=1, tiny_write=1, short_io_bytes=16384. Servers: 2.14 (DDN). Clients: n2-standard-64 GCE VMs.&lt;/p&gt;
+&lt;h3&gt;&lt;a name="Results%28sameVM%2Csamekernel5.14.0570.32.1.el96%2Csameservers%29"&gt;&lt;/a&gt;Results (same VM, same kernel 5.14.0-570.32.1.el9_6, same servers)&lt;/h3&gt;
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;Client&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;1 KiB append IOPS&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;READ RPCs per 100 MiB&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;read_ahead_stats&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;2.14.0-ddn216&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;98.7k - 111k&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;-&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;normal&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;2.14.0-ddn255&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;104k - 108k&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;-&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;normal&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;2.14.0-ddn255 + &lt;a href="https://jira.whamcloud.com/browse/LU-20285" title="replaces an indirect heuristic (vui_ra_valid flag) with a direct check of the I/O type (CIT_FAULT)" class="issue-link" data-issue-key="LU-20285"&gt;&lt;del&gt;LU-20285&lt;/del&gt;&lt;/a&gt; (our ddn255a)&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;5.3k - 5.4k&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;25,600 (all 1-page)&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;misses=25600, zero_size_window=25600&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;same, with only the &lt;a href="https://jira.whamcloud.com/browse/LU-20285" title="replaces an indirect heuristic (vui_ra_valid flag) with a direct check of the I/O type (CIT_FAULT)" class="issue-link" data-issue-key="LU-20285"&gt;&lt;del&gt;LU-20285&lt;/del&gt;&lt;/a&gt; hunk reverted&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;99.6k, 103k&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;142&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;normal&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;2.14.0-ddn262-1 (prebuilt, el9_8 kernel)&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;4.9k - 5.4k&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;-&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;-&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;2.16.0-ddn64 (different VM, el10_2)&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;17.3k - 18.3k&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;25,600 (all 1-page)&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;misses=25600, zero_size_window=25600&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;p&gt;100 MiB / 4 KiB = 25,600 pages, i.e. exactly one READ RPC per new page. Bisect across our DDN builds isolates the regression to &lt;a href="https://jira.whamcloud.com/browse/LU-20285" title="replaces an indirect heuristic (vui_ra_valid flag) with a direct check of the I/O type (CIT_FAULT)" class="issue-link" data-issue-key="LU-20285"&gt;&lt;del&gt;LU-20285&lt;/del&gt;&lt;/a&gt;. Reverting that single hunk restores full speed.&lt;/p&gt;
+&lt;h3&gt;&lt;a name="Impact"&gt;&lt;/a&gt;Impact&lt;/h3&gt;
+
+&lt;p&gt;Workloads dominated by small appends (Fortran record I/O, logs, netCDF diag files; e.g. NOAA's GSI benchmark, ~99% of writes &amp;lt;= 4 KiB) take an extra OST round-trip per 4 KiB written. We are holding customer client upgrades to 2.14 &amp;gt;= ddn255-1 because of this.&lt;/p&gt;
+&lt;h3&gt;&lt;a name="Request"&gt;&lt;/a&gt;Request&lt;/h3&gt;
+&lt;ul&gt;
+	&lt;li&gt;Fix upstream (follow-up to &lt;a href="https://jira.whamcloud.com/browse/LU-20285" title="replaces an indirect heuristic (vui_ra_valid flag) with a direct check of the I/O type (CIT_FAULT)" class="issue-link" data-issue-key="LU-20285"&gt;&lt;del&gt;LU-20285&lt;/del&gt;&lt;/a&gt;): when the write path reads a page that is entirely beyond EOF/KMS, zero-fill it locally instead of issuing a READ RPC, while keeping the CIT_FAULT-based mmap detection, since it fixed a real mmap issue.&lt;/li&gt;
+	&lt;li&gt;Backport to the DDN 2.14 and 2.16 branches and include it in the next 2.16 client drops.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101349">LU-21512</key>
+            <summary>Small buffered appends issue a synchronous 1-page OST read per new page since LU-20285 (~20x slower 1 KiB writes on 2.14 / 2.16)</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="xiwang">Xiyang Wang</assignee>
+                                    <reporter username="xiwang">Xiyang Wang</reporter>
+                        <labels>
+                    </labels>
+                <created>Thu, 10 Dec 2026 07:38:38 +0000</created>
+                <updated>Thu, 10 Dec 2026 07:40:00 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                                                <inwardlinks description="is related to">
+                                        <issuelink>
+            <issuekey id="101350">LU-21513</issuekey>
+        </issuelink>
+                            </inwardlinks>
+                                    </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i0759b:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

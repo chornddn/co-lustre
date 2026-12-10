@@ -1,0 +1,111 @@
+Key:        LU-21513
+Summary:    Small buffered appends issue a synchronous 1-page OST read per new page since LU-20285 (~20x slower 1 KiB writes on 2.14 / 2.16)
+Link:       https://jira.whamcloud.com/browse/LU-21513
+Type:       Bug
+Priority:   Major
+Status:     Open
+Resolution: Unresolved
+Assignee:   Xiyang Wang
+Reporter:   Xiyang Wang
+Created:    Thu, 10 Dec 2026 07:40:00 +0000
+Updated:    Thu, 10 Dec 2026 08:26:44 +0000
+Labels:     lustre, needs-discussion
+Links:      Related: is related to  LU-21512
+
+--- Description ---
+Summary
+
+Since LU-20285 ("llite: identify mmap use case by checking CIT_FAULT", https://review.whamcloud.com/66029, GCP-250), small buffered appends issue one synchronous single-page READ RPC to the OST for every new page, even when the page is beyond EOF. 1 KiB sequential buffered appends on a 2.14 client dropped from ~105k IOPS to ~5k IOPS (~20x). 2.16 shows the same RPC pattern.
+
+Affected versions
+
+	2.14: every build that contains LU-20285 (DDN 2.14.0-ddn255-1 and later: 256, 259, 262, 265). 2.14.0-ddn216 and 2.14.0-ddn255 are not affected.
+
+	2.16: 2.16.0-ddn56b and 2.16.0-ddn64 (same logic in ll_io_read_page()).
+
+	master / master-next: still present (checked 2026-11-03).
+
+Change responsible
+
+In ll_io_read_page() (lustre/llite/rw.c):
+
+-	struct vvp_io *vio = vvp_env_io(env);
+-	bool mmap = !vio->vui_ra_valid;
++	bool mmap = !!(io->ci_type == CIT_FAULT);
+
+When ll_write_begin() prepares a partially written page, it reads the page through ll_io_read_page(). On that path vui_ra_valid is false. Before LU-20285 this was treated as "mmap", so no readahead/read RPC was issued for the append. Now mmap is false, so every new page in an append goes down the regular read path and sends a 1-page READ RPC.
+
+Reproducer
+
+Single-threaded, buffered, one OST:
+
+lfs setstripe -c 1 -i 0 $D/ost0
+rm -f $D/ost0/*
+lctl set_param llite.*.read_ahead_stats=clear osc.*.rpc_stats=clear
+fio --name=app0 --directory=$D/ost0 --rw=write --bs=1k --size=100m \
+    --ioengine=psync --direct=0 --end_fsync=1
+lctl get_param llite.*.read_ahead_stats osc.*.rpc_stats
+
+Client settings: max_dirty_mb=64, checksums=1, tiny_write=1, short_io_bytes=16384. Servers: 2.14 (DDN). Clients: n2-standard-64 GCE VMs.
+
+Results (same VM, same kernel 5.14.0-570.32.1.el9_6, same servers)
+
+Client
+1 KiB append IOPS
+READ RPCs per 100 MiB
+read_ahead_stats
+
+2.14.0-ddn216
+98.7k - 111k
+-
+normal
+
+2.14.0-ddn255
+104k - 108k
+-
+normal
+
+2.14.0-ddn255 + LU-20285 (our ddn255a)
+5.3k - 5.4k
+25,600 (all 1-page)
+misses=25600, zero_size_window=25600
+
+same, with only the LU-20285 hunk reverted
+99.6k, 103k
+142
+normal
+
+2.14.0-ddn262-1 (prebuilt, el9_8 kernel)
+4.9k - 5.4k
+-
+-
+
+2.16.0-ddn64 (different VM, el10_2)
+17.3k - 18.3k
+25,600 (all 1-page)
+misses=25600, zero_size_window=25600
+
+100 MiB / 4 KiB = 25,600 pages, i.e. exactly one READ RPC per new page. Bisect across our DDN builds isolates the regression to LU-20285. Reverting that single hunk restores full speed.
+
+Impact
+
+Workloads dominated by small appends (Fortran record I/O, logs, netCDF diag files; e.g. NOAA's GSI benchmark, ~99% of writes = ddn255-1 because of this.
+
+Request
+
+	Fix upstream (follow-up to LU-20285): when the write path reads a page that is entirely beyond EOF/KMS, zero-fill it locally instead of issuing a READ RPC, while keeping the CIT_FAULT-based mmap detection, since it fixed a real mmap issue.
+
+	Backport to the DDN 2.14 and 2.16 branches and include it in the next 2.16 client drops.
+
+--- Comment (gerrit, Thu, 10 Dec 2026 08:26:44 +0000) ---
+"Xiyang Wang " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72432
+
+Subject: LU-21513 llite: keep read-ahead for write-triggered page reads
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: c5622acdf5855f26fd02bce7ca2e1725795de776
