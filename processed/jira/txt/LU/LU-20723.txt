@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Charlie Olmstead
 Reporter:   Andreas Dilger
 Created:    Wed, 9 Sep 2026 21:40:07 +0000
-Updated:    Wed, 9 Dec 2026 19:17:16 +0000
+Updated:    Wed, 9 Dec 2026 22:43:16 +0000
 Labels:     test_script_improvements
 Links:      Related: is related to  LU-14772; Related: is related to LU-21070
 
@@ -40,6 +40,73 @@ These scripts use CLIENTS, CLIENT2 in a passing manner and never need a second c
 It would also be possible to run (some? all?) review-dne-part-N sessions with a 1-MDS DNE configuration with 2-MDT (or 4-MDT) on the one MDS instead of 2-MDS 4-MDTs used today, which could reduce the test cluster size to 3 VMs under congestion.  I don't know if that would cause some other test fallout (due to hidden test assumptions) but it could be used to further decrease test resources under high demand.  Probably 1-MDS 2-MDT is enough for most cases, and I see only 3 subtests that *require* MDSCOUNT >= 3, and the rest will just optionally use more.
 
 Preferably, the review-dne-part-N sessions would run with 2-MDS 4-MDT configs when there is no (big) test queue, and drop to 1-MDS 2-MDT (or 1-MDS 4-MDT if it passes or is fixed) testing when there is a (big) backlog.
+
+--- Comment (paf0186, Wed, 9 Dec 2026 22:43:16 +0000) ---
+It's also possible - using something like ltvm, with containerized builds and ccache - to reduce the build cost by perhaps 90-95%.  That + on node is a pretty big change, though, essentially removing Jenkins as it's currently set up.
+
+FWIW, the builders are only I think a few % of total resources consumed, like, 3-4% - at least, that's what my Claude derives from publicly available information, Charlie would know for sure.
+
+The other thing is something like ltvm doesn't need to build on the same distro or architecture, it can cross build both distro and artchitecture.  It doesn't currently produce RPMs or DEBs - it produces full QEMU VM images - but I'm sure Claude could adjust it to produce those packages as an option.  It is a bit faster to skip the package generation, but of course we wouldn't want to do that since we're testing the packaging as well.
+
+--- Comment (adilger, Wed, 9 Dec 2026 22:29:07 +0000) ---
+I agree - first are many thanks to Charlie & Jin & Michael for their work to improve this.
+
+I do think that one of the next major steps for improving the test throughput is probably the node provisioning stage.  I don't think that downloading whole images is the solution, if the network bandwidth is the constraint.
+
+Given the model that Autotest runs (review builds are very rarely used for more than running the immediate (re)test sessions), it might be more efficient to run the builders on the same VMs as the tests (only the patch is downloaded) and then once the packages are built (stored on the host or Lustre) they would be run preferentially on the VMs on the same node (at least one of which is available because the build just finished).
+
+The nice thing about "build on test node" is that it balances the build and test capacity automatically, so if 100 patches arrive suddenly we have 100x distros of build VMs, and when the builds finish we don't have the builders sitting idle instead of contributing to the testing.  It also could limit the build to the local distro and start testing immediately, before waiting for a backlogged aarch64 or SLES builder.  In that model, the VMs would mostly run the same distro for a long time and only change if there is a backlog of some distro and a surplus of another.
+
+--- Comment (paf0186, Wed, 9 Dec 2026 21:18:22 +0000) ---
+And thank you Charlie - that's a lot of really nice work.
+
+--- Comment (paf0186, Wed, 9 Dec 2026 21:17:48 +0000) ---
+Would it be possible to pre-generate the VM image that's going on the nodes?  I know we're installing a bunch of packages on each node, requiring reboots, etc, could we do this once and copy it around?  That does take quite a while, but maybe the network is still a big limit in that case.
+
+--- Comment (colmstea, Wed, 9 Dec 2026 21:01:56 +0000) ---
+If your count is coming from the Test Queue page, a change was deployed on 11/19 that only counts sessions that are testing. Finished, aborted, abandoned, etc. sessions are no longer counted. A more valuable metric would be total test time per day.
+
+IMO the biggest bottleneck in the lab is the 1GbE network. I have requested more IB switches and to have our network upgraded. I don't know when/if that will happen. I have been making changes to do as much as we can with the network we have. Here are the changes I've made:
+
+	KVMs have nginx installed to cache Jenkins RPMs to reduce over the wire artifact downloads (May)
+
+	When a build is sessionized the Jenkins artifacts are pre-downloaded over IB rather than downloading over eth on the first LJB run (October)
+
+	Jenkins' storage is NFS from a Lustre filesystem. That NFS mount used to go over Ethernet; it now goes over IB, so that traffic is off the 1 GbE.
+
+	Before the AT deploy last weekend (12/5):
+	
+		Total overall simultaneous provisioning limit of 35 sessions per AT instance; 35 in onyx and 35 in trevis
+
+		Test sessions could use nodes from multiple KVMs regardless of the arch being tested. Each KVM has a configurable number of sessions that can share nodes. This was to limit over the wire communication between KVMs.
+
+	
+	
+
+	After the deploy:
+	
+		The total overall simultaneous provisioning limit is still in place but has been increased to 40
+
+		Node sharing is reserved for multi-arch test sessions. This change was made because arm test sessions were being starved, the x86 sessions were taking all of the node sharing slots
+
+		Each KVM now has a configured cap for the number of sessions it simultaneously provisions. This was done because the overall limit didn't stop a single KVM from provisioning 40 sessions at once. While that is very unlikely, the newer KVMs were definitely provisioning the most simultaneously and were dropping packets/provisioning was failing. The newer KVMs host 350 VMs and the older ones 10 - 20.
+
+	
+	
+
+ 
+
+Other Notes:
+
+	
+	
+		Every VM installation downloads fresh repo metadata from internal mirror, for example rocky8.10 repos are ~410MB. Reducing/Eliminating this traffic could substantially increase our simul provision limit.
+
+		When a patch is updated and the previous patch version is actively testing, all of the sessions are abandoned. So for a review that's ~30 sessions that are dropped and ~120 VMs freed up. Depending on what is already provisioning, refilling that capacity can take some time.
+
+		Over the last couple weeks some of the IB KVMs have been crashing because of how SR-IOV was configured. I had to remove them from the resource pool to fix them, so our capacity was lower than usual.
+
+		We're supposed to receive more systems at the end of December
 
 --- Comment (adilger, Wed, 9 Dec 2026 19:17:16 +0000) ---
 I do think that the 3-VM configs could help for trivial sessions, as a percentage of the total load.  I was also running 1-VM sessions internally for "smoke test" to run broad coverage in parallel in the minimum amount of time, but with 1 MDT + 2 OSTs that skipped quite a lot of subtests.  It also exposed some hidden "fails when client is on MDS", "short of RAM" when I bumped it to 2 MDT + 8 OST, and subtest ordering dependencies that I've pushed small fixes for, but those are low priority since they are not seen in autotest today (though I think bzzz would be happy for those to land, since he also runs similar local testing).

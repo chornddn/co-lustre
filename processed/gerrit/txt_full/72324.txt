@@ -1,5 +1,5 @@
 Change:     72324
-Subject:    LU-21466 mdt: check rename target ancestor before child locks
+Subject:    LU-21466 mdt: trylock child locks in dir rename
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72324
 Change-Id:  I1ef639ec780d0bd0ec7673f9c7b2563058015472
 Project:    fs/lustre-release
@@ -7,39 +7,65 @@ Branch:     master
 Status:     NEW
 Owner:      Jinshan Xiong
 Created:    2026-12-08 23:37:45.000000000
-Updated:    2026-12-09 17:40:51.000000000
-Patch Set:  2
-Insertions: +18
-Deletions:  -14
-Comments:   2 (2 unresolved)
+Updated:    2026-12-10 01:00:50.000000000
+Patch Set:  4
+Insertions: +320
+Deletions:  -37
+Comments:   15 (12 unresolved)
 Hashtags:   pw_shepherd
 
 --- Labels ---
   Code-Review: (no votes)
-  Verified: Maloo: -1; jenkins: +1
+  Verified: jenkins: -1
 
 --- Reviewers ---
-  CC: Gerrit AI review for Lustre
+  CC: Gerrit AI review for Lustre, patrick bot
 
 --- Commit Message ---
-LU-21466 mdt: check rename target ancestor before child locks
+LU-21466 mdt: trylock child locks in dir rename
 
-mdt_reint_rename() checks that the source parent is not a subdir of
-the target object "before locking child to avoid reverse locking",
-but since LU-15491 the target object is locked first whenever
-FID(old) > FID(new), i.e. before that check runs.
+Since LU-17427 a rename takes its parent and child locks first and
+only then tries the BFL.  For a cross-dir directory rename the
+ancestor checks done before the child locks are racy without the BFL:
+a concurrent directory rename can move one of our directories under
+another after the checks, and the blocking child locks of the two
+renames then form a cycle with their parent locks.
 
-When the target is a directory that is an ancestor of the source
-parent (rename X/s -> Y/Z with Y/Z/.../X), the rename then locks Z
-while holding its descendant X, and deadlocks with a rename that
-holds Z as its parent directory and waits for X as its target:
+LU-17427 also dropped the "not a directory" condition of the LU-15491
+child FID ordering, so the target object can be locked before the
+"source parent is a subdir of the target" check runs:
 
   R_A: holds X, Y (parents)  waits Z (target, LOOKUP|UPDATE)
   R_B: holds Z (parent)      waits X (target)
 
-Found by racer-rename.sh on 2 MDTs.  Move the check ahead of both
-target lock sites.
+Fix both without taking the BFL earlier:
+- run the "source parent is a subdir of the target" check before
+  any child lock;
+- until the BFL is held, a cross-dir directory rename takes its
+  child locks with try locks only, so it never waits for a lock
+  while it holds the parents.  If a child is busy, drop all locks,
+  wait for that child with no lock held so that clients cancel their
+  locks on it, and start over.  After 4 tries, or at once if the BFL
+  trylock is disabled, fall back to taking the BFL first, as when
+  the BFL trylock fails.
 
+The BFL is still only tried after the child locks are granted, and
+the ancestor checks are repeated under it, as before.  Child lock
+retries are counted in the rename_stats lock_retries histogram.
+In 10 minute racer-rename.sh runs on 2 MDTs and 2 clients this did
+about 734k renames, against about 726k when cross-dir directory
+renames take the BFL first, so the LU-17427 short BFL hold is kept.
+
+Add sanityn test_81l: a client that has not seen X move under Z
+renames X/s onto Z while an rmdir of Z/X runs.  The new client
+fail_loc OBD_FAIL_MDC_REINT_DELAY sends the rmdir after its path
+lookup, so it reaches the MDT while the rename waits before its child
+locks.  Without this patch the rename and the rmdir deadlock.
+
+Found by racer-rename.sh on 2 MDTs.
+
+Test-Parameters: testlist=sanityn env=ONLY=81
+Fixes: 8dbf04947988 ("LU-17427 mdt: reduce hold time for BFL rename lock")
 Signed-off-by: Jinshan Xiong <jinshanx@google.com>
 Change-Id: I1ef639ec780d0bd0ec7673f9c7b2563058015472
 
@@ -227,3 +253,81 @@ Code change looks correct. The commit message names the wrong origin commit and 
 Patch Set 2:
 
 Onyx Autotest retesting enforced review-dne-zfs-part-2 session on el10.2-x86_64/zfs servers and clients for build 139136 patch 2. Requested by Patrickbot because of LU-21341.
+
+--- Message (Maloo, 2026-12-09 20:52:03.000000000) ---
+Patch Set 2:
+
+Failed enforced test review-dne-selinux-ssk-part-2 on RHEL 8.10 / x86_64 uploaded by Trevis Autotest from trevis-152vm1: https://testing.whamcloud.com/test_sessions/9cbce8ef-4ee3-47a4-bbb5-9de4f92f715b ran 7 tests.  1 tests failed: sanity-sec.
+%% THIS TEST SESSION CRASHED %%
+
+--- Message (patrick bot, 2026-12-09 21:11:46.000000000) ---
+Patch Set 2:
+
+(1 comment)
+
+--- Message (Autotest, 2026-12-09 21:11:58.000000000) ---
+Patch Set 2:
+
+Onyx Autotest retesting enforced review-dne-selinux-ssk-part-2 session on el8.10-x86_64/ldiskfs servers and clients for build 139136 patch 2. Requested by Patrickbot because of LU-21498.
+
+--- Message (Maloo, 2026-12-09 22:01:43.000000000) ---
+Patch Set 2:
+
+Passed enforced test review-dne-zfs-part-2 on RHEL 10.2 / x86_64 uploaded by Onyx Autotest from onyx-159vm12: https://testing.whamcloud.com/test_sessions/63a2e668-50fb-44b7-b570-f09577b05108 ran 11 tests.
+
+--- Message (Jinshan Xiong, 2026-12-09 22:52:12.000000000) ---
+Uploaded patch set 3.
+
+Outdated Votes:
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-09 23:00:04.000000000) ---
+Patch Set 3:
+
+(5 comments)
+
+5 code warning(s).
+If you believe the warnings are incorrect, please leave a comment with your explanations as a reply to the warning.
+
+--- Message (Jinshan Xiong, 2026-12-09 23:04:59.000000000) ---
+Uploaded patch set 4: Patch Set 3 was rebased.
+
+--- Message (jenkins, 2026-12-09 23:05:00.000000000) ---
+Patch Set 3: Verified-1
+
+Build Failed 
+
+https://build.whamcloud.com/job/lustre-reviews/139242/ : ABORTED
+
+--- Message (wc-checkpatch, 2026-12-09 23:05:58.000000000) ---
+Patch Set 4:
+
+(1 comment)
+
+1 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-09 23:08:50.000000000) ---
+Patch Set 4:
+
+(5 comments)
+
+5 code warning(s).
+If you believe the warnings are incorrect, please leave a comment with your explanations as a reply to the warning.
+
+--- Message (jenkins, 2026-12-09 23:32:49.000000000) ---
+Patch Set 4: Verified-1
+
+Build Failed 
+
+https://build.whamcloud.com/job/lustre-reviews/139244/ : FAILURE
+
+--- Message (patrick bot, 2026-12-09 23:36:14.000000000) ---
+Patch Set 4:
+
+(1 comment)
+
+--- Message (Maloo, 2026-12-10 01:00:50.000000000) ---
+Patch Set 2: Verified+1
+
+Passed enforced test review-dne-selinux-ssk-part-2 on RHEL 8.10 / x86_64 uploaded by Onyx Autotest from onyx-157vm41: https://testing.whamcloud.com/test_sessions/4253f90e-e950-416d-9d61-128f919aeb7a ran 5 tests.
