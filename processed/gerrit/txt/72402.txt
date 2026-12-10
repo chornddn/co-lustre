@@ -1,0 +1,97 @@
+Change:     72402
+Subject:    LU-21507 llite: make directories in owned directories locally
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72402
+Change-Id:  Ibd865eb4ce82cae3af3954a0d4c74c4e8a3cc2c5
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      wangdi
+Created:    2026-12-10 06:32:03.000000000
+Updated:    2026-12-10 06:46:25.000000000
+Patch Set:  1
+Insertions: +2052
+Deletions:  -75
+Comments:   6 (0 unresolved)
+
+--- Labels ---
+  Code-Review: (no votes)
+  Verified: jenkins: -1
+
+--- Commit Message ---
+LU-21507 llite: make directories in owned directories locally
+
+With async creates, a mkdir(2) is still synchronous, so tar waits
+once per directory, and a new directory made under another MDT was
+not owned at all (the owner lock of the parent could deadlock with
+the remote PDO lock of the child's MDT).
+
+A mkdir inside a directory the client owns and knows completely now
+works like an async create: the client picks the child's MDT as
+lmv_create() does, allocates its FID, builds the inode locally and
+returns. The new directory is owned and complete from birth. The
+mkdir goes into the close batch as a BUT_CREATE sub-op in its
+intent-mkdir form (MD_OP_MKDIR), and the MDT grants the creator the
+EX owner lock on the new directory in the same step. An async mkdir
+is used only when the child is on the parent's MDT. A per-MDC
+barrier holds later batch heads of that MDT back while a head with
+a mkdir is unreplied, so creates in a new directory arrive after
+its mkdir. Creates on other MDTs wait for the mkdir reply in
+ll_create_wait(). A lock callback, fsync or a cap on pending ops
+(llite.*.async_pending_max) sends a subtree first. A mkdir that
+fails later marks the subtree lost: its operations fail with the
+mkdir's error (-EIO after an eviction), the error is logged, and
+the parent's link count is put back. Striped directories stay
+synchronous.
+
+On the MDT, mdt_create() answers a resent or replayed batch mkdir
+whose name already exists with that FID as if it had just made it,
+and batch sub-requests use the version array of the batch instead
+of one VBR version each.
+
+Also place the child before taking an owner reference in every
+create path, so a child on another MDT (QOS/RR default LMV,
+lmv_tgt_nocreate) never waits on the client's own owner lock. For
+the same reason, lmv_create() does not retry a mkdir that got
+-EDQUOT on another MDT while the parent's owner lock is held.
+
+A new directory takes the OBD_MD_ROOT_CHOWN answer of its parent
+until its reply comes.
+
+Add llite.*.async_mkdir (default on). The MDT offers this with
+OBD_CONNECT2_WBC.
+
+mdtest with 448 ranks on 28 clients, -n 1000 (tree case: -z 3
+-b 4), median of 3 runs, ops/s. These are burst rates: mkdir returns
+before the MDT has the directory. Measured with the next patch
+applied, async ops off (llite.*.async_create=0) and on:
+
+                      off          on   gain
+  mkdir, unique    44,500      80,800   1.8x
+  mkdir, tree      42,700      80,300   1.9x
+
+Test-Parameters: forjanitoronly
+Test-Parameters: trivial testlist=sanity,sanityn,replay-single,recovery-small
+Test-Parameters: trivial mdtcount=2 mdscount=2 testlist=sanity env=ONLY=441
+Signed-off-by: Di Wang <diwa@nvidia.com>
+Assisted-by: ClaudeCode:claude-opus-5-5
+Change-Id: Ibd865eb4ce82cae3af3954a0d4c74c4e8a3cc2c5
+
+--- Review History ---
+
+--- Message (wangdi, 2026-12-10 06:32:03.000000000) ---
+Uploaded patch set 1.
+
+--- Message (wc-checkpatch, 2026-12-10 06:40:05.000000000) ---
+Patch Set 1:
+
+(6 comments)
+
+7 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-10 06:46:25.000000000) ---
+Patch Set 1: Verified-1
+
+No Builds Executed 
+
+https://build.whamcloud.com/job/lustre-reviews/139283/ : NOT_BUILT

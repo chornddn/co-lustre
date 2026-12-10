@@ -1,0 +1,67 @@
+Key:        LU-21503
+Summary:    final ldlm_lock_put() can read stale lock state on aarch64 RHEL8
+Link:       https://jira.whamcloud.com/browse/LU-21503
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Sohei Koyama
+Reporter:   Sohei Koyama
+Created:    Thu, 10 Dec 2026 01:46:08 +0000
+Updated:    Thu, 10 Dec 2026 01:49:47 +0000
+
+--- Description ---
+ldlm_lock_put() checks the lock state right after dropping the last reference:
+
+ 
+
+        if (refcount_dec_and_test(&lock->l_handle.h_ref)) {
+                ...
+                LASSERT(lock->l_flags & LDLM_FL_DESTROYED);
+                LASSERT(list_empty(&lock->l_exp_list));
+                LASSERT(list_empty(&lock->l_res_link));
+                LASSERT(list_empty(&lock->l_pending_chain));
+
+This relies on the final decrement being ordered after the stores made by the thread that destroyed the lock and dropped its own reference just before.
+
+On RHEL8 4.18 kernels, refcount_dec_and_test() on aarch64 is a bare
+
+"casl", which gives release ordering only. There is no acquire
+
+ordering on the success path (RHEL9 5.14 has
+
+smp_acquire__after_ctrl_dep() there). The thread that drops the last
+
+reference can therefore load l_flags and l_res_link before its own
+
+decrement completes, and see the values from before the other thread
+
+set LDLM_FL_DESTROYED and unlinked the lock:
+
+ 
+
+ 
+
+        thread A                         thread B
+        ldlm_lock_destroy()
+          set LDLM_FL_DESTROYED
+          list_del_init(&l_res_link)
+        ldlm_lock_put()   (2 -> 1)
+                                         ldlm_lock_put()   (1 -> 0)
+                                           reads l_flags, l_res_link
+                                           from before A's stores
+
+A correctly destroyed lock then fails the LASSERTs above and the node LBUGs.Before LU-12542 (ae22814bccc6 "handle: move refcount into the lustre_handle.") the reference was an atomic_t, and atomic_dec_and_test() is fully ordered, so the checks were safe. The conversion to refcount_t removed that ordering on these kernels.
+
+--- Comment (gerrit, Thu, 10 Dec 2026 01:47:33 +0000) ---
+"Sohei Koyama " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72386
+
+Subject: LU-21503 ldlm: order the last lock put before freeing
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 1b5359ff61362e83c08b0369c83bdf8ce281f87b

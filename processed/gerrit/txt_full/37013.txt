@@ -7,21 +7,21 @@ Branch:     master
 Status:     NEW
 Owner:      James Simmons
 Created:    2019-12-13 18:28:00.000000000
-Updated:    2026-12-08 13:27:35.000000000
+Updated:    2026-12-10 07:27:36.000000000
 Patch Set:  35
 Insertions: +75
 Deletions:  -19
-Comments:   103 (6 unresolved)
+Comments:   105 (6 unresolved)
 Topic:      upstream
 Hashtags:   pw_shepherd, master-next
 
 --- Labels ---
-  Code-Review: Andreas Dilger: +1; Alex Zhuravlev: +1
+  Code-Review: Jinshan Xiong: -1; Andreas Dilger: +1; Alex Zhuravlev: +1
   Verified: jenkins: +1; Maloo: +1
 
 --- Reviewers ---
   CC: Alexander Zarochentsev, Neil Brown, Patrick Farrell, Lustre RISC-V Builder, Gerrit AI review for Lustre, patrick bot
-  REVIEWER: Lai Siyao, Oleg Drokin, Andreas Dilger, Alex Zhuravlev, James Simmons, Qian Yingjin, Timothy Day
+  REVIEWER: Lai Siyao, Oleg Drokin, Andreas Dilger, Alex Zhuravlev, James Simmons, Qian Yingjin, Jinshan Xiong, Timothy Day
 
 --- Commit Message ---
 LU-9868 llite: use d_splice_alias for directories.
@@ -6998,3 +6998,42 @@ Patch Set 35:
 
 --- Message (Marc Vef, 2026-12-08 13:27:35.000000000) ---
 Removed cc <GERRIT_ACCOUNT_1055>.
+
+--- Message (Jinshan Xiong, 2026-12-10 06:37:47.000000000) ---
+Patch Set 35: Code-Review+1
+
+(1 comment)
+
+--- Message (Jinshan Xiong, 2026-12-10 07:27:36.000000000) ---
+Patch Set 35: Code-Review-1
+
+(1 comment)
+
+Code-Review -1: PS35 can still give a directory a second dentry, and on el9 that makes a VFS rename deadlock on itself. We hit it with racer-rename (LU-21466, https://review.whamcloud.com/72246) on el9.7 clients, and the same client hang shows on Maloo for 72246.
+
+Root cause (el9 kernel-5.14.0-611.el9 line numbers):
+1. do_renameat2() calls lock_rename() (fs/namei.c:4881). For a cross-directory rename this takes s_vfs_rename_mutex, and only after that does it look up the target with __lookup_hash() (fs/namei.c:4891).
+2. That target lookup goes ll_splice_alias() -> d_splice_alias() -> __d_unalias(). There mutex_trylock(&s_vfs_rename_mutex) (fs/dcache.c:2939) always fails, because this same task already holds the mutex, so we get -ESTALE.
+3. PS35 then falls through to ll_find_alias(). That only matches an alias with the same parent or a DCACHE_DISCONNECTED one, so it finds nothing, and d_add() creates a second dentry for the directory.
+4. If the old alias is the source parent of this rename, vfs_rename() calls inode_lock(target) on an inode it already holds locked as old_dir.
+
+Evidence from a live hung el9.7 client (drgn, kernel 5.14.0-611.55.1):
+- The task is running "mrename racer_rename/7/1/5 racer_rename/1/1".
+- It holds s_vfs_rename_mutex and the i_rwsem of both racer_rename/1 and dir inode X.
+- It is blocked in vfs_rename() -> inode_lock(target) on X, and the rwsem owner is the task itself.
+- X has two dentries: racer_rename/7/1 (old_dir of this rename) and racer_rename/1/1 (the target, just d_add()ed).
+
+PS33/PS34 returned -ESTALE here and did not have this problem. In a rename, "fall back to a second dentry rather than fail a lookup that succeeded on the MDT" is not a lost race; it brings back the exact state this patch exists to prevent.
+
+Suggested fix: for a directory outside .lustre/fid, never d_add() on -ESTALE. Unhash the old alias if it is d_lustre_invalid() and return -ESTALE, so the VFS retries with LOOKUP_REVAL. I pushed it on top of PS35 as https://review.whamcloud.com/72428 so you can fold it in; the same change is in the inline suggestion.
+- The d_drop() is what makes the retry succeed. ll_revalidate_dentry() returns 1 for LOOKUP_PARENT before it checks LOOKUP_REVAL, so REVAL by itself would not throw away the stale intermediate dentry (racer_rename/7/1).
+- Trade-off: a plain lookup (stat/open) that loses the trylock to a concurrent cross-directory rename can now return -ESTALE. The VFS retries once, so the user sees it only after losing twice. PS33/PS34 behaved the same way, and that is much better than an unkillable hang.
+
+Testing (2 MDS/4 MDT, el9.7 clients, servers carrying 69792 + the LU-21466 stack, racer-rename DURATION=900):
+- Without 37013: run 3 of 3 hung, with the trace above.
+- With PS35 alone: 5/5 pass. That is weak evidence, since the bug hits about 1 run in 3 (5 clean runs happen ~13% of the time even with no fix).
+- With PS35 + 72428: 12 runs in progress. I will post the results.
+
+On earlier threads:
+- The claim that 69792 (LU-20985) fixes the -ELOOP case does not hold. The stale state lives in the client dcache, and 69792 only changes MDT rename locking. We reproduced this hang with 69792 on the servers.
+- The PS33 concern does not apply to the PS35 code any more.

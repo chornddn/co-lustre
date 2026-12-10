@@ -1,0 +1,133 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21511] o2iblnd: failed route event deadlocks the rdma_cm workqueue</title>
+                <link>https://jira.whamcloud.com/browse/LU-21511</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h2&gt;&lt;a name="Problem"&gt;&lt;/a&gt;Problem&lt;/h2&gt;
+
+&lt;p&gt;On RoCE, a failed active connect can stop the rdma_cm workqueue &lt;tt&gt;cma_wq&lt;/tt&gt; for good. The rdma_cm kworker, &lt;tt&gt;kiblnd_connd&lt;/tt&gt; and each later rdma_cm user on the node stay in D state. An HCA removal at the same time never completes, and &lt;tt&gt;kiblnd_hca_remove()&lt;/tt&gt; logs "LNet still holds the RDMA device: rc = -16" every 10 s. Only a node reset clears the hang.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Environment"&gt;&lt;/a&gt;Environment&lt;/h2&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;Lustre master, and older releases. The bug is in each version that returns non-zero from the ROUTE_RESOLVED callback.&lt;/li&gt;
+	&lt;li&gt;Kernel with the rdma_cm netevent notifier (&lt;tt&gt;cma_netevent_callback()&lt;/tt&gt;), for example Linux 6.12 and Rocky Linux 10.1 6.12.0-124.56.1.el10_1. Upstream master has the same code.&lt;/li&gt;
+	&lt;li&gt;RoCE only. rdma_cm adds a cm_id to the neighbour table only for RoCE.&lt;/li&gt;
+	&lt;li&gt;Seen on real irdma hardware under Multi-Rail I/O. Reproduced on Soft-RoCE VMs.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h2&gt;&lt;a name="Reproduction"&gt;&lt;/a&gt;Reproduction&lt;/h2&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;Configure two nodes with o2ib on RoCE. Make 2 or more conns to the peer.&lt;/li&gt;
+	&lt;li&gt;Hold the RDMA_CM_EVENT_ROUTE_RESOLVED callback of a new active connect for a few seconds. Then make &lt;tt&gt;kiblnd_create_conn()&lt;/tt&gt; fail.&lt;/li&gt;
+	&lt;li&gt;During the hold, change the neighbour entry of the peer: &lt;tt&gt;ip neigh replace &amp;lt;peer IP&amp;gt; lladdr &amp;lt;other MAC&amp;gt; dev &amp;lt;netdev&amp;gt;&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;Optional: during the hold, run &lt;tt&gt;rdma link delete &amp;lt;device&amp;gt;&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;The hold makes the race window wide. On real hardware, an HCA reset under load opened the window without a hold.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Analysis"&gt;&lt;/a&gt;Analysis&lt;/h2&gt;
+
+&lt;p&gt;rdma_cm sends ROUTE_RESOLVED of a RoCE connect from &lt;tt&gt;cma_work_handler()&lt;/tt&gt; on &lt;tt&gt;cma_wq&lt;/tt&gt;. &lt;tt&gt;cma_wq&lt;/tt&gt; is an ordered workqueue, so it runs one item at a time.&lt;/p&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;&lt;tt&gt;kiblnd_active_connect()&lt;/tt&gt; returns -ENOMEM when &lt;tt&gt;kiblnd_create_conn()&lt;/tt&gt; fails. The failures include "failover in progress", "need failover", an allocation failure, and a QP or CQ create failure.&lt;/li&gt;
+	&lt;li&gt;On a non-zero return, &lt;tt&gt;cma_work_handler()&lt;/tt&gt; calls &lt;tt&gt;destroy_id_handler_unlock()&lt;/tt&gt;. &lt;tt&gt;_destroy_id()&lt;/tt&gt; then waits until the cm_id has no more references.&lt;/li&gt;
+	&lt;li&gt;A neighbour update calls &lt;tt&gt;cma_netevent_callback()&lt;/tt&gt;. It takes a reference on each matching cm_id and puts &lt;tt&gt;id.net_work&lt;/tt&gt; on &lt;tt&gt;cma_wq&lt;/tt&gt;, behind the running item.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;_destroy_id()&lt;/tt&gt; does not cancel &lt;tt&gt;net_work&lt;/tt&gt;. Thus &lt;tt&gt;cma_wq&lt;/tt&gt; waits for work that it must run itself.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;kiblnd_connd&lt;/tt&gt; then blocks in &lt;tt&gt;rdma_destroy_id()&lt;/tt&gt; of an established conn, because the &lt;tt&gt;net_work&lt;/tt&gt; item of that cm_id also waits on &lt;tt&gt;cma_wq&lt;/tt&gt;. The remaining conns keep the HCA, so &lt;tt&gt;kiblnd_hca_remove()&lt;/tt&gt; loops.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;Stacks from a Soft-RoCE VM:&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;kworker (rdma_cm): wait_for_completion &amp;lt;- _destroy_id+0x1a4 &amp;lt;- destroy_id_handler_unlock+0x5c &amp;lt;- cma_work_handler+0xe8 &amp;lt;- process_one_work
+kiblnd_connd:      _destroy_id+0x1a4 &amp;lt;- destroy_id_handler_unlock &amp;lt;- rdma_destroy_id &amp;lt;- kiblnd_destroy_conn+0x33c &amp;lt;- kiblnd_connd
+rdma (remover):    kiblnd_hca_remove+0x2f0 &amp;lt;- kiblnd_ib_remove &amp;lt;- remove_client_context &amp;lt;- disable_device &amp;lt;- __ib_unregister_device &amp;lt;- nldev_dellink
+
+workqueue rdma_cm: flags=0x2000a
+  in-flight: 11:cma_work_handler [rdma_cm]
+  inactive: 3*cma_netevent_work_handler [rdma_cm]
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;Controls:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;The same steps with no neighbour change do not hang.&lt;/li&gt;
+	&lt;li&gt;The same steps with a successful conn create do not hang.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;ROUTE_ERROR also comes from &lt;tt&gt;cma_wq&lt;/tt&gt; on the IB path. Other non-zero returns in &lt;tt&gt;kiblnd_cm_callback()&lt;/tt&gt; run on other workqueues, or come before rdma_cm adds the cm_id to the neighbour table.&lt;/p&gt;
+
+&lt;p&gt;A related kernel gap is upstream 92a251c3df8e ("RDMA/cma: Fix hang when cma_netevent_callback fails to queue_work"). Without it, two close neighbour updates leak a cm_id reference. A later &lt;tt&gt;rdma_destroy_id()&lt;/tt&gt; on that cm_id then waits forever. o2iblnd cannot fix that gap.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Proposedfix"&gt;&lt;/a&gt;Proposed fix&lt;/h2&gt;
+
+&lt;p&gt;Do not return non-zero from a route event. Give the cm_id a handler that ignores each event, and let &lt;tt&gt;kiblnd_connd&lt;/tt&gt; call &lt;tt&gt;rdma_destroy_id()&lt;/tt&gt;. Link the waiting cm_ids through their context field, so the failure path does not allocate memory. Add a sanity-lnet test that holds the route event with a fail_loc and changes the neighbour entry.&lt;/p&gt;</description>
+                <environment />
+        <key id="101348">LU-21511</key>
+            <summary>o2iblnd: failed route event deadlocks the rdma_cm workqueue</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="hornc">Chris Horn</assignee>
+                                    <reporter username="hornc">Chris Horn</reporter>
+                        <labels>
+                    </labels>
+                <created>Thu, 10 Dec 2026 06:26:30 +0000</created>
+                <updated>Thu, 10 Dec 2026 06:26:41 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="28242">LU-6132</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="98488">LU-20476</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i07593:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

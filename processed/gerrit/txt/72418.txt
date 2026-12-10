@@ -1,0 +1,108 @@
+Change:     72418
+Subject:    LU-21507 llite: hold OST data of async creates until the reply
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72418
+Change-Id:  I18c1b1231b0f7e6e06a10e95e2abdfd76ba9a320
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      wangdi
+Created:    2026-12-10 06:32:03.000000000
+Updated:    2026-12-10 07:01:47.000000000
+Patch Set:  1
+Insertions: +1878
+Deletions:  -35
+Comments:   0 (0 unresolved)
+
+--- Labels ---
+  Code-Review: (no votes)
+  Verified: jenkins: -1
+
+--- Commit Message ---
+LU-21507 llite: hold OST data of async creates until the reply
+
+A write to a file created asynchronously without a DoM layout still
+waits for the create reply, since no backend holds the data: tar of
+small files to OST directories waits one RPC per file.
+
+Add a buffer backend, ll_cbuf_ops in create_buf.c. It keeps the
+writes of each such file in private pages, up to 64 KiB per file,
+and serves reads, lseek and truncate from them. Writes are held only
+while the KEY_HOLD_CHECK checks pass: every OST in use active, some
+OST with space, and no owner of the file over quota on an OST.
+Otherwise the write waits and gets its error at once.
+
+The data held per mount is bounded by 1/64 of RAM, at least 64 MiB
+and at most max_cached_mb/4, also when max_cached_mb is lowered after
+the mount. As balance_dirty_pages() does for dirty pages, from half
+of the bound on the write-back logs are sent, and a write that does
+not fit waits until the replies free room, see ll_hold_balance(),
+not for the reply of its own create, which may be far back in the
+log. A write reserves all its pages at once, so the writers woken
+together cannot leave one held only in part.
+
+The create reply work copies the data into page cache pages of the
+new layout and commits them as dirty pages, with a CIT_WRITE io that
+has no file (ci_create_attach, vvp_io_attach_start()). Its OST lock
+is enqueued without delay, and the BRW checks quota as the writers
+did (ci_attach_sys_resource). If the layout needs a write intent or
+an OST is not available, the attach is done late, after the reply
+work drops the keep lock of the reply.
+
+Held data delays a create past the expire age of the log, until the
+data is attached. Until then, another client that accesses the file
+by FID gets -ENOENT, as for any create still in the log: the window
+is longer. Sanityn 39ta syncs the directory before it uses the FID.
+
+The held pages are shown in the new held_pages line of
+llite.*.async_pending, and the time writers wait for room in the new
+create_hold_pace llite stat.
+
+Change sanity 438a, 438e and 444g, which expected the first write to
+send the create. Add tests for held data: sanity 451c, 451d,
+451f-451k, 451o and 451q-451v, sanityn 39y and 39ya, recovery-small
+179a and 179b, and replay-single 220a and 220b.
+
+Measured with the previous and the next patch, on top of an earlier
+version of the series up to "write-back logs and a per-MDC packer",
+on 28 clients and 10 servers with 4 MDTs. tar xpf of 10,000 4 KiB
+files per client into a directory with the default OST layout, one
+run each, files/s:
+
+               1 client  28 clients
+  before            451       9,196
+  after          17,400      67,800
+  gain              39x        7.4x
+
+Three runs of an earlier version of these patches gave a median of
+17,300 and 86,500. Rates with a DoM layout did not change beyond
+run-to-run noise. mdtest creating 4 KiB OST files (-u -F -w 4096)
+went from 32,500 to 848,000 creates/s, the rate at which the clients
+accept them. With a sync after each phase (-Y) it was 6,400 against
+17,300 with async_create=0 on the same build. Starting the OST writes
+during a sync, as the previous patch does, raised it to 13,500 in a
+later run. Reading the files back right after they were made, without
+a sync, fell from 45,600 to 27,500 files/s.
+
+Test-Parameters: forjanitoronly
+Test-Parameters: trivial testlist=sanity,sanityn
+Test-Parameters: trivial testlist=replay-single,recovery-small
+Signed-off-by: Di Wang <diwa@nvidia.com>
+Assisted-by: ClaudeCode:claude-opus-5-5
+Change-Id: I18c1b1231b0f7e6e06a10e95e2abdfd76ba9a320
+
+--- Review History ---
+
+--- Message (wangdi, 2026-12-10 06:32:03.000000000) ---
+Uploaded patch set 1.
+
+--- Message (wc-checkpatch, 2026-12-10 06:36:54.000000000) ---
+Patch Set 1:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-12-10 07:01:47.000000000) ---
+Patch Set 1: Verified-1
+
+No Builds Executed 
+
+https://build.whamcloud.com/job/lustre-reviews/139298/ : NOT_BUILT

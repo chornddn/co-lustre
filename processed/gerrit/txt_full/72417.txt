@@ -1,0 +1,107 @@
+Change:     72417
+Subject:    LU-21507 llite: hold hooks for data before a create reply
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72417
+Change-Id:  I7c340f97af26d81bd8f24dbd1b0e75f670ea24bb
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      wangdi
+Created:    2026-12-10 06:32:03.000000000
+Updated:    2026-12-10 07:03:08.000000000
+Patch Set:  1
+Insertions: +1604
+Deletions:  -59
+Comments:   2 (0 unresolved)
+
+--- Labels ---
+  Code-Review: (no votes)
+  Verified: jenkins: -1
+
+--- Commit Message ---
+LU-21507 llite: hold hooks for data before a create reply
+
+A file created asynchronously without a DoM layout has no layout
+until its create reply, so its first write sends the create and
+waits for it: tar of small files to OST directories waits one RPC
+per file. Holding such writes needs more than a buffer. Paths that
+read or map the page cache directly (FIEMAP, SEEK_DATA/HOLE, group
+lock, lockahead, splice, mmap) would miss the held data, the reply
+work must put it on the new layout before the create ends, and an
+error found then must still reach the application. The DoM pages
+cached before the reply have the same gap: their loss at the reply
+is not reported.
+
+Add the option-neutral part. Declare struct ll_hold_ops, the backend
+that holds the data, and the LLIF_CREATE_BUF, HELD, LATE and TIMES
+states. Hook buffered read, write and truncate, and make the other
+page cache paths send the create and wait first
+(ll_create_data_flush()); ->read_folio refuses a folio while data is
+held, and restarts a read that began before the data was held. A held
+write and a held truncate are ordered by the size lock. A glimpse of a
+file whose create is pending returns the local attributes. The reply
+work attaches the held data before it ends the create, or late, after
+it drops the keep lock, when the layout needs a write intent or an OST
+is not active. Report a lost attach or DoM move like a lost op,
+through fsync(), syncfs() and close(), and do not hold writes for 30 s
+after ENOSPC or EDQUOT. A write to llite.*.async_pending also ends
+this backoff. Add KEY_HOLD_CHECK to LOV to check before holding that
+the OSTs are active, that not all of them are short of space or take
+no new objects, and that none refuses the owner for quota. Space comes
+from the statfs data cached in each OSC, refreshed in the background,
+not from grant: an OSC often has less than one RPC of grant on an
+empty OST. One full OST does not stop holding, as the MDT allocates on
+the others.
+
+Run the reply work of a file with held data or a DoM layout on its
+own unbound workqueue, ll_create_wq, as an attach waits for OST
+RPCs. The reply callback closes the hold gate first to decide this.
+Other creates keep the per-CPU system_wq, whose cost per file is
+lower. A close in the create request may then finish before the
+reply work: record that in the create item.
+
+While a sync waits, or for 5 s after one started, start the OST
+writes of the attached data in the reply work without waiting
+(ll_create_data_start()). The sync sent the creates, so the data was
+not dirty when it looked at the inodes; the next pass runs in the one
+flusher of the mount, and ll_writepages() in WB_SYNC_ALL waits for
+each file in turn: one OST round trip per small file.
+
+A create cancelled with its unlink, see ll_wb_cancel(), drops what is
+held with it. A setattr logged while data is held sends its times to
+the OST objects after the data, as a kept one does. A new owner the
+OSTs refuse is not logged: the data goes first. A late attach is
+counted only in the directory of the create, so a rename or link into
+another directory of a file with held data sends its create and
+attaches the data first (ll_create_data_move()). A file that holds no
+data stays in the log, and its later writes are not held. A late
+attach that finds the file unlinked and its OST objects gone reports
+no error. A rename that replaces a regular file drops the link count
+of the victim on the client, so its late attach sees it.
+
+No backend is set yet, so these writes still wait for the reply.
+
+Test-Parameters: forjanitoronly
+Test-Parameters: trivial testlist=sanity
+Signed-off-by: Di Wang <diwa@nvidia.com>
+Assisted-by: ClaudeCode:claude-opus-5-5
+Change-Id: I7c340f97af26d81bd8f24dbd1b0e75f670ea24bb
+
+--- Review History ---
+
+--- Message (wangdi, 2026-12-10 06:32:03.000000000) ---
+Uploaded patch set 1.
+
+--- Message (wc-checkpatch, 2026-12-10 06:37:06.000000000) ---
+Patch Set 1:
+
+(2 comments)
+
+2 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-10 07:03:08.000000000) ---
+Patch Set 1: Verified-1
+
+No Builds Executed 
+
+https://build.whamcloud.com/job/lustre-reviews/139299/ : NOT_BUILT

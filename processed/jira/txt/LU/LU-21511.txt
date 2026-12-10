@@ -1,0 +1,71 @@
+Key:        LU-21511
+Summary:    o2iblnd: failed route event deadlocks the rdma_cm workqueue
+Link:       https://jira.whamcloud.com/browse/LU-21511
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Chris Horn
+Reporter:   Chris Horn
+Created:    Thu, 10 Dec 2026 06:26:30 +0000
+Updated:    Thu, 10 Dec 2026 06:26:41 +0000
+Links:      Related: is related to  LU-6132; Related: is related to  LU-20476
+
+--- Description ---
+Problem
+
+On RoCE, a failed active connect can stop the rdma_cm workqueue cma_wq for good. The rdma_cm kworker, kiblnd_connd and each later rdma_cm user on the node stay in D state. An HCA removal at the same time never completes, and kiblnd_hca_remove() logs "LNet still holds the RDMA device: rc = -16" every 10 s. Only a node reset clears the hang.
+
+Environment
+
+	Lustre master, and older releases. The bug is in each version that returns non-zero from the ROUTE_RESOLVED callback.
+
+	Kernel with the rdma_cm netevent notifier (cma_netevent_callback()), for example Linux 6.12 and Rocky Linux 10.1 6.12.0-124.56.1.el10_1. Upstream master has the same code.
+
+	RoCE only. rdma_cm adds a cm_id to the neighbour table only for RoCE.
+
+	Seen on real irdma hardware under Multi-Rail I/O. Reproduced on Soft-RoCE VMs.
+
+Reproduction
+
+	Configure two nodes with o2ib on RoCE. Make 2 or more conns to the peer.
+
+	Hold the RDMA_CM_EVENT_ROUTE_RESOLVED callback of a new active connect for a few seconds. Then make kiblnd_create_conn() fail.
+
+	During the hold, change the neighbour entry of the peer: ip neigh replace  lladdr  dev .
+
+	Optional: during the hold, run rdma link delete .
+
+The hold makes the race window wide. On real hardware, an HCA reset under load opened the window without a hold.
+
+Analysis
+
+rdma_cm sends ROUTE_RESOLVED of a RoCE connect from cma_work_handler() on cma_wq. cma_wq is an ordered workqueue, so it runs one item at a time.
+
+	kiblnd_active_connect() returns -ENOMEM when kiblnd_create_conn() fails. The failures include "failover in progress", "need failover", an allocation failure, and a QP or CQ create failure.
+
+	On a non-zero return, cma_work_handler() calls destroy_id_handler_unlock(). _destroy_id() then waits until the cm_id has no more references.
+
+	A neighbour update calls cma_netevent_callback(). It takes a reference on each matching cm_id and puts id.net_work on cma_wq, behind the running item.
+
+	_destroy_id() does not cancel net_work. Thus cma_wq waits for work that it must run itself.
+
+	kiblnd_connd then blocks in rdma_destroy_id() of an established conn, because the net_work item of that cm_id also waits on cma_wq. The remaining conns keep the HCA, so kiblnd_hca_remove() loops.
+
+Stacks from a Soft-RoCE VM:
+
+kworker (rdma_cm): wait_for_completion 
+
+Controls:
+
+	The same steps with no neighbour change do not hang.
+
+	The same steps with a successful conn create do not hang.
+
+ROUTE_ERROR also comes from cma_wq on the IB path. Other non-zero returns in kiblnd_cm_callback() run on other workqueues, or come before rdma_cm adds the cm_id to the neighbour table.
+
+A related kernel gap is upstream 92a251c3df8e ("RDMA/cma: Fix hang when cma_netevent_callback fails to queue_work"). Without it, two close neighbour updates leak a cm_id reference. A later rdma_destroy_id() on that cm_id then waits forever. o2iblnd cannot fix that gap.
+
+Proposed fix
+
+Do not return non-zero from a route event. Give the cm_id a handler that ignores each event, and let kiblnd_connd call rdma_destroy_id(). Link the waiting cm_ids through their context field, so the failure path does not allocate memory. Add a sanity-lnet test that holds the route event with a fail_loc and changes the neighbour entry.
