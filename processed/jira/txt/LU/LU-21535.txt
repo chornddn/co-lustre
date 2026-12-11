@@ -1,0 +1,102 @@
+Key:        LU-21535
+Summary:    lnet: use-after-free of deleted NI in lnet_recover_local_nis()
+Link:       https://jira.whamcloud.com/browse/LU-21535
+Type:       Bug
+Priority:   Major
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Oleg Drokin
+Created:    Thu, 10 Dec 2026 23:59:09 +0000
+Updated:    Fri, 11 Dec 2026 00:21:32 +0000
+
+--- Description ---
+Problem
+
+When a net is deleted while a send on that net fails, the NI is freed
+
+while it is still on the local NI recovery queue. The monitor thread
+
+then writes to the freed NI.
+
+BUG: KASAN: slab-use-after-free in lnet_recover_local_nis.constprop.0+0x11f/0xbe0 [lnet]
+Write of size 8 at addr ffff88811a9eb818 by task monitor_thread/11961
+Call Trace:
+ kasan_report+0x90/0xc0
+ lnet_recover_local_nis.constprop.0+0x11f/0xbe0 [lnet]
+ lnet_monitor_thread+0x187/0x2d0 [lnet]
+
+Freed by task 12128:
+ kfree+0xe5/0x3d0
+ lnet_clear_zombies_nis_locked+0x36b/0x460 [lnet]
+ lnet_shutdown_lndni+0xce/0xf0 [lnet]
+ lnet_shutdown_lndnet+0xbb/0x130 [lnet]
+ lnet_dyn_del_net+0x2dc/0x330 [lnet]
+ lnet_net_cmd+0x710/0xca0 [lnet]
+
+Allocated by task 11965:
+ lnet_ni_alloc_common+0x9b/0x7b0 [lnet]
+ lnet_ni_alloc_w_cpt_array+0x23/0x390 [lnet]
+ lnet_dyn_add_ni.part.0+0x147/0x350 [lnet]
+ lnet_genl_parse_local_ni+0x311/0x21d0 [lnet]
+
+The write is the list_del() of ni_recovery. Without KASAN or
+
+list debugging this is silent memory corruption. In our run it ended
+
+in a GPF in qlist_free_all() soon after.
+
+Root cause
+
+lnet_clear_zombies_nis_locked() does this:
+
+	checks that ni_refs is zero,
+
+	calls lnd_shutdown() with no LNet locks held,
+
+	frees the NI with lnet_ni_free().
+
+During step 2 the LND can still fail sends on this NI.
+
+lnet_handle_local_failure() then calls
+
+lnet_ni_add_to_recoveryq_locked(), which takes a new ref on the
+
+NI and puts it on ln_mt_localNIRecovq. The ref was already
+
+checked, so the NI is freed anyway, and it stays on the queue.
+
+This came in with LU-9120 (70616605dd "lnet: handle local ni
+
+failure").
+
+Reproducer
+
+Needs a two node tcp setup. Make the remote peer connect while the
+
+local net is deleted, so that the peer create is in progress when
+
+ksocknal_shutdown() runs:
+
+lctl set_param fail_loc=LNET_PEER_ADD_DELAY,once fail_val=10   # new fault point
+# on the remote node
+lctl ping local NID>
+# on the local node, after the fail_loc fires
+lnetctl net del --net tcp
+
+On a KASAN kernel this crashes within seconds. sanity-lnet test_116
+
+does this.
+
+--- Comment (gerrit, Fri, 11 Dec 2026 00:21:32 +0000) ---
+"Oleg Drokin " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72511
+
+Subject: LU-21535 lnet: do not queue a deleted NI for recovery
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 5a746c1a4f4675817e19654efc21ee7121ab3a46

@@ -1,0 +1,83 @@
+Key:        LU-21536
+Summary:    lnet: deadlock between net add (ioctl) and net delete
+Link:       https://jira.whamcloud.com/browse/LU-21536
+Type:       Bug
+Priority:   Major
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Oleg Drokin
+Created:    Fri, 11 Dec 2026 00:00:16 +0000
+Updated:    Fri, 11 Dec 2026 00:21:33 +0000
+
+--- Description ---
+Problem
+
+A net add through the ioctl interface, run while a net delete waits
+
+for the LND to shut down, can hang three threads forever. Any later
+
+lnetctl or lctl command that needs ln_api_mutex then hangs too.
+
+The node needs a reboot.
+
+Stacks seen on a hung node (rocky9, socklnd):
+
+lnetctl (net del)      ksocknal_shutdown 
+
+Root cause
+
+LU-15616 (22de0bd145b6 "lnet: ln_api_mutex deadlocks") made
+
+lnet_clear_zombies_nis_locked() drop ln_api_mutex around
+
+lnd_shutdown(), but it still holds ln_lnd_mutex there. This
+
+leaves a cycle:
+
+	T1 (net delete) holds ln_lnd_mutex. lnd_shutdown() waits
+
+for all LND peers to go away.
+
+	T2 (ioctl net add) holds ln_api_mutex and waits for
+
+ln_lnd_mutex in lnet_load_lnd().
+
+	T3 (LND thread) holds a peer that T1 waits for. It waits for
+
+ln_api_mutex in lnet_peerni_by_nid_locked() to create a new
+
+peer.
+
+lnetctl import --old-api and the legacy networks= /
+
+ip2nets setup use this path. The netlink lnetctl net add
+
+loads the LND before it takes ln_api_mutex, so it usually does
+
+not hit the hang.
+
+Reproducer
+
+As for LU-XXXXX (the recovery queue UAF), with the
+
+LNET_PEER_ADD_DELAY fault point, then during the delete:
+
+lnetctl net del --net tcp &
+sleep 1
+lnetctl import --old-api net-tcp1.yaml &   # adds tcp1
+
+Both commands hang. sanity-lnet test_117 does this.
+
+--- Comment (gerrit, Fri, 11 Dec 2026 00:21:33 +0000) ---
+"Oleg Drokin " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72512
+
+Subject: LU-21536 lnet: avoid deadlock of net add with net delete
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: d95df729f3dd6eb34153914876a5d522765c7aa6

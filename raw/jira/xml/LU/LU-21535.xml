@@ -1,0 +1,133 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21535] lnet: use-after-free of deleted NI in lnet_recover_local_nis()</title>
+                <link>https://jira.whamcloud.com/browse/LU-21535</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Problem"&gt;&lt;/a&gt;Problem&lt;/h3&gt;
+
+&lt;p&gt;When a net is deleted while a send on that net fails, the NI is freed&lt;br/&gt;
+while it is still on the local NI recovery queue. The monitor thread&lt;br/&gt;
+then writes to the freed NI.&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;BUG: KASAN: slab-use-after-free in lnet_recover_local_nis.constprop.0+0x11f/0xbe0 [lnet]
+Write of size 8 at addr ffff88811a9eb818 by task monitor_thread/11961
+Call Trace:
+ kasan_report+0x90/0xc0
+ lnet_recover_local_nis.constprop.0+0x11f/0xbe0 [lnet]
+ lnet_monitor_thread+0x187/0x2d0 [lnet]
+
+Freed by task 12128:
+ kfree+0xe5/0x3d0
+ lnet_clear_zombies_nis_locked+0x36b/0x460 [lnet]
+ lnet_shutdown_lndni+0xce/0xf0 [lnet]
+ lnet_shutdown_lndnet+0xbb/0x130 [lnet]
+ lnet_dyn_del_net+0x2dc/0x330 [lnet]
+ lnet_net_cmd+0x710/0xca0 [lnet]
+
+Allocated by task 11965:
+ lnet_ni_alloc_common+0x9b/0x7b0 [lnet]
+ lnet_ni_alloc_w_cpt_array+0x23/0x390 [lnet]
+ lnet_dyn_add_ni.part.0+0x147/0x350 [lnet]
+ lnet_genl_parse_local_ni+0x311/0x21d0 [lnet]
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;The write is the &lt;tt&gt;list_del()&lt;/tt&gt; of &lt;tt&gt;ni_recovery&lt;/tt&gt;. Without KASAN or&lt;br/&gt;
+list debugging this is silent memory corruption. In our run it ended&lt;br/&gt;
+in a GPF in &lt;tt&gt;qlist_free_all()&lt;/tt&gt; soon after.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Rootcause"&gt;&lt;/a&gt;Root cause&lt;/h3&gt;
+
+&lt;p&gt;&lt;tt&gt;lnet_clear_zombies_nis_locked()&lt;/tt&gt; does this:&lt;/p&gt;
+&lt;ol&gt;
+	&lt;li&gt;checks that &lt;tt&gt;ni_refs&lt;/tt&gt; is zero,&lt;/li&gt;
+	&lt;li&gt;calls &lt;tt&gt;lnd_shutdown()&lt;/tt&gt; with no LNet locks held,&lt;/li&gt;
+	&lt;li&gt;frees the NI with &lt;tt&gt;lnet_ni_free()&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;During step 2 the LND can still fail sends on this NI.&lt;br/&gt;
+&lt;tt&gt;lnet_handle_local_failure()&lt;/tt&gt; then calls&lt;br/&gt;
+&lt;tt&gt;lnet_ni_add_to_recoveryq_locked()&lt;/tt&gt;, which takes a new ref on the&lt;br/&gt;
+NI and puts it on &lt;tt&gt;ln_mt_localNIRecovq&lt;/tt&gt;. The ref was already&lt;br/&gt;
+checked, so the NI is freed anyway, and it stays on the queue.&lt;/p&gt;
+
+&lt;p&gt;This came in with &lt;a href="https://jira.whamcloud.com/browse/LU-9120" title="LNet Network Health Feature" class="issue-link" data-issue-key="LU-9120"&gt;&lt;del&gt;LU-9120&lt;/del&gt;&lt;/a&gt; (70616605dd "lnet: handle local ni&lt;br/&gt;
+failure").&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Reproducer"&gt;&lt;/a&gt;Reproducer&lt;/h3&gt;
+
+&lt;p&gt;Needs a two node tcp setup. Make the remote peer connect while the&lt;br/&gt;
+local net is deleted, so that the peer create is in progress when&lt;br/&gt;
+&lt;tt&gt;ksocknal_shutdown()&lt;/tt&gt; runs:&lt;/p&gt;
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-bash"&gt;
+lctl set_param fail_loc=LNET_PEER_ADD_DELAY,once fail_val=10   &lt;span class="code-comment"&gt;# new fault point
+&lt;/span&gt;&lt;span class="code-comment"&gt;# on the remote node
+&lt;/span&gt;lctl ping &amp;lt;&lt;span class="code-object"&gt;local&lt;/span&gt; NID&amp;gt;
+&lt;span class="code-comment"&gt;# on the &lt;span class="code-object"&gt;local&lt;/span&gt; node, after the fail_loc fires
+&lt;/span&gt;lnetctl net del --net tcp
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+&lt;p&gt;On a KASAN kernel this crashes within seconds. sanity-lnet test_116&lt;br/&gt;
+does this.&lt;/p&gt;</description>
+                <environment />
+        <key id="101374">LU-21535</key>
+            <summary>lnet: use-after-free of deleted NI in lnet_recover_local_nis()</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="3" iconUrl="https://jira.whamcloud.com/images/icons/priorities/major.svg">Major</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="green">Oleg Drokin</reporter>
+                        <labels>
+                    </labels>
+                <created>Thu, 10 Dec 2026 23:59:09 +0000</created>
+                <updated>Fri, 11 Dec 2026 00:21:32 +0000</updated>
+                                            <version>Lustre 2.17.0</version>
+                    <version>Lustre 2.18.0</version>
+                                                        <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="508848" author="gerrit" created="Fri, 11 Dec 2026 00:21:32 +0000">&lt;p&gt;"Oleg Drokin &amp;lt;green@whamcloud.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/72511" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/72511&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21535" title="lnet: use-after-free of deleted NI in lnet_recover_local_nis()" class="issue-link" data-issue-key="LU-21535"&gt;LU-21535&lt;/a&gt; lnet: do not queue a deleted NI for recovery&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 5a746c1a4f4675817e19654efc21ee7121ab3a46&lt;/p&gt;</comment>
+                    </comments>
+                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i075ev:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

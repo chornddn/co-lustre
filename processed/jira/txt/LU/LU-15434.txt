@@ -3,13 +3,12 @@ Summary:    evicted client can return stale data from a mirrored file
 Link:       https://jira.whamcloud.com/browse/LU-15434
 Type:       Bug
 Priority:   Minor
-Status:     Resolved
-Resolution: Duplicate
+Status:     Reopened
+Resolution: Unresolved
 Assignee:   WC Triage
 Reporter:   Alex Zhuravlev
 Created:    Tue, 11 Jan 2022 13:40:38 +0000
-Updated:    Mon, 25 Jul 2022 14:33:31 +0000
-Resolved:   Mon, 25 Jul 2022 14:33:31 +0000
+Updated:    Thu, 10 Dec 2026 23:15:52 +0000
 Labels:     flr-improvement
 Links:      Duplicate: duplicates LU-15431
 
@@ -19,6 +18,70 @@ OST_READ doesn't check layout version
 	evicted from MDS client doesn't notice layout change
 
 	such a client can return stale data to userspace
+
+--- Comment (gerrit, Thu, 10 Dec 2026 23:15:52 +0000) ---
+"Patrick Farrell " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72507
+
+Subject: LU-15434 flr: end the write era of stale mirrors
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: dffdc65c550fde7e6547da100d665687de108af0
+
+--- Comment (gerrit, Thu, 10 Dec 2026 23:15:51 +0000) ---
+"Patrick Farrell " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72506
+
+Subject: LU-15434 flr: check the layout version of reads
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 4fd4b9b1f949e50ec1663aef5acb0bd931b2c606
+
+--- Comment (paf0186, Thu, 10 Dec 2026 22:02:17 +0000) ---
+I reproduced this on master d3c4863212, which has the LU-15431 fix (fe2fafa1af "llite: skip fast reads if layout is invalid"). That fix depends on the client seeing the layout lock cancelled. An evicted client that has not yet noticed its eviction never gets the cancellation, so it keeps its cached layout and keeps reading the mirror that went stale. Nothing on the OST stops it: osc_build_rpc() only sends the layout version for writes, and ofd_verify_layout_version() is only called from ofd_preprw_write() and the punch path, never for reads. So I am reopening this one rather than leaving it as a duplicate.
+
+Setup: one MDS, one OSS with OST0000 and OST0001, clients A and B on separate nodes.
+
+1. On B:
+
+lfs mirror create -N -i0 --flags=prefwr -N -i1 --flags=prefrd $F
+(write 4KiB of 'A' to $F)
+lfs mirror resync $F
+
+prefrd steers reads to mirror 2 (OST0001), prefwr makes mirror 1 the write primary.
+
+2. On A, open $F once and keep it open, read it (gets AAAA from OST0001).
+
+3. On A, cut it off from the MDS only:
+
+lctl net_drop_add -s '*' -d  -r 1
+lctl net_drop_add -s  -d '*' -r 1
+
+4. On B, overwrite $F with 'B' (dd conv=notrunc oflag=direct). The write intent waits for A's layout lock, and the MDS evicts A:
+
+LustreError: lustre-MDT0000: A client on nid 192.168.100.112@tcp was evicted due to a lock blocking callback time out: rc -110
+
+The layout is now gen 6, lcm_flags wp, mirror 2 init,stale,prefrd. B reads BBBB.
+
+5. On A, read again from the same fd: buffered, then O_DIRECT, then buffered after lctl set_param ldlm.namespaces.osc.lru_size=clear.
+
+What A returns, with no error:
+
+buffered read 4096: AAAAAAAAAAAAAAAA
+direct read 4096: AAAAAAAAAAAAAAAA
+buffered read 4096: AAAAAAAAAAAAAAAA
+
+OST0001 read_bytes went from 2 to 4 samples, so the stale mirror's OST served these reads. A's MDC import stayed CONNECTING the whole time. The same steps without the drop rules give BBBB on all three reads from OST0000, so a connected client is fine.
+
+The extent locks A holds on the stale mirror's objects are never revoked either, so its page cache stays valid as well. I have a sanity-flr test for this and will post it with a fix under this ticket.
 
 --- Comment (paf0186, Tue, 11 Jan 2022 14:57:19 +0000) ---
 One comment: It seems like this could probably be fixed by the whatever fixes LU-15431.
