@@ -7,17 +7,18 @@ Branch:     master
 Status:     NEW
 Owner:      Ronnie Sahlberg
 Created:    2026-07-31 02:07:51.000000000
-Updated:    2026-12-10 23:24:32.000000000
-Patch Set:  23
-Insertions: +3536
+Updated:    2026-12-11 15:58:22.000000000
+Patch Set:  24
+Insertions: +3622
 Deletions:  -4
-Comments:   734 (0 unresolved)
+Comments:   752 (0 unresolved)
 Topic:      pt_ecro
+Hashtags:   pw_shepherd
 
 --- Labels ---
   Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: (no votes)
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Nikos Papakonstantinou, Lustre RISC-V Builder, Gerrit AI review for Lustre
@@ -26,107 +27,96 @@ Topic:      pt_ecro
 --- Commit Message ---
 LU-20541 lfs: implement migrate_stripe command
 
-Add "lfs migrate_stripe" to move the OST objects ("stripes") of a
-file that live on one OST onto another OST, using a single-stripe
-volatile partner and llapi_fswap_layout_fids(), so an OST can be
-drained or a bad OST repaired without rewriting the rest of each
-file's layout.  Multiple FILE operands are migrated in turn with the
-same options, which is what draining an OST of many files needs.
+This adds "lfs migrate_stripe", which moves the OST objects of files
+from one OST to another without rewriting the rest of each file's
+layout. It is used to drain an OST, or to move objects off a failed
+one. Each object is copied to a single-stripe volatile file and
+swapped in with llapi_fswap_layout_fids(). Several files can be given
+in one command.
 
--i/--input selects the OST the stripes are moved off, not a stripe
-index: with many files the stripe that holds the data of one OST
-differs from file to file, so every stripe on the input OST is
-migrated, including repeats of the OST within a component or across
-components, unless -I/--component-id restricts the scan to one
-component. -o/--output is the OST the new objects are created on.
+-i/--input is the OST to move objects off, and -o/--output the OST to
+move them to. Every object of the file on that OST is moved, also
+when the OST is used more than once in a component or in several
+components.
 
-The stripe is copied object to object with the OBJECT I/O scope
-(LU-20802) on both files: the source object is read, and the
-single-stripe volatile written, at the same object offsets, skipping
-holes with SEEK_DATA and SEEK_HOLE, and the volatile object gets the
-size of the source object from SEEK_END, so no file offset to object
-offset arithmetic is done here.  The I/O goes through the source fd,
-which holds the group lock of --block.  The client refuses OBJECT
-I/O for encrypted files and compressed components, so those fail
-with EOPNOTSUPP for now; a client without the I/O scope ioctl stops
-at the first file.
+The object is copied with OBJECT I/O, at the same object offsets in
+the source and the volatile, skipping holes with SEEK_DATA and
+SEEK_HOLE, and the copy gets the source object's size from SEEK_END.
+OBJECT I/O does not support encrypted files or compressed components,
+so those fail with EOPNOTSUPP for now.
 
-Without --output, each stripe goes to the least used OST, by fraction
-of its space, that is usable, in the component's pool (all OSTs if the
-pool has none, as on the MDS) and holds no other stripe of the
-component, outside the failure domains of the rest of the stripe's EC
-raid set (data and parity) and of the other mirrors over the same
-extent. If no OST is outside those failure domains, one is used
-anyway, with a warning. When the component has a stripe on every such
-OST, as a file striped over all OSTs does, the least used one that
-holds no other mirror and no other piece of the raid set is
-overstriped, with a warning. The space moved is counted, so many files
-spread over the OSTs. With --output, the given OST is used and none of
-these checks are made.
+Without --output, the target is the least used OST in the component's
+pool that holds no other stripe of the component and is outside the
+failure domains of the other mirrors and of the rest of the EC raid
+set. If no OST is outside those failure domains, one is used anyway
+with a warning, and if every OST already holds a stripe of the
+component, the least used one is overstriped with a warning. The space
+moved is counted, so many files spread over the OSTs. With --output,
+the given OST is used without these checks.
 
-The default mode takes a read lease and swaps at lease close, as lfs
-migrate --non-block does, rather than under a group lock: the layout
-write intent of a group lock marks the other mirrors of an FLR file
-and the parity of an EC file stale, which changes the data version. So
---block is not used for a file with more than one mirror, nor for one
-with a component that has no objects, as the write intent would create
-them, maybe on the OST being drained. The copy stops once a writer
-breaks the lease, rather than finishing a copy the swap would refuse.
+By default the copy runs under a read lease and the swap is done at
+lease close, as with lfs migrate --non-block; a writer that breaks the
+lease stops the copy. -b/--block holds a group lock across the copy
+and the swap instead, as lfs migrate --block does. The write intent of
+a group lock would mark the other mirrors and the EC parity stale, and
+create the objects of components that have none, maybe on the OST
+being drained, so a file with more than one mirror, or with a
+component without objects, is migrated without --block.
 
--b/--block holds a group lock across copy and swap, as "lfs migrate
---block" does. The source object, its size included, is read after
-dv_src is taken, so a write after it changes the data version and
-fails the swap rather than leaving the new stripe short. The volatile,
-created with llapi_layout_file_open_volatile(), is given the source's
-uid/gid so the space it uses while the copy runs is charged to the
-right user. The copy is synced before the swap, as lfs migrate does,
-so an OST failover after the swap cannot lose it. The MDS takes the
-target OST as a starting index, so the copy is checked to be on it: if
-the OST is full or takes no new objects, a target given with --output
-fails the stripe, and a chosen one is left out for the rest of the run
-and another is chosen. The copy uses a 16 MiB buffer whatever the
-stripe size.
+The volatile gets the uid and gid of the source, so the space it uses
+during the copy is charged to the right user, and the copy is synced
+before the swap, as lfs migrate does. The MDS takes the target OST
+only as a starting index, so the copy is checked to be on it: if not,
+a target given with --output fails the stripe, and a chosen one is
+skipped for the rest of the run and another is chosen.
 
-When the source OST does not answer, or is inactive on the client, the
-stripe is read with the degraded OBJECT read
-(LL_IO_SCOPE_FL_DEGRADED), so from another mirror or rebuilt from the
-EC parity, under the lease alone, as the data version needs every OST.
-A stripe that no in-sync mirror overlaps, or whose parity is stale,
-cannot be rebuilt and fails with EIO before it is copied, and one that
-a mirror covers only in part fails with EIO in the copy, before the
-swap. A read that ends short of the object size fails the stripe
-rather than leaving a hole. The layout is read from the xattr, and the
-attributes with statx(AT_STATX_DONT_SYNC), as fstat() glimpses the
-size and waits for the unreachable OST.
+If the source OST does not answer, or is inactive on the client, the
+object is read with a degraded OBJECT read, so from another mirror or
+rebuilt from EC parity. This runs under the lease alone, as the data
+version needs every OST. An object that cannot be rebuilt, because no
+in-sync mirror covers it or its parity is stale, fails with EIO
+before the copy, and one that a mirror covers only in part fails with
+EIO before the swap. A short read fails the stripe rather than
+leaving a hole. The layout is read from the xattr and the attributes
+with statx(AT_STATX_DONT_SYNC), as fstat() would wait for the
+unreachable OST.
 
-When the MDS does not negotiate OBD_CONNECT2_ONE_OBJ_SWAP, or the
-client has no I/O scope ioctl, every file would fail the same way, so
-stop at the first one instead of copying the remaining files. DoM and
-foreign (HSM, PCC) components have no OST objects and are skipped, and
-a foreign mirror does not count as a copy of an unreachable stripe.
-Parity stripes are not migrated: a file with one on the source OST
-fails with EOPNOTSUPP after its data stripes are moved, so that a
-drain does not report success while an object is left behind.
+Parity objects are migrated like data objects. If the parity component
+is stale, or its OST cannot be reached, the parity is computed from
+the data of its raid set with a degraded OBJECT read, so the moved
+object holds up-to-date parity. A parity object on an unreachable OST
+cannot be computed if the data it protects is stale.
 
-sanity-pfl 30-39 cover content, holes in the moved stripe, PFL
-offsets, size, absolute striping, root on user files, past-EOF
-components, an OST reused multiple times in a component, migrating
-multiple FILE operands in one invocation, and a plain (non-PFL)
-layout. sanity-pfl 40-42 cover the choice of target without --output:
-the least used OST, the failure domain of another mirror, and the EC
-raid set, while the domain the stripe leaves stays eligible; 43 moves
-a stripe off an unreachable OST of an FLR and an EC file, and refuses
-one with stale parity or no other copy; 44 checks that --block leaves
-components without objects alone, 45 that a stripe of a file striped
-over every OST overstripes the least used one, 46 that stripes stay in
-their pool, 47 that a copy the MDS creates on another OST fails the
-stripe or leaves the OST out, 48 that --block takes a group lock and
-fails while another is held, 49 that a stripe whose pool was destroyed
-is moved to any OST, and 50 that the default pool of the directory
-does not keep the copy off the target OST, and 51 that a DoM component
-is skipped. sanity-pcc 21m checks that a PCC-RO copy is neither moved
-nor counted as a mirror. Test 32 needs FIEMAP and is excepted on ZFS
-with LU-1941, as 24a already is.
+DoM and foreign (HSM, PCC) components have no OST objects and are
+skipped, and a foreign mirror does not count as a copy of an
+unreachable object. If the MDS does not support single-object swap
+(OBD_CONNECT2_ONE_OBJ_SWAP), or the client has no I/O scope ioctl,
+migrate_stripe stops at the first file, as every file would fail the
+same way.
+
+sanity-pfl tests:
+- 30-39: content, holes, PFL offsets, size, absolute striping, root
+  on user files, past-EOF components, an OST used more than once in
+  a component, several files in one command, and a plain layout
+- 40-42: the choice of target without --output: the least used OST,
+  the failure domain of another mirror, and the EC raid set, for a
+  data and a parity object
+- 43: moving a data and a parity object off an unreachable OST of an
+  FLR and an EC file, regenerating stale parity, and refusing a data
+  object with stale parity or no other copy
+- 44: --block leaves components without objects alone
+- 45: a file striped over every OST overstripes the least used one
+- 46: objects stay in their pool
+- 47: a copy the MDS creates on another OST fails the stripe or
+  leaves the OST out
+- 48: --block takes a group lock and fails while another is held
+- 49: an object whose pool was destroyed is moved to any OST
+- 50: the default pool of the directory does not keep the copy off
+  the target OST
+- 51: a DoM component is skipped
+sanity-pcc test_21m checks that a PCC-RO copy is neither moved nor
+counted as a mirror. sanity-pfl test_32 needs FIEMAP and is excepted
+on ZFS with LU-1941, as test_24a already is.
 
 Test-Parameters: testlist=sanity-pfl,sanity-pcc
 Assisted-by: ClaudeCode:claude-opus-5-5
@@ -3523,3 +3513,458 @@ Failed optional test review-dne-part-9 on RHEL 10.2 / x86_64 uploaded by Trevis 
 Patch Set 22:
 
 Failed optional test review-dne-part-9 on RHEL 9.8 / x86_64 uploaded by Trevis Autotest from trevis-153vm199: https://testing.whamcloud.com/test_sessions/b78b3a16-9da8-49d5-b380-98f41109d4c0 ran 11 tests.  1 tests failed: racer.
+
+--- Message (jenkins, 2026-12-11 03:51:06.000000000) ---
+Patch Set 23: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/139435/ : SUCCESS
+
+--- Message (Maloo, 2026-12-11 03:51:55.000000000) ---
+Patch Set 23:
+
+#### The following sessions will be run for Build 139435 (patch #23):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=139435&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=139435#redirect
+
+--- Message (Ronnie Sahlberg, 2026-12-11 04:25:32.000000000) ---
+Uploaded patch set 24.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-11 04:29:11.000000000) ---
+Patch Set 24:
+
+(17 comments)
+
+18 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-11 04:35:01.000000000) ---
+Patch Set 24:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-11 09:13:00.000000000) ---
+Patch Set 24: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/139490/ : SUCCESS
+
+--- Message (Maloo, 2026-12-11 09:14:26.000000000) ---
+Patch Set 24:
+
+#### The following sessions will be run for Build 139490 (patch #24):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=139490&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=139490#redirect
+
+--- Message (Autotest, 2026-12-11 09:16:38.000000000) ---
+Patch Set 23:
+
+Onyx Autotest is abandoning the following sessions because: later build 139490 found
+- Enforced review-ldiskfs-arm on el8.10-x86_64/ldiskfs servers and rocky9.8-aarch64/ldiskfs clients
+
+--- Message (Maloo, 2026-12-11 15:28:30.000000000) ---
+Patch Set 24:
+
+Failed enforced test review-ldiskfs-arm on RHEL 8.10 / x86_64, Rocky 9.8 / aarch64 uploaded by Onyx Autotest from onyx-154vm11: https://testing.whamcloud.com/test_sessions/6ee6441b-e5b7-4929-ad91-59d2aa60ead3 ran 6 tests.  1 tests failed: sanity.
+
+--- Message (patrick bot, 2026-12-11 15:37:07.000000000) ---
+Hashtag added: pw_shepherd
+
+--- Message (patrick bot, 2026-12-11 15:53:45.000000000) ---
+Patch Set 24:
+
+(1 comment)
+
+--- Message (Autotest, 2026-12-11 15:58:22.000000000) ---
+Patch Set 24:
+
+Onyx Autotest retesting enforced review-ldiskfs-arm session on el8.10-x86_64/ldiskfs servers and rocky9.8-aarch64/ldiskfs clients for build 139490 patch 24. Requested by Patrickbot because of LU-20086.

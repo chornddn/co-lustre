@@ -1,5 +1,5 @@
 Change:     67192
-Subject:    LU-19014 osc: check the linkage of extent while oe_hp set
+Subject:    LU-19014 osc: requeue an HP extent unlinked by truncate
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/67192
 Change-Id:  Ie6f9cefcbf50c02c2fdf7a26fcde874675609d10
 Project:    fs/lustre-release
@@ -7,28 +7,56 @@ Branch:     master
 Status:     NEW
 Owner:      Yang Sheng
 Created:    2026-07-13 08:28:53.000000000
-Updated:    2026-09-30 07:12:42.000000000
-Patch Set:  2
-Insertions: +15
-Deletions:  -16
+Updated:    2026-12-11 11:38:30.000000000
+Patch Set:  3
+Insertions: +76
+Deletions:  -17
 Comments:   16 (7 unresolved)
 
 --- Labels ---
   Code-Review: (no votes)
-  Verified: jenkins: +1; Maloo: +1
+  Patch-Lock: (no votes)
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Lustre RISC-V Builder, Gerrit AI review for Lustre
   REVIEWER: Andreas Dilger, Mikhail Pershin, Alex Zhuravlev, Qian Yingjin, Patrick Farrell
 
 --- Commit Message ---
-LU-19014 osc: check the linkage of extent while oe_hp set
+LU-19014 osc: requeue an HP extent unlinked by truncate
 
-An extent must be linked to its object when the oe_hp was set.
-However, it could be set before writeback. Meantime, aother
-thread might remove it from the list (e.g. truncate). So we
-would leave an extent in an inconsistent state.
+osc_cache_truncate_start() takes a cached extent off its list,
+including one queued for high priority writeback, and
+osc_cache_truncate_end() puts it back in OES_CACHE without linking
+it to oo_hp_exts again, though oe_hp stays set. Such an extent is
+on no list, so no RPC is built for it, and
+osc_cache_writeback_range() skips it as it thinks another thread
+has queued it already. A thread that waits for the extent, e.g. an
+fsync or a lock cancel, hangs.
 
+Link an HP extent to oo_hp_exts in osc_cache_truncate_end(). In
+osc_cache_writeback_range(), queue an HP extent again if it is on
+no list, and still move an extent that becomes HP from the full or
+urgent list to oo_hp_exts.
+
+Also unplug asynchronously in osc_extent_release() for high
+priority IO too. It is called from ->write_end() through
+cl_io_extent_release() while the writer still holds the lock of
+pages it commits. A synchronous osc_io_unplug() builds the RPCs in
+this thread, and osc_extent_make_ready() locks every page of the
+extent in cl_page_make_ready(), so it can wait for a page lock that
+this thread holds, or that another writer holds while waiting for
+this one. The extent is still on the HP or urgent list, so ptlrpcd
+sends it at once.
+
+Add sanityn test_127 for the truncate race, with named fail_locs
+that hold the truncate after its lock enqueue, the writer before it
+adds its page to an extent, and the async unplug of the writeback
+work.
+
+Fixes: 61a01fd9b6 ("LU-17190 osc: client-side high prio I/O under blocking AST")
+Fixes: c413d2ede5 ("LU-19014 memcg: fix client hang in balance_dirty_pages()")
+Assisted-by: ClaudeCode:claude-opus-5-5
 Signed-off-by: Yang Sheng <ys@whamcloud.com>
 Change-Id: Ie6f9cefcbf50c02c2fdf7a26fcde874675609d10
 
@@ -148,3 +176,26 @@ Patch Set 2:
 Patch Set 2:
 
 (6 comments)
+
+--- Message (Yang Sheng, 2026-12-11 06:34:24.000000000) ---
+Uploaded patch set 3.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-11 06:37:27.000000000) ---
+Patch Set 3:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-11 06:41:01.000000000) ---
+Patch Set 3:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-12-11 11:37:47.000000000) ---
+Patch Set 3: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/139499/ : SUCCESS

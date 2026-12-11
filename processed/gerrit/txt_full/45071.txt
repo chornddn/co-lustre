@@ -7,17 +7,17 @@ Branch:     master
 Status:     NEW
 Owner:      Hongchao Zhang
 Created:    2021-09-28 07:51:49.000000000
-Updated:    2026-12-10 11:44:48.000000000
-Patch Set:  13
-Insertions: +975
+Updated:    2026-12-11 14:27:53.000000000
+Patch Set:  14
+Insertions: +1054
 Deletions:  -185
-Comments:   147 (4 unresolved)
+Comments:   160 (0 unresolved)
 Hashtags:   pw_shepherd
 
 --- Labels ---
   Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: Maloo: +1; jenkins: +1
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Sonia Sharma, Gerrit AI review for Lustre
@@ -30,21 +30,73 @@ A FID lookup fails with -EIO when the IAM data of an OI file is
 corrupted.  The only fix is an unmount and a manual remove of the
 file, which loses every mapping it held.
 
-Mark the container corrupted and let a work item rebuild it.  The
-work runs without a journal handle.  Remove the entry and create
-it again in one transaction, in the order journal handle, then
-directory lock, as the rest of the OSD does.  Start an OI scrub
-with SS_RESET to refill the new file, and scan again if a scan
-that is already running cannot be joined.  At mount, create the
-OI files that the scrub file expects and that are missing,
-instead of trusting a smaller count.  The lookup that found the
-corruption returns -EINPROGRESS so the caller retries.  The old
-container stays until a scan that started after the rebuild
-completes with no failure, so no FID is lost while the scrub
-runs.  Also fix a negative dentry leak in osd_oi_index_open().
-Add the OSD_IAM_ROOT_CORRUPT and OSD_IAM_LEAF_CORRUPT named
-fault points and sanity-scrub test_24.
+Mark the container corrupted and let a work item rebuild it, one
+OI file at a time: the file the failed lookup used, not every OI
+file of the target.  The work does not run in the caller's
+transaction.  Remove the entry and create it again in one
+transaction, in the order journal handle, then directory lock, as
+the rest of the OSD does, so a crash leaves either the old name
+or the new one.  An error after the old name is unlinked aborts
+that transaction instead of committing half of it: committing
+would leave the table on an inode whose name is gone, while the
+orphan list can free it under the running target.  On a full
+filesystem, where the create fails with -ENOSPC or -EDQUOT, that
+means errors=remount-ro rather than an OI file missing from disk.
 
+The new file starts empty and an OI scrub with SS_RESET refills
+it.  A scan that is already running is asked to scan again, and a
+scan that cannot be joined is waited for and started again.
+Until that scan completes the old container stays in memory and
+lookups still consult it: FIDs are only added to and removed from
+the new file, so a FID the scrub has not reached yet is still
+found in the old one and the lookup succeeds instead of returning
+-EINPROGRESS.  Only a scan that started after the rebuild and
+completed without failure releases the old container, so no
+mapping is lost during the scan.  A FID that both files miss is
+reported as missing only once such a scan completed: while one
+runs, or after it failed, the mapping is unknown and the lookup
+keeps its error.  The retry error is for lookups only: insert,
+delete and update keep the error they got and abort their
+transaction.
+
+A scan that has to run again for a file replaced after it started
+records those files in the scrub file before it restarts, so a
+target that stops during the restart still knows at the next
+mount that they are not refilled, and the FIDs it had not reached
+are retried instead of reported as missing.
+
+A file that is corrupted again while the container from an
+earlier rebuild is still in use waits for that container to be
+retired before it is replaced, so the fallback is not dropped
+while the scan still needs it.  The scan is kept running
+meanwhile, or the old container would never go away.
+
+While an OI file is being rebuilt the scan no longer skips
+objects that carry LDISKFS_STATE_LUSTRE_NOSCRUB, so their
+mappings reach the new file.  od_oi_rebuilding stays set until
+the old container is retired, not only while the files are
+swapped.  osd_scrub_start() waits for a scrub thread that is
+exiting instead of reporting success.
+
+At mount, create the OI files that the scrub file expects and
+that are missing, instead of trusting a smaller count, so a crash
+between the rebuild and the restart of the scan is recovered.
+
+Also stop the rebuild work and free the OI tables when the device
+setup fails after them, and fix a negative dentry leak in
+osd_oi_index_open().  The containers carry a new
+iam_container_flags flag set, which the IAM and OI code uses to
+tell an OI container from other indexes.
+
+Add the OSD_IAM_ROOT_CORRUPT and OSD_IAM_LEAF_CORRUPT named fault
+points.  sanity-scrub test_24 corrupts the root of an OI file,
+then a leaf of it, and checks that the fault point is hit, that
+the file is rebuilt, that the scrub completes, and that every FID
+is found again after a remount.  It tells a hit from the
+CFS_FAILED bit of fail_loc, because libcfs rate limits the
+console line of a named fault point.
+
+Test-Parameters: testlist=sanity-scrub
 Signed-off-by: Hongchao Zhang <hongchao@whamcloud.com>
 Assisted-by: DeepSeek:V4.1-Flash-1017 llm_code_and_review_tools
 Change-Id: Id16414455aa7da928e86a78cc47f7db2d6f7550b
@@ -2120,3 +2172,145 @@ Patch Set 13:
 AI code review results below, please doublecheck
 
 Some concerns, see inline comments. The rescan path in osd_scrub_main() can leave a partly refilled OI file with no record that it needs refilling, so FIDs can be reported as missing after a remount.
+
+--- Message (Hongchao Zhang, 2026-12-11 10:17:37.000000000) ---
+Uploaded patch set 14.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Hongchao Zhang, 2026-12-11 10:17:43.000000000) ---
+Patch Set 13:
+
+(4 comments)
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-11 10:21:11.000000000) ---
+Patch Set 14:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-11 10:27:09.000000000) ---
+Patch Set 14:
+
+(9 comments)
+
+9 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-11 14:26:32.000000000) ---
+Patch Set 14: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/139521/ : SUCCESS
+
+--- Message (Maloo, 2026-12-11 14:27:53.000000000) ---
+Patch Set 14:
+
+#### The following sessions will be run for Build 139521 (patch #14):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=139521&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=139521#redirect

@@ -1,0 +1,142 @@
+Change:     72518
+Subject:    LU-21501 llite: add degraded OBJECT I/O read of EC parity
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72518
+Change-Id:  I32a5a1d0c45e2fa38312c1480c08271ad12052db
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      Ronnie Sahlberg
+Created:    2026-12-11 04:25:32.000000000
+Updated:    2026-12-11 15:42:31.000000000
+Patch Set:  1
+Insertions: +1122
+Deletions:  -95
+Comments:   4 (0 unresolved)
+Topic:      pt_ecro
+Hashtags:   pw_shepherd
+
+--- Labels ---
+  Code-Review: (no votes)
+  Patch-Lock: (no votes)
+  Verified: jenkins: +1
+
+--- Reviewers ---
+  REVIEWER: Andreas Dilger, Patrick Farrell, Keguang Xu
+
+--- Commit Message ---
+LU-21501 llite: add degraded OBJECT I/O read of EC parity
+
+This adds support for degraded reads of EC parity objects in
+IO_SCOPE_OBJECT. If the OST object is unavailable, or its component is
+stale, the parity is computed from the data of its raid set.
+
+Add lov_ec_encoder_init(), lov_ec_encode() and lov_ec_encoder_fini()
+to compute the parity of a raid set in the kernel. They use the same
+Cauchy matrix as lfs mirror resync, so they produce the same bytes.
+For a raid set with one data stripe, each parity is a copy of the
+data. Kernel resync and immediate write can use them later.
+
+cl_object_obj_range() now also maps an offset in a parity object to
+the data it protects, with ec_parity_to_data(): the file offset of
+the data, k, p, and which parity the object holds. A degraded read of
+a parity object no longer waits for its OST. It reads the k data
+stripes in FILE scope, so an unreadable data stripe is rebuilt, and
+computes the parity a page at a time. Data outside the component or
+past the end of the file counts as zeros.
+
+A parity object is as long as the longest data stripe of its raid set
+in the last row, as lfs mirror resync writes it apart from rounding
+up to the 4096 byte block size. The parity objects of a one byte file
+are one byte long.
+
+A degraded read of a parity object in a stale component always
+computes the parity, even when its OST answers, so it returns the
+parity of the current data. Writing that back regenerates the object,
+so a parity object can be resynced or replaced by reading it and
+writing it back in OBJECT scope. SEEK_END of a stale parity object
+returns the computed size, as for an unreachable one.
+
+A degraded SEEK_DATA or SEEK_HOLE now reports holes, instead of
+treating the whole object as data. A data object has the holes of the
+file range it maps to, and a parity byte is a hole where the bytes it
+protects are holes in all k data stripes. The object bytes below the
+extent of the component are one hole. cl_object_obj_range() also
+returns the stripe size and the file stride between the stripe units
+of an object, so one FILE seek can skip many stripe units instead of
+one seek per stripe unit. The mapping moves to lov_lsm_obj_range(),
+which works on a bare layout.
+
+These seeks do not wait for an OST when another mirror or EC parity
+can stand in for it. ll_lseek() gets a nowait mode, and a new
+ci_lseek_nowait flag sends the LSEEK RPCs with no delay. In that mode
+a lock that fails with -ESHUTDOWN, -ENOTCONN or -ETIMEDOUT, as on an
+inactive OST, moves on to the next mirror, as -EAGAIN does. A range
+whose holes cannot be found is reported as data. An object with no
+other copy still waits for its OST, as file I/O does. With this, a
+copy loop in OBJECT scope can skip holes, which lfs mirror resync
+today finds by checking the data in userspace.
+
+A degraded read still needs the file size, which it gets with a
+glimpse. The glimpse fails if every mirror, including the parity, has
+an OST that cannot be reached.
+
+sanity-flr test_214f now also reads a parity object on a stopped OST
+and compares it with the stored parity.
+sanity-flr test_214g covers one raid set with two parities and, with
+6 OSTs, two raid sets, on a file with a hole and an unaligned end:
+- the degraded read of every parity object matches what resync stored
+- the two parities differ
+- the computed parity object size of a one byte file, and of a file
+  that ends in stripe 1
+- a stale parity object gives the same parity with its OST up or
+  down, writing it back regenerates the object, and resync then
+  stores the same bytes
+sanity-flr test_214h checks the exact data and hole map of degraded
+seeks:
+- a parity object with its OST down
+- a stale parity object with its OST up
+- an FLR data object with its OST down
+- a 1G hole in a parity object takes few LSEEK RPCs
+sanity-flr test_214e now expects the hole below the extent of a
+component.
+
+Test-Parameters: testlist=sanity-flr ostcount=6
+Assisted-by: ClaudeCode:claude-opus-5-5
+Signed-off-by: Ronnie Sahlberg <rsahlberg@whamcloud.com>
+Change-Id: I32a5a1d0c45e2fa38312c1480c08271ad12052db
+
+--- Review History ---
+
+--- Message (Ronnie Sahlberg, 2026-12-11 04:25:32.000000000) ---
+Uploaded patch set 1.
+
+--- Message (wc-checkpatch, 2026-12-11 04:28:36.000000000) ---
+Patch Set 1:
+
+(3 comments)
+
+3 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (Ronnie Sahlberg, 2026-12-11 04:29:10.000000000) ---
+Topic set to pt_ecro
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-11 04:35:02.000000000) ---
+Patch Set 1:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-11 09:35:30.000000000) ---
+Patch Set 1: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/139491/ : SUCCESS
+
+--- Message (Patrick Farrell, 2026-12-11 15:36:51.000000000) ---
+Patch Set 1:
+
+(1 comment)
+
+--- Message (patrick bot, 2026-12-11 15:42:31.000000000) ---
+Hashtag added: pw_shepherd

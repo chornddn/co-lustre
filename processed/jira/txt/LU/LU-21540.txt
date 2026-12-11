@@ -1,0 +1,52 @@
+Key:        LU-21540
+Summary:    layout LFSCK sends LE_CONDITIONAL_DESTROY for LAST_ID on an object ID 0 slot
+Link:       https://jira.whamcloud.com/browse/LU-21540
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Oleg Drokin
+Created:    Fri, 11 Dec 2026 11:31:26 +0000
+Updated:    Fri, 11 Dec 2026 11:31:26 +0000
+
+--- Description ---
+This is follow-up work for name[0] != 0) failed" class="issue-link" data-issue-key="LU-17344">LU-17344.
+
+Background
+
+name[0] != 0) failed" class="issue-link" data-issue-key="LU-17344">LU-17344 hit an OST LBUG in ldlm_resource_get() during layout LFSCK. Change 53565 (5d0c8fed33 "name[0] != 0) failed" class="issue-link" data-issue-key="LU-17344">LU-17344 lfsck: check the validity of the res_id") stopped the LBUG on the OST. It did not fix the cause on the MDT side, and it added a new problem. The MDS-side check suggested in name[0] != 0) failed" class="issue-link" data-issue-key="LU-17344">LU-17344 was never done.
+
+Cause
+
+A layout slot with object ID 0 and a non-zero OST index converts to the IDIF LAST_ID FID of that OST, for example [0x100010000:0x0:0x0] for OST0001.
+
+When layout LFSCK phase 2 finds an orphan OST-object that claims such a slot, lfsck_layout_recreate_lovea() does not see the slot as empty, because lovea_slot_is_dummy() only accepts an all-zero slot. It sends LE_CONDITIONAL_DESTROY to the OST for the LAST_ID FID.
+
+{note}
+
+A slot with object ID 0 in a normal (non-IDIF) sequence does not reach LAST_ID. Because of the ost_id union it reads back as an MDT0 ostid with id = sequence. Only an all-zero ost_id with a non-zero OST index gives the LAST_ID FID.{note}
+
+Symptoms
+
+	OSTs without 5d0c8fed33 (b2_15 and older) LBUG in ldlm_resource_get().
+
+	OSTs with 5d0c8fed33 print the message below and return -EIO from lfsck_layout_slave_conditional_destroy() without putting the object reference:
+
+res_id [0x0:0x0:0x0] built by the FID [0x100010000:0x0:0x0] is invalid
+
+At umount the OSS then LBUGs:
+
+ofd_fini() ASSERTION( atomic_read(&d->ld_ref) == 0 ) failed
+
+	The MDT counts the orphan in failed_phase2 and never puts it back. The file keeps the bad slot, and its data on that OST is lost from the file.
+
+	A client that reads the file LBUGs in ldlm_resource_get() via osc_enqueue_base(). This needs its own ticket.
+
+How to reproduce
+
+Single node, 1 MDT, 2 OSTs. A test-only fail_loc in lod_attr_set() zeroes l_ost_oi of the first slot of a file on OST0001 and keeps l_ost_idx. After a remount, run:
+
+lctl lfsck_start -M -MDT0000 -t layout -r -o -c
+
+On master: repaired_orphan: 0, failed_phase2: 1, the error above on OST0001, and the ofd_fini() LBUG at umount.

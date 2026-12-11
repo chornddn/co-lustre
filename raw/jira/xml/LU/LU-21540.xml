@@ -1,0 +1,100 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21540] layout LFSCK sends LE_CONDITIONAL_DESTROY for LAST_ID on an object ID 0 slot</title>
+                <link>https://jira.whamcloud.com/browse/LU-21540</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;This is follow-up work for &lt;a href="https://jira.whamcloud.com/browse/LU-17344" title="ldlm_resource_get() ASSERTION(name-&amp;gt;name[0] != 0) failed" class="issue-link" data-issue-key="LU-17344"&gt;&lt;del&gt;LU-17344&lt;/del&gt;&lt;/a&gt;.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Background"&gt;&lt;/a&gt;Background&lt;/h2&gt;
+
+&lt;p&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-17344" title="ldlm_resource_get() ASSERTION(name-&amp;gt;name[0] != 0) failed" class="issue-link" data-issue-key="LU-17344"&gt;&lt;del&gt;LU-17344&lt;/del&gt;&lt;/a&gt; hit an OST LBUG in &lt;tt&gt;ldlm_resource_get()&lt;/tt&gt; during layout LFSCK. Change &lt;a href="https://review.whamcloud.com/53565" class="external-link" target="_blank" rel="nofollow noopener"&gt;53565&lt;/a&gt; (5d0c8fed33 "&lt;a href="https://jira.whamcloud.com/browse/LU-17344" title="ldlm_resource_get() ASSERTION(name-&amp;gt;name[0] != 0) failed" class="issue-link" data-issue-key="LU-17344"&gt;&lt;del&gt;LU-17344&lt;/del&gt;&lt;/a&gt; lfsck: check the validity of the res_id") stopped the LBUG on the OST. It did not fix the cause on the MDT side, and it added a new problem. The MDS-side check suggested in &lt;a href="https://jira.whamcloud.com/browse/LU-17344" title="ldlm_resource_get() ASSERTION(name-&amp;gt;name[0] != 0) failed" class="issue-link" data-issue-key="LU-17344"&gt;&lt;del&gt;LU-17344&lt;/del&gt;&lt;/a&gt; was never done.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Cause"&gt;&lt;/a&gt;Cause&lt;/h2&gt;
+
+&lt;p&gt;A layout slot with object ID 0 and a non-zero OST index converts to the IDIF LAST_ID FID of that OST, for example &lt;tt&gt;&lt;span class="error"&gt;&amp;#91;0x100010000:0x0:0x0&amp;#93;&lt;/span&gt;&lt;/tt&gt; for OST0001.&lt;/p&gt;
+
+&lt;p&gt;When layout LFSCK phase 2 finds an orphan OST-object that claims such a slot, &lt;tt&gt;lfsck_layout_recreate_lovea()&lt;/tt&gt; does not see the slot as empty, because &lt;tt&gt;lovea_slot_is_dummy()&lt;/tt&gt; only accepts an all-zero slot. It sends &lt;tt&gt;LE_CONDITIONAL_DESTROY&lt;/tt&gt; to the OST for the LAST_ID FID.&lt;/p&gt;
+
+{note}&lt;br/&gt;
+A slot with object ID 0 in a normal (non-IDIF) sequence does not reach LAST_ID. Because of the &lt;tt&gt;ost_id&lt;/tt&gt; union it reads back as an MDT0 ostid with id = sequence. Only an all-zero &lt;tt&gt;ost_id&lt;/tt&gt; with a non-zero OST index gives the LAST_ID FID.{note}
+
+&lt;h2&gt;&lt;a name="Symptoms"&gt;&lt;/a&gt;Symptoms&lt;/h2&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;OSTs without 5d0c8fed33 (b2_15 and older) LBUG in &lt;tt&gt;ldlm_resource_get()&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;OSTs with 5d0c8fed33 print the message below and return &lt;tt&gt;-EIO&lt;/tt&gt; from &lt;tt&gt;lfsck_layout_slave_conditional_destroy()&lt;/tt&gt; without putting the object reference:
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;res_id [0x0:0x0:0x0] built by the FID [0x100010000:0x0:0x0] is invalid
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+&lt;p&gt;At umount the OSS then LBUGs:&lt;/p&gt;
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;ofd_fini() ASSERTION( atomic_read(&amp;amp;d-&amp;gt;ld_ref) == 0 ) failed
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;&lt;/li&gt;
+	&lt;li&gt;The MDT counts the orphan in &lt;tt&gt;failed_phase2&lt;/tt&gt; and never puts it back. The file keeps the bad slot, and its data on that OST is lost from the file.&lt;/li&gt;
+	&lt;li&gt;A client that reads the file LBUGs in &lt;tt&gt;ldlm_resource_get()&lt;/tt&gt; via &lt;tt&gt;osc_enqueue_base()&lt;/tt&gt;. This needs its own ticket.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h2&gt;&lt;a name="Howtoreproduce"&gt;&lt;/a&gt;How to reproduce&lt;/h2&gt;
+
+&lt;p&gt;Single node, 1 MDT, 2 OSTs. A test-only fail_loc in &lt;tt&gt;lod_attr_set()&lt;/tt&gt; zeroes &lt;tt&gt;l_ost_oi&lt;/tt&gt; of the first slot of a file on OST0001 and keeps &lt;tt&gt;l_ost_idx&lt;/tt&gt;. After a remount, run:&lt;/p&gt;
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;lctl lfsck_start -M &amp;lt;fsname&amp;gt;-MDT0000 -t layout -r -o -c
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+&lt;p&gt;On master: &lt;tt&gt;repaired_orphan: 0&lt;/tt&gt;, &lt;tt&gt;failed_phase2: 1&lt;/tt&gt;, the error above on OST0001, and the &lt;tt&gt;ofd_fini()&lt;/tt&gt; LBUG at umount.&lt;/p&gt;</description>
+                <environment />
+        <key id="101380">LU-21540</key>
+            <summary>layout LFSCK sends LE_CONDITIONAL_DESTROY for LAST_ID on an object ID 0 slot</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="green">Oleg Drokin</reporter>
+                        <labels>
+                    </labels>
+                <created>Fri, 11 Dec 2026 11:31:26 +0000</created>
+                <updated>Fri, 11 Dec 2026 11:31:26 +0000</updated>
+                                            <version>Lustre 2.16.0</version>
+                    <version>Lustre 2.17.0</version>
+                    <version>Lustre 2.18.0</version>
+                    <version>Lustre 2.15.8</version>
+                                                        <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i075g7:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

@@ -7,8 +7,8 @@ Branch:     master
 Status:     NEW
 Owner:      Ronnie Sahlberg
 Created:    2026-12-10 10:44:11.000000000
-Updated:    2026-12-10 22:08:24.000000000
-Patch Set:  1
+Updated:    2026-12-11 08:25:57.000000000
+Patch Set:  2
 Insertions: +673
 Deletions:  -41
 Comments:   2 (1 unresolved)
@@ -18,7 +18,7 @@ Hashtags:   pw_shepherd
 --- Labels ---
   Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: Maloo: +1; jenkins: +1
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Gerrit AI review for Lustre
@@ -27,47 +27,51 @@ Hashtags:   pw_shepherd
 --- Commit Message ---
 LU-21501 llite: add degraded OBJECT I/O scope read
 
-A tool that moves a stripe off a failed OST, or replaces a lost
-object, cannot read the object it copies: an OBJECT-scope read of an
-unreachable object fails, while a file read of the same bytes would
-be served by another mirror or rebuilt from the EC parity.
+This adds support for degraded reads of an IO_SCOPE_OBJECT. If the OST
+object is unavailable, the data is read from another mirror or rebuilt
+from EC parity.
 
-Add LL_IO_SCOPE_FL_DEGRADED for the OBJECT scope. With it, a read does
-not wait for an unreachable OST (ci_ndelay). When it fails with
-EAGAIN, EIO, ENOENT or a connection error, llite reads each stripe
-unit of the object at the file offset it backs, as a FILE-scope direct
-read, so the existing FLR mirror fallback and EC reconstruction serve
-it. Stale parity is not used: as for a file read, the read then fails
-if the OST is inactive, and waits for it otherwise. A parity object is
-not read degraded, so its read waits for the OST as without the flag.
-An asynchronous read is completed synchronously, as an EC direct read
-is, so that a BRW that fails after submission still reaches the
-fallback. Object bytes outside the component extent read as zeros.
-SEEK_END gives the object size that the file size implies, and
-SEEK_DATA and SEEK_HOLE treat the object as data up to it. Writes
-ignore the flag.
+A degraded read is requested with LL_IO_SCOPE_FL_DEGRADED. The read
+then does not wait for an unreachable OST. If it fails, the data is
+read through the file instead, at the file offsets the object maps
+to, so the existing FLR mirror and EC degraded read code serve it.
+If the data cannot be rebuilt, for example because the parity is
+stale, the read behaves as a file read: it fails if the OST is
+inactive and waits for it otherwise.
 
-An OBJECT I/O has no other mirror to move to, so cl_io_loop() does not
-restart it on EAGAIN, and its lseek RPC does not wait for the OST
-either; a plain OBJECT SEEK_DATA or SEEK_HOLE on a stopped OST now
-waits for the OST, as an OBJECT read does, where it used to restart in
-a loop until the OST came back. A direct read that fails after
-cl_io_end() has already advanced the iterator, so it is rewound before
-the fallback.
+- Parity objects are not read degraded; the read waits for the OST.
+- An asynchronous read is completed synchronously, as an EC direct
+  read is, so a failure after submission still reaches the fallback.
+- Object bytes outside the component's range read as zeros.
+- SEEK_END returns the object size implied by the file size, and
+  SEEK_DATA and SEEK_HOLE treat the object as data up to that size.
+- Writes ignore the flag.
 
-The object to file mapping is the inverse of lov_stripe_offset(),
-done in LOV by a new cl_object operation, coo_obj_range, which shares
-the component lookup of OBJECT I/O (lov_obj_resolve()).
+cl_io_loop() no longer restarts an OBJECT I/O on EAGAIN, as there is
+no other mirror to try. A plain OBJECT SEEK_DATA or SEEK_HOLE on a
+stopped OST used to restart in a loop until the OST came back; it now
+waits for the OST, as an OBJECT read does. A degraded OBJECT seek does
+not wait for an unreachable OST, and falls back as a degraded read
+does. A direct read that fails after cl_io_end() has already advanced
+the iterator, so the iterator is rewound before the fallback.
 
-Add -D and -A (io_submit) to io_scope, and sanity-flr test_214e: a
-degraded read, synchronous or asynchronous, of an object on an
-inactive or stopped OST returns the data from the other mirror and
-zeros below the extent of a PFL component, and degraded SEEK_DATA,
-SEEK_HOLE and SEEK_END answer without the OST, while a plain OBJECT
-SEEK_DATA waits for it; -D fails a FILE or MIRROR scope with EINVAL,
-and an OBJECT write ignores it. test_214f: the data of the first and
-the second EC object is rebuilt from the parity, but not from stale
-parity, and a degraded read of a parity object waits for its OST.
+A new cl_object operation, coo_obj_range, maps an object offset to
+the file offset it backs, the inverse of lov_stripe_offset(). It uses
+the same component lookup as OBJECT I/O, lov_obj_resolve().
+
+Add -D (degraded) and -A (read with io_submit) options to io_scope.
+sanity-flr test_214e covers an object on an inactive or stopped OST
+of an FLR file:
+- synchronous and asynchronous degraded reads return the other
+  mirror's data, and zeros below the extent of a PFL component
+- degraded SEEK_DATA, SEEK_HOLE and SEEK_END answer without the OST,
+  while a plain OBJECT SEEK_DATA waits for it
+- -D fails with EINVAL in a FILE or MIRROR scope, and an OBJECT write
+  ignores it
+sanity-flr test_214f covers EC files:
+- the first and second data objects are rebuilt from parity
+- data is not rebuilt from stale parity
+- a degraded read of a parity object waits for its OST
 
 Test-Parameters: testlist=sanity-flr ostcount=4
 Assisted-by: ClaudeCode:claude-opus-5-5
@@ -123,3 +127,26 @@ AI code review results below, please doublecheck
 Some concerns, see inline comment.
 
 (suggestion) The ll_lseek() change that stops forcing ci_ndelay for an OBJECT seek also fixes the busy restart loop that a plain OBJECT SEEK_DATA/SEEK_HOLE gets on a stopped OST with a6391fb4df ("LU-20802 lov: add OBJECT I/O scope read and lseek"). That patch is still unlanded in this series, so consider folding the fix into it. Otherwise a6391fb4df would land with the loop.
+
+--- Message (Ronnie Sahlberg, 2026-12-11 04:25:32.000000000) ---
+Uploaded patch set 2.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-11 04:28:47.000000000) ---
+Patch Set 2:
+
+Looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-11 04:35:02.000000000) ---
+Patch Set 2:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-11 08:25:24.000000000) ---
+Patch Set 2: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/139487/ : SUCCESS
