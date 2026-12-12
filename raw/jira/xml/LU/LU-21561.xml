@@ -1,0 +1,124 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21561] o2iblnd: wake failover thread when IP address or link returns after HCA rebind</title>
+                <link>https://jira.whamcloud.com/browse/LU-21561</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Summary"&gt;&lt;/a&gt;Summary&lt;/h3&gt;
+
+&lt;p&gt;After &lt;tt&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-6132" title="Unable to unload ib drivers with lustre loaded" class="issue-link" data-issue-key="LU-6132"&gt;&lt;del&gt;LU-6132&lt;/del&gt;&lt;/a&gt;&lt;/tt&gt; (commit &lt;tt&gt;ceae2aea7ca7&lt;/tt&gt;), &lt;tt&gt;kiblnd_handle_inetaddr_change()&lt;/tt&gt; and &lt;tt&gt;kiblnd_handle_link_state_change()&lt;/tt&gt; do not wake &lt;tt&gt;kiblnd_failover_thread()&lt;/tt&gt; when an IP address or link returns after &lt;tt&gt;kiblnd_ib_add()&lt;/tt&gt;, leaving a rebound HCA &lt;tt&gt;down&lt;/tt&gt; for up to 10 seconds until the failover backoff timer expires.&lt;/p&gt;
+&lt;h3&gt;&lt;a name="ProblemDescription"&gt;&lt;/a&gt;Problem Description&lt;/h3&gt;
+
+&lt;p&gt;After &lt;tt&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-6132" title="Unable to unload ib drivers with lustre loaded" class="issue-link" data-issue-key="LU-6132"&gt;&lt;del&gt;LU-6132&lt;/del&gt;&lt;/a&gt;&lt;/tt&gt;, &lt;tt&gt;kiblnd_ib_add()&lt;/tt&gt; clears &lt;tt&gt;dev-&amp;gt;ibd_next_failover&lt;/tt&gt; and wakes &lt;tt&gt;kiblnd_failover_thread()&lt;/tt&gt; when an IB device registers. When an HCA is unbound or removed long enough for failover retries to build backoff (up to the 10-second cap after &lt;tt&gt;1 + 2 + ... + 9 = 45&lt;/tt&gt; seconds) and then rebound, userspace network management (such as DHCP or &lt;tt&gt;systemd-networkd&lt;/tt&gt;) frequently restores the interface IP address or brings the link up after &lt;tt&gt;ib_client.add()&lt;/tt&gt; has already fired:&lt;/p&gt;
+&lt;ol&gt;
+	&lt;li&gt;While the HCA is absent, &lt;tt&gt;kiblnd_failover_thread()&lt;/tt&gt; retries &lt;tt&gt;kiblnd_dev_failover(dev)&lt;/tt&gt; and increments &lt;tt&gt;dev-&amp;gt;ibd_failed_failover&lt;/tt&gt; until backoff hits the 10-second cap (&lt;tt&gt;min(dev-&amp;gt;ibd_failed_failover, 10)&lt;/tt&gt; in &lt;tt&gt;o2iblnd_cb.c&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;When the HCA rebinds, &lt;tt&gt;kiblnd_ib_add()&lt;/tt&gt; sets &lt;tt&gt;dev-&amp;gt;ibd_next_failover = 0&lt;/tt&gt; and wakes &lt;tt&gt;kiblnd_failover_thread()&lt;/tt&gt;. Because the IP address is not yet assigned to the netdev, &lt;tt&gt;rdma_bind_addr()&lt;/tt&gt; fails with &lt;tt&gt;-EADDRNOTAVAIL&lt;/tt&gt;, and &lt;tt&gt;kiblnd_failover_thread()&lt;/tt&gt; schedules the next retry 10 seconds later.&lt;/li&gt;
+	&lt;li&gt;One second later, the IP address is restored and the RDMA port is active. &lt;tt&gt;kiblnd_inetaddr_event(NETDEV_UP)&lt;/tt&gt; calls &lt;tt&gt;kiblnd_handle_inetaddr_change()&lt;/tt&gt;, which calls &lt;tt&gt;kiblnd_set_link_fatal_state_locked()&lt;/tt&gt;. Because &lt;tt&gt;dev-&amp;gt;ibd_hdev&lt;/tt&gt; is still &lt;tt&gt;NULL&lt;/tt&gt;, the NI remains fatal (&lt;tt&gt;down&lt;/tt&gt;), and &lt;tt&gt;kiblnd_failover_thread()&lt;/tt&gt; is never woken.&lt;/li&gt;
+	&lt;li&gt;LNet remains &lt;tt&gt;down&lt;/tt&gt; for about 9 seconds until &lt;tt&gt;dev-&amp;gt;ibd_next_failover&lt;/tt&gt; expires, at which point &lt;tt&gt;kiblnd_dev_failover()&lt;/tt&gt; succeeds immediately.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;A related race occurs on RoCEv2 even once &lt;tt&gt;NETDEV_UP&lt;/tt&gt; wakes &lt;tt&gt;kiblnd_failover_thread()&lt;/tt&gt;: &lt;tt&gt;roce_gid_mgmt&lt;/tt&gt;'s &lt;tt&gt;inetaddr_event()&lt;/tt&gt; and &lt;tt&gt;netdevice_event()&lt;/tt&gt; populate the RoCE GID table asynchronously via &lt;tt&gt;queue_work(gid_cache_wq, ...)&lt;/tt&gt;. If &lt;tt&gt;kiblnd_failover_thread()&lt;/tt&gt; calls &lt;tt&gt;rdma_bind_addr()&lt;/tt&gt; before &lt;tt&gt;gid_cache_wq&lt;/tt&gt; finishes adding the GID, &lt;tt&gt;rdma_bind_addr()&lt;/tt&gt; returns &lt;tt&gt;&lt;del&gt;ENODEV&lt;/del&gt;&lt;/tt&gt;; if &lt;tt&gt;dev&amp;gt;ibd_failed_failover&lt;/tt&gt; is still at the stale &lt;tt&gt;&amp;gt;= 10&lt;/tt&gt; count from the outage, the thread immediately sleeps for another 10 seconds instead of retrying after 1 second.&lt;/p&gt;
+&lt;h3&gt;&lt;a name="ReproductionSteps"&gt;&lt;/a&gt;Reproduction Steps&lt;/h3&gt;
+
+&lt;p&gt;Added a sanity test.&lt;/p&gt;
+
+&lt;p&gt;Also reproducible with Soft-RoCE (&lt;tt&gt;rdma_rxe&lt;/tt&gt;) on any Linux host with an active &lt;tt&gt;@o2ib&lt;/tt&gt; NI on &lt;tt&gt;&amp;lt;iface&amp;gt;&lt;/tt&gt; (&lt;tt&gt;&amp;lt;ip&amp;gt;/&amp;lt;prefix&amp;gt;&lt;/tt&gt;):&lt;/p&gt;
+&lt;ol&gt;
+	&lt;li&gt;Remove the IP address and delete the RDMA link, then wait at least 50 seconds so &lt;tt&gt;ibd_failed_failover&lt;/tt&gt; reaches the 10-second backoff cap (&lt;tt&gt;1 + 2 + ... + 9 = 45&lt;/tt&gt; s plus scheduler granularity):
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-bash"&gt;
+ip addr del &amp;lt;ip&amp;gt;/&amp;lt;prefix&amp;gt; dev &amp;lt;iface&amp;gt;
+rdma link delete rxe0
+sleep 50
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;ol&gt;
+	&lt;li&gt;Recreate the RDMA link before restoring the IP address (&lt;tt&gt;kiblnd_ib_add()&lt;/tt&gt; runs while no IP is present, fails &lt;tt&gt;-EADDRNOTAVAIL&lt;/tt&gt;, and sleeps 10 seconds), then restore the IP 1 second later and time &lt;tt&gt;lnetctl net show&lt;/tt&gt; recovery:
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-bash"&gt;
+rdma link add rxe0 type rxe netdev &amp;lt;iface&amp;gt;
+sleep 1
+ip addr add &amp;lt;ip&amp;gt;/&amp;lt;prefix&amp;gt; dev &amp;lt;iface&amp;gt;
+&lt;span class="code-comment"&gt;# Poll the o2ib NI &lt;span class="code-object"&gt;until&lt;/span&gt; status changes from down to up:
+&lt;/span&gt;&lt;span class="code-object"&gt;for&lt;/span&gt; i &lt;span class="code-object"&gt;in&lt;/span&gt; $(seq 1 15); &lt;span class="code-object"&gt;do&lt;/span&gt;
+  printf &lt;span class="code-quote-red"&gt;'%s '&lt;/span&gt; &lt;span class="code-quote-red"&gt;"$(date +%T.%3N)"&lt;/span&gt;
+  lnetctl net show --net o2ib | grep -m1 &lt;span class="code-quote-red"&gt;'status:'&lt;/span&gt;
+  sleep 1
+&lt;span class="code-object"&gt;done&lt;/span&gt;
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;Before patch:&lt;/b&gt; &lt;tt&gt;status: down&lt;/tt&gt; persists for about 9 to 10 seconds after &lt;tt&gt;ip addr add&lt;/tt&gt; before transitioning to &lt;tt&gt;status: up&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Expected after patch:&lt;/b&gt; &lt;tt&gt;status: up&lt;/tt&gt; within 1 second of &lt;tt&gt;ip addr add&lt;/tt&gt; (immediate if &lt;tt&gt;gid_cache_wq&lt;/tt&gt; completes first, or 1 second if &lt;tt&gt;rdma_bind_addr()&lt;/tt&gt; races ahead of &lt;tt&gt;gid_cache_wq&lt;/tt&gt;).&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;The same sequence reproduces on real hardware via PCI unbind/rebind (&lt;tt&gt;/sys/bus/pci/drivers/&amp;lt;drv&amp;gt;/unbind&lt;/tt&gt; and &lt;tt&gt;/sys/bus/pci/drivers/&amp;lt;drv&amp;gt;/bind&lt;/tt&gt;) when the network daemon restores the interface IP more than 1 second after driver rebind.&lt;/p&gt;
+&lt;h3&gt;&lt;a name="ProposedFix"&gt;&lt;/a&gt;Proposed Fix&lt;/h3&gt;
+
+&lt;p&gt;See attached patch &lt;tt&gt;0002-LU-XXXXX-o2iblnd-wake-failover-thread-on-address-or-link-up.patch&lt;/tt&gt; (based on &lt;tt&gt;master&lt;/tt&gt; at &lt;tt&gt;ceae2aea7ca7&lt;/tt&gt;):&lt;/p&gt;
+&lt;ol&gt;
+	&lt;li&gt;Add a helper &lt;tt&gt;kiblnd_dev_kick_failover_locked(struct kib_dev *dev)&lt;/tt&gt; that sets &lt;tt&gt;dev-&amp;gt;ibd_next_failover = 0&lt;/tt&gt; and returns &lt;tt&gt;true&lt;/tt&gt; only when &lt;tt&gt;dev-&amp;gt;ibd_failover || !list_empty(&amp;amp;dev-&amp;gt;ibd_fail_list)&lt;/tt&gt; (never re-queueing a device that is healthy or being torn down in &lt;tt&gt;kiblnd_destroy_dev()&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;Use &lt;tt&gt;kiblnd_dev_kick_failover_locked()&lt;/tt&gt; in &lt;tt&gt;kiblnd_ib_add()&lt;/tt&gt;, in &lt;tt&gt;kiblnd_handle_inetaddr_change()&lt;/tt&gt; on &lt;tt&gt;event == NETDEV_UP &amp;amp;&amp;amp; event_kibdev-&amp;gt;ibd_addr.ss_family == family&lt;/tt&gt; (filtering out IPv6 link-local events for IPv4 devices), and in &lt;tt&gt;kiblnd_handle_link_state_change()&lt;/tt&gt; when &lt;tt&gt;!link_down&lt;/tt&gt; and an NI matching &lt;tt&gt;event_kibdev-&amp;gt;ibd_addr.ss_family&lt;/tt&gt; has its IP configured (&lt;tt&gt;found_ip&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;Switch &lt;tt&gt;kiblnd_handle_inetaddr_change()&lt;/tt&gt; and &lt;tt&gt;kiblnd_handle_link_state_change()&lt;/tt&gt; from &lt;tt&gt;read_lock_irqsave&lt;/tt&gt; to &lt;tt&gt;write_lock_irqsave(&amp;amp;kiblnd_data.kib_global_lock, flags)&lt;/tt&gt;, and call &lt;tt&gt;wake_up(&amp;amp;kiblnd_data.kib_failover_waitq)&lt;/tt&gt; after unlocking. Taking the write lock preserves the existing &lt;tt&gt;rtnl_lock() -&amp;gt; write_lock_irqsave(&amp;amp;kib_global_lock)&lt;/tt&gt; lock order established in &lt;tt&gt;kiblnd_dev_failover()&lt;/tt&gt; and &lt;tt&gt;kiblnd_startup()&lt;/tt&gt;, and remains safe in IPv6 softirq context without RTNL.&lt;/li&gt;
+	&lt;li&gt;In &lt;tt&gt;kiblnd_failover_thread()&lt;/tt&gt;, reset &lt;tt&gt;dev-&amp;gt;ibd_failed_failover = 0&lt;/tt&gt; when entering a kicked pass (&lt;tt&gt;dev-&amp;gt;ibd_next_failover == 0&lt;/tt&gt;), which runs exclusively on the failover thread (no data race with &lt;tt&gt;kiblnd_dev_failover()&lt;/tt&gt;). Normal unkicked retries still have &lt;tt&gt;dev-&amp;gt;ibd_next_failover &amp;gt;= 1&lt;/tt&gt; and keep their existing 1 to 10 s backoff progression.&lt;/li&gt;
+&lt;/ol&gt;
+</description>
+                <environment />
+        <key id="101402">LU-21561</key>
+            <summary>o2iblnd: wake failover thread when IP address or link returns after HCA rebind</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="4" iconUrl="https://jira.whamcloud.com/images/icons/priorities/minor.svg">Minor</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="cpio">Chirag Pandya</reporter>
+                        <labels>
+                    </labels>
+                <created>Sat, 12 Dec 2026 00:28:42 +0000</created>
+                <updated>Sat, 12 Dec 2026 00:28:42 +0000</updated>
+                                            <version>Lustre 2.18.0</version>
+                                                        <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                    <attachments>
+                            <attachment id="68205" name="0002-LU-XXXXX-o2iblnd-wake-failover-thread-on-address-or-link-up.patch" size="6190" author="cpio" created="Sat, 12 Dec 2026 00:26:10 +0000" />
+                            <attachment id="68204" name="0002-test-sanity-lnet-o2iblnd-failover-wakeup.patch" size="8026" author="cpio" created="Sat, 12 Dec 2026 00:26:28 +0000" />
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i075l3:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10020">1</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

@@ -1,0 +1,42 @@
+Key:        LU-21558
+Summary:    o2iblnd: close connection on fatal async QP events
+Link:       https://jira.whamcloud.com/browse/LU-21558
+Type:       Bug
+Priority:   Minor
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Chirag Pandya
+Created:    Fri, 11 Dec 2026 22:52:29 +0000
+Updated:    Fri, 11 Dec 2026 22:56:15 +0000
+Attachments: 0001-LU-XXXXX-o2iblnd-close-connection-on-fatal-async-QP-events.patch
+
+--- Description ---
+Summary
+
+kiblnd_qp_event() in lnet/klnds/o2iblnd/o2iblnd_cb.c ignores fatal asynchronous QP events (IB_EVENT_QP_FATAL, IB_EVENT_QP_REQ_ERR, and IB_EVENT_QP_ACCESS_ERR), leaving connections in IBLND_CONN_ESTABLISHED until kiblnd_check_conns() times them out.
+
+Problem Description
+
+In lnet/klnds/o2iblnd/o2iblnd_cb.c, kiblnd_qp_event() currently handles only IB_EVENT_COMM_EST, IB_EVENT_PORT_ERR, IB_EVENT_DEVICE_FATAL, and IB_EVENT_PORT_ACTIVE. All QP-level fatal errors fall through to default: and only log CERROR("%s: Async QP event type %d\n", ...).
+
+Per IBTA Vol. 1 Section 11.6.1, IB_EVENT_QP_FATAL (1), IB_EVENT_QP_REQ_ERR (2), and IB_EVENT_QP_ACCESS_ERR (3) transition an RC QP permanently into IB_QPS_ERR. On RoCEv2 drivers such as irdma, catastrophic QP errors during a peer reset (irdma_cm_disconn_true() calling irdma_ib_qp_event(..., IRDMA_QP_EVENT_CATASTROPHIC)) or a failed SQ flush (irdma_hw_flush_wqes() / irdma_hw_flush_wqes_callback()) deliver IB_EVENT_QP_FATAL without emitting RDMA_CM_EVENT_DISCONNECTED.
+
+Because kiblnd_qp_event() leaves the connection in IBLND_CONN_ESTABLISHED:
+
+	LNet keeps selecting the connection from peer_ni->ibp_conns and posting new sends onto a QP stuck in IB_QPS_ERR.
+
+	In-flight sends stall until kiblnd_check_conns() expires them (observed 2 to 28 s stalls with repeated Async QP event type 1 console errors during peer reset testing).
+
+	Other Linux kernel RDMA ULPs tear down the connection immediately on fatal QP events (net/sunrpc/xprtrdma/svc_rdma_transport.c handles all three; fs/smb/client/smbdirect.c and fs/smb/server/transport_rdma.c disconnect on IB_EVENT_QP_FATAL).
+
+Proposed Fix
+
+Handle IB_EVENT_QP_FATAL, IB_EVENT_QP_REQ_ERR, and IB_EVENT_QP_ACCESS_ERR in kiblnd_qp_event() by logging via CNETERR and calling kiblnd_close_conn(conn, -EIO) (see attached patch 0001-LU-XXXXX-o2iblnd-close-connection-on-fatal-async-QP-events.patch, based on master at ceae2aea7ca7).
+
+	IRQ and locking safety: kiblnd_close_conn() acquires write_lock_irqsave(&kiblnd_data.kib_global_lock) and spin_lock_irqsave(&kiblnd_data.kib_connd_lock) and wakes kiblnd_connd without sleeping, allocating memory, or calling RDMA verbs. kiblnd_qp_set_fatal() and kiblnd_event_handler() already take kib_global_lock from async IB event callbacks. In Linux 6.12, irdma, mlx5, rxe, and siw do not invoke qp->event_handler() synchronously from kernel ib_post_send() or ib_post_recv(), so conn->ibc_lock to kib_global_lock lock inversion cannot occur.
+
+	Connection state transitions: conn->ibc_peer is initialized in kiblnd_create_conn() before rdma_create_qp(). In IBLND_CONN_ESTABLISHED, kiblnd_close_conn_locked() unlinks conn and queues it onto kib_connd_conns for immediate rdma_disconnect(). In IBLND_CONN_INIT, IBLND_CONN_ACTIVE_CONNECT, or IBLND_CONN_PASSIVE_WAIT, it records conn->ibc_comms_error = EIO and returns; kiblnd_connreq_done() checks conn>ibc_comms_error != 0 and tears down the connection instead of publishing a dead QP. In IBLND_CONN_CLOSING or IBLND_CONN_DISCONNECTED, it is a no-op. kiblnd_destroy_conn() destroys the QP before freeing conn.
+
+--- Comment (JIRAUSER20802, Fri, 11 Dec 2026 22:56:15 +0000) ---
+Making a pull request with the attached bug. Please standby.

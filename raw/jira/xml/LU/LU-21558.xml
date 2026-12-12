@@ -1,0 +1,87 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21558] o2iblnd: close connection on fatal async QP events</title>
+                <link>https://jira.whamcloud.com/browse/LU-21558</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Summary"&gt;&lt;/a&gt;Summary&lt;/h3&gt;
+
+&lt;p&gt;&lt;tt&gt;kiblnd_qp_event()&lt;/tt&gt; in &lt;tt&gt;lnet/klnds/o2iblnd/o2iblnd_cb.c&lt;/tt&gt; ignores fatal asynchronous QP events (&lt;tt&gt;IB_EVENT_QP_FATAL&lt;/tt&gt;, &lt;tt&gt;IB_EVENT_QP_REQ_ERR&lt;/tt&gt;, and &lt;tt&gt;IB_EVENT_QP_ACCESS_ERR&lt;/tt&gt;), leaving connections in &lt;tt&gt;IBLND_CONN_ESTABLISHED&lt;/tt&gt; until &lt;tt&gt;kiblnd_check_conns()&lt;/tt&gt; times them out.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="ProblemDescription"&gt;&lt;/a&gt;Problem Description&lt;/h3&gt;
+
+&lt;p&gt;In &lt;tt&gt;lnet/klnds/o2iblnd/o2iblnd_cb.c&lt;/tt&gt;, &lt;tt&gt;kiblnd_qp_event()&lt;/tt&gt; currently handles only &lt;tt&gt;IB_EVENT_COMM_EST&lt;/tt&gt;, &lt;tt&gt;IB_EVENT_PORT_ERR&lt;/tt&gt;, &lt;tt&gt;IB_EVENT_DEVICE_FATAL&lt;/tt&gt;, and &lt;tt&gt;IB_EVENT_PORT_ACTIVE&lt;/tt&gt;. All QP-level fatal errors fall through to &lt;tt&gt;default:&lt;/tt&gt; and only log &lt;tt&gt;CERROR("%s: Async QP event type %d\n", ...)&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;Per IBTA Vol. 1 Section 11.6.1, &lt;tt&gt;IB_EVENT_QP_FATAL&lt;/tt&gt; (1), &lt;tt&gt;IB_EVENT_QP_REQ_ERR&lt;/tt&gt; (2), and &lt;tt&gt;IB_EVENT_QP_ACCESS_ERR&lt;/tt&gt; (3) transition an RC QP permanently into &lt;tt&gt;IB_QPS_ERR&lt;/tt&gt;. On RoCEv2 drivers such as &lt;tt&gt;irdma&lt;/tt&gt;, catastrophic QP errors during a peer reset (&lt;tt&gt;irdma_cm_disconn_true()&lt;/tt&gt; calling &lt;tt&gt;irdma_ib_qp_event(..., IRDMA_QP_EVENT_CATASTROPHIC)&lt;/tt&gt;) or a failed SQ flush (&lt;tt&gt;irdma_hw_flush_wqes()&lt;/tt&gt; / &lt;tt&gt;irdma_hw_flush_wqes_callback()&lt;/tt&gt;) deliver &lt;tt&gt;IB_EVENT_QP_FATAL&lt;/tt&gt; without emitting &lt;tt&gt;RDMA_CM_EVENT_DISCONNECTED&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;Because &lt;tt&gt;kiblnd_qp_event()&lt;/tt&gt; leaves the connection in &lt;tt&gt;IBLND_CONN_ESTABLISHED&lt;/tt&gt;:&lt;/p&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;LNet keeps selecting the connection from &lt;tt&gt;peer_ni-&amp;gt;ibp_conns&lt;/tt&gt; and posting new sends onto a QP stuck in &lt;tt&gt;IB_QPS_ERR&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;In-flight sends stall until &lt;tt&gt;kiblnd_check_conns()&lt;/tt&gt; expires them (observed 2 to 28 s stalls with repeated &lt;tt&gt;Async QP event type 1&lt;/tt&gt; console errors during peer reset testing).&lt;/li&gt;
+	&lt;li&gt;Other Linux kernel RDMA ULPs tear down the connection immediately on fatal QP events (&lt;tt&gt;net/sunrpc/xprtrdma/svc_rdma_transport.c&lt;/tt&gt; handles all three; &lt;tt&gt;fs/smb/client/smbdirect.c&lt;/tt&gt; and &lt;tt&gt;fs/smb/server/transport_rdma.c&lt;/tt&gt; disconnect on &lt;tt&gt;IB_EVENT_QP_FATAL&lt;/tt&gt;).&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;h3&gt;&lt;a name="ProposedFix"&gt;&lt;/a&gt;Proposed Fix&lt;/h3&gt;
+
+&lt;p&gt;Handle &lt;tt&gt;IB_EVENT_QP_FATAL&lt;/tt&gt;, &lt;tt&gt;IB_EVENT_QP_REQ_ERR&lt;/tt&gt;, and &lt;tt&gt;IB_EVENT_QP_ACCESS_ERR&lt;/tt&gt; in &lt;tt&gt;kiblnd_qp_event()&lt;/tt&gt; by logging via &lt;tt&gt;CNETERR&lt;/tt&gt; and calling &lt;tt&gt;kiblnd_close_conn(conn, -EIO)&lt;/tt&gt; (see attached patch &lt;tt&gt;0001-LU-XXXXX-o2iblnd-close-connection-on-fatal-async-QP-events.patch&lt;/tt&gt;, based on &lt;tt&gt;master&lt;/tt&gt; at &lt;tt&gt;ceae2aea7ca7&lt;/tt&gt;).&lt;/p&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;IRQ and locking safety:&lt;/b&gt; &lt;tt&gt;kiblnd_close_conn()&lt;/tt&gt; acquires &lt;tt&gt;write_lock_irqsave(&amp;amp;kiblnd_data.kib_global_lock)&lt;/tt&gt; and &lt;tt&gt;spin_lock_irqsave(&amp;amp;kiblnd_data.kib_connd_lock)&lt;/tt&gt; and wakes &lt;tt&gt;kiblnd_connd&lt;/tt&gt; without sleeping, allocating memory, or calling RDMA verbs. &lt;tt&gt;kiblnd_qp_set_fatal()&lt;/tt&gt; and &lt;tt&gt;kiblnd_event_handler()&lt;/tt&gt; already take &lt;tt&gt;kib_global_lock&lt;/tt&gt; from async IB event callbacks. In Linux 6.12, &lt;tt&gt;irdma&lt;/tt&gt;, &lt;tt&gt;mlx5&lt;/tt&gt;, &lt;tt&gt;rxe&lt;/tt&gt;, and &lt;tt&gt;siw&lt;/tt&gt; do not invoke &lt;tt&gt;qp-&amp;gt;event_handler()&lt;/tt&gt; synchronously from kernel &lt;tt&gt;ib_post_send()&lt;/tt&gt; or &lt;tt&gt;ib_post_recv()&lt;/tt&gt;, so &lt;tt&gt;conn-&amp;gt;ibc_lock&lt;/tt&gt; to &lt;tt&gt;kib_global_lock&lt;/tt&gt; lock inversion cannot occur.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Connection state transitions:&lt;/b&gt; &lt;tt&gt;conn-&amp;gt;ibc_peer&lt;/tt&gt; is initialized in &lt;tt&gt;kiblnd_create_conn()&lt;/tt&gt; before &lt;tt&gt;rdma_create_qp()&lt;/tt&gt;. In &lt;tt&gt;IBLND_CONN_ESTABLISHED&lt;/tt&gt;, &lt;tt&gt;kiblnd_close_conn_locked()&lt;/tt&gt; unlinks &lt;tt&gt;conn&lt;/tt&gt; and queues it onto &lt;tt&gt;kib_connd_conns&lt;/tt&gt; for immediate &lt;tt&gt;rdma_disconnect()&lt;/tt&gt;. In &lt;tt&gt;IBLND_CONN_INIT&lt;/tt&gt;, &lt;tt&gt;IBLND_CONN_ACTIVE_CONNECT&lt;/tt&gt;, or &lt;tt&gt;IBLND_CONN_PASSIVE_WAIT&lt;/tt&gt;, it records &lt;tt&gt;conn-&amp;gt;ibc_comms_error = &lt;del&gt;EIO&lt;/tt&gt; and returns; &lt;tt&gt;kiblnd_connreq_done()&lt;/tt&gt; checks &lt;tt&gt;conn&lt;/del&gt;&amp;gt;ibc_comms_error != 0&lt;/tt&gt; and tears down the connection instead of publishing a dead QP. In &lt;tt&gt;IBLND_CONN_CLOSING&lt;/tt&gt; or &lt;tt&gt;IBLND_CONN_DISCONNECTED&lt;/tt&gt;, it is a no-op. &lt;tt&gt;kiblnd_destroy_conn()&lt;/tt&gt; destroys the QP before freeing &lt;tt&gt;conn&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101399">LU-21558</key>
+            <summary>o2iblnd: close connection on fatal async QP events</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="4" iconUrl="https://jira.whamcloud.com/images/icons/priorities/minor.svg">Minor</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="cpio">Chirag Pandya</reporter>
+                        <labels>
+                    </labels>
+                <created>Fri, 11 Dec 2026 22:52:29 +0000</created>
+                <updated>Fri, 11 Dec 2026 22:56:15 +0000</updated>
+                                            <version>Lustre 2.18.0</version>
+                                                        <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                            <comments>
+                            <comment id="508970" author="JIRAUSER20802" created="Fri, 11 Dec 2026 22:56:15 +0000">&lt;p&gt;Making a pull request with the attached bug. Please standby. &lt;/p&gt;</comment>
+                    </comments>
+                    <attachments>
+                            <attachment id="68200" name="0001-LU-XXXXX-o2iblnd-close-connection-on-fatal-async-QP-events.patch" size="2390" author="cpio" created="Fri, 11 Dec 2026 22:51:14 +0000" />
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i075kf:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

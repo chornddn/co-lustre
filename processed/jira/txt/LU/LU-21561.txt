@@ -1,0 +1,73 @@
+Key:        LU-21561
+Summary:    o2iblnd: wake failover thread when IP address or link returns after HCA rebind
+Link:       https://jira.whamcloud.com/browse/LU-21561
+Type:       Bug
+Priority:   Minor
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Chirag Pandya
+Created:    Sat, 12 Dec 2026 00:28:42 +0000
+Updated:    Sat, 12 Dec 2026 00:28:42 +0000
+Attachments: 0002-LU-XXXXX-o2iblnd-wake-failover-thread-on-address-or-link-up.patch, 0002-test-sanity-lnet-o2iblnd-failover-wakeup.patch
+
+--- Description ---
+Summary
+
+After LU-6132 (commit ceae2aea7ca7), kiblnd_handle_inetaddr_change() and kiblnd_handle_link_state_change() do not wake kiblnd_failover_thread() when an IP address or link returns after kiblnd_ib_add(), leaving a rebound HCA down for up to 10 seconds until the failover backoff timer expires.
+
+Problem Description
+
+After LU-6132, kiblnd_ib_add() clears dev->ibd_next_failover and wakes kiblnd_failover_thread() when an IB device registers. When an HCA is unbound or removed long enough for failover retries to build backoff (up to the 10-second cap after 1 + 2 + ... + 9 = 45 seconds) and then rebound, userspace network management (such as DHCP or systemd-networkd) frequently restores the interface IP address or brings the link up after ib_client.add() has already fired:
+
+	While the HCA is absent, kiblnd_failover_thread() retries kiblnd_dev_failover(dev) and increments dev->ibd_failed_failover until backoff hits the 10-second cap (min(dev->ibd_failed_failover, 10) in o2iblnd_cb.c).
+
+	When the HCA rebinds, kiblnd_ib_add() sets dev->ibd_next_failover = 0 and wakes kiblnd_failover_thread(). Because the IP address is not yet assigned to the netdev, rdma_bind_addr() fails with -EADDRNOTAVAIL, and kiblnd_failover_thread() schedules the next retry 10 seconds later.
+
+	One second later, the IP address is restored and the RDMA port is active. kiblnd_inetaddr_event(NETDEV_UP) calls kiblnd_handle_inetaddr_change(), which calls kiblnd_set_link_fatal_state_locked(). Because dev->ibd_hdev is still NULL, the NI remains fatal (down), and kiblnd_failover_thread() is never woken.
+
+	LNet remains down for about 9 seconds until dev->ibd_next_failover expires, at which point kiblnd_dev_failover() succeeds immediately.
+
+A related race occurs on RoCEv2 even once NETDEV_UP wakes kiblnd_failover_thread(): roce_gid_mgmt's inetaddr_event() and netdevice_event() populate the RoCE GID table asynchronously via queue_work(gid_cache_wq, ...). If kiblnd_failover_thread() calls rdma_bind_addr() before gid_cache_wq finishes adding the GID, rdma_bind_addr() returns ENODEV; if dev>ibd_failed_failover is still at the stale >= 10 count from the outage, the thread immediately sleeps for another 10 seconds instead of retrying after 1 second.
+
+Reproduction Steps
+
+Added a sanity test.
+
+Also reproducible with Soft-RoCE (rdma_rxe) on any Linux host with an active @o2ib NI on  (/):
+
+	Remove the IP address and delete the RDMA link, then wait at least 50 seconds so ibd_failed_failover reaches the 10-second backoff cap (1 + 2 + ... + 9 = 45 s plus scheduler granularity):
+
+ip addr del / dev 
+rdma link delete rxe0
+sleep 50
+
+	Recreate the RDMA link before restoring the IP address (kiblnd_ib_add() runs while no IP is present, fails -EADDRNOTAVAIL, and sleeps 10 seconds), then restore the IP 1 second later and time lnetctl net show recovery:
+
+rdma link add rxe0 type rxe netdev 
+sleep 1
+ip addr add / dev 
+# Poll the o2ib NI until status changes from down to up:
+for i in $(seq 1 15); do
+  printf '%s ' "$(date +%T.%3N)"
+  lnetctl net show --net o2ib | grep -m1 'status:'
+  sleep 1
+done
+
+	Before patch: status: down persists for about 9 to 10 seconds after ip addr add before transitioning to status: up.
+
+	Expected after patch: status: up within 1 second of ip addr add (immediate if gid_cache_wq completes first, or 1 second if rdma_bind_addr() races ahead of gid_cache_wq).
+
+The same sequence reproduces on real hardware via PCI unbind/rebind (/sys/bus/pci/drivers//unbind and /sys/bus/pci/drivers//bind) when the network daemon restores the interface IP more than 1 second after driver rebind.
+
+Proposed Fix
+
+See attached patch 0002-LU-XXXXX-o2iblnd-wake-failover-thread-on-address-or-link-up.patch (based on master at ceae2aea7ca7):
+
+	Add a helper kiblnd_dev_kick_failover_locked(struct kib_dev *dev) that sets dev->ibd_next_failover = 0 and returns true only when dev->ibd_failover || !list_empty(&dev->ibd_fail_list) (never re-queueing a device that is healthy or being torn down in kiblnd_destroy_dev()).
+
+	Use kiblnd_dev_kick_failover_locked() in kiblnd_ib_add(), in kiblnd_handle_inetaddr_change() on event == NETDEV_UP && event_kibdev->ibd_addr.ss_family == family (filtering out IPv6 link-local events for IPv4 devices), and in kiblnd_handle_link_state_change() when !link_down and an NI matching event_kibdev->ibd_addr.ss_family has its IP configured (found_ip).
+
+	Switch kiblnd_handle_inetaddr_change() and kiblnd_handle_link_state_change() from read_lock_irqsave to write_lock_irqsave(&kiblnd_data.kib_global_lock, flags), and call wake_up(&kiblnd_data.kib_failover_waitq) after unlocking. Taking the write lock preserves the existing rtnl_lock() -> write_lock_irqsave(&kib_global_lock) lock order established in kiblnd_dev_failover() and kiblnd_startup(), and remains safe in IPv6 softirq context without RTNL.
+
+	In kiblnd_failover_thread(), reset dev->ibd_failed_failover = 0 when entering a kicked pass (dev->ibd_next_failover == 0), which runs exclusively on the failover thread (no data race with kiblnd_dev_failover()). Normal unkicked retries still have dev->ibd_next_failover >= 1 and keep their existing 1 to 10 s backoff progression.
