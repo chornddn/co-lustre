@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   WC Triage
 Reporter:   Andreas Dilger
 Created:    Thu, 8 Oct 2026 20:55:31 +0000
-Updated:    Thu, 8 Oct 2026 20:55:41 +0000
+Updated:    Sat, 12 Dec 2026 05:54:05 +0000
 Links:      Related: is related to  LU-18877; Related: is related to LU-20909
 
 --- Description ---
@@ -37,3 +37,37 @@ Issues found so far (code review, not yet verified by test):
 	osd-zfs: osd_write_commit() LASSERT(abufsz & PAGE_MASK) and lnb_page_offset handling assume ZFS blocks >= PAGE_SIZE; DoM read-on-open (mdt_dom_read_on_open()) memset()s past sub-page ARC buffers.
 
 	ldiskfs: ext4-mballoc-extra-checks.patch fails a whole buddy-cache folio, which holds two groups with 16KiB pages, on one bad group.
+
+--- Comment (paf0186, Sat, 12 Dec 2026 05:54:05 +0000) ---
+The OST thread deadlock in the first item is now confirmed by test, for both reads and writes. We reproduced it on upstream master (d3c4863212) with a 4K page client and a 16K page aarch64 OST (rocky10-16k, ldiskfs), using plain buffered I/O, over both o2ib and TCP.
+
+Both cases make one BRW carry two niobufs in the same 16K server folio:
+
+	Write: dirty only client pages 0 and 2 of a file, then fsync. The OST gets [0, 4K) and [8K, 12K). The OST I/O thread locks folio 0 for the first niobuf and then waits on its own lock for the second, in ofd_preprw_write() -> osd_bufs_get() -> osd_get_folio().
+
+	Read: cache only client page 1, then read pages 0 to 3. The OST gets [0, 4K) and [8K, 16K), and the same self-deadlock happens in ofd_preprw_read().
+
+The client never sees an error: the read or write sits in D state. The OST thread does not recover, so we had to recreate the cluster after each run.
+
+Reproduction on the 4K client, with a one-stripe file on the 16K OST:
+
+F=/mnt/lustre/f; P=4096
+lfs setstripe -c 1 -i 0 $F
+dd if=/dev/urandom of=$F bs=64K count=1; sync
+lctl set_param -n ldlm.namespaces.*osc*.lru_size=clear
+echo 3 > /proc/sys/vm/drop_caches
+
+# write case
+dd if=/dev/urandom of=$F bs=$P count=1 conv=notrunc
+dd if=/dev/urandom of=$F bs=$P seek=2 count=1 conv=notrunc
+sync $F                               # hangs
+
+# read case (fresh file, caches dropped as above)
+lctl set_param llite.*.max_read_ahead_mb=0
+dd if=$F of=/dev/null bs=$P skip=1 count=1
+lctl set_param llite.*.max_read_ahead_mb=64
+dd if=$F of=/dev/null bs=$((4 * P)) count=1   # hangs
+
+sanity 398z (fsx with mmap reads) also produces such BRWs, so it is a quick check on a 4K client and 16K server pair.
+
+For the fix: either ofd merges niobufs that fall in one server page before dt_bufs_get(), or osd_bufs_get() reuses a folio the same call already holds. The uncached path needs the same care, since it would otherwise write two private folios for one page index.

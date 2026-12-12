@@ -1,0 +1,64 @@
+Key:        LU-21564
+Summary:    osd-zfs: osd_create() omits LA_FLAGS, leaving S_DEAD stuck on live directories after rename race
+Link:       https://jira.whamcloud.com/browse/LU-21564
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Jinshan Xiong
+Created:    Sat, 12 Dec 2026 06:15:05 +0000
+Updated:    Sat, 12 Dec 2026 07:20:47 +0000
+Links:      Related: is related to  LU-16743; Related: is related to  LU-21466
+
+--- Description ---
+On ZFS MDTs, a newly created directory can stay stuck with S_DEAD on a client after a concurrent rename race. readdir() then returns empty on that client while the directory still holds entries on the MDT, so rm -rf fails with ENOTEMPTY (Directory not empty).
+
+Seen in review-dne-zfs-subtest-change (racer test_3, Gerrit 72246 PS4, Lustre master with OpenZFS 2.4.4 on RHEL 9.7):
+
+	https://testing.whamcloud.com/test_sessions/93ab8e49-6d40-43a5-b195-404870eef48c
+
+Root Cause
+
+In lustre/osd-zfs/osd_object.c, osd_create() copies *attr into obj->oo_attr and sets obj->oo_attr.la_flags = 0 when LA_FLAGS is unset (added in LU-16743), but does not set LA_FLAGS in obj->oo_attr.la_valid. Until the object is evicted from MDT cache and reloaded via __osd_object_attr_get(), osd_attr_get() omits LA_FLAGS and mdt_pack_attr2body() omits OBD_MD_FLFLAGS.
+
+When client 1 calls rename(src, tgt) with a cached positive dentry for a directory tgt that contains entries, and client 2 concurrently renames tgt to saved before client 1's RPC reaches the MDT:
+
+	The MDT sees no entry at tgt, moves src to tgt, and returns 0.
+
+	Linux vfs_rename() unconditionally sets S_DEAD on tgt's inode even though it is still live at saved with i_nlink >= 2.
+
+	When client 1 later accesses saved, ll_update_inode() calls ll_update_inode_flags() (which overwrites inode->i_flags and clears S_DEAD) only when OBD_MD_FLFLAGS is set.
+
+	Because osd-zfs omits LA_FLAGS on cached newly created objects, S_DEAD stays set on client 1 until the inode is evicted. iterate_dir() skips ll_iterate() for IS_DEADDIR() inodes, so ls shows an empty directory and rmdir() fails with -ENOTEMPTY.
+
+osd-ldiskfs always sets LA_FLAGS in osd_inode_getattr(), so ldiskfs MDTs clear S_DEAD on the next lookup. Missing OBD_MD_FLFLAGS on newly created ZFS objects also skips S_NOSEC clearing in ll_update_inode() and leaves LLAPI_SCAN_ATTRS unset in llapi_scan.
+
+Reproducer
+
+On a ZFS MDT with two client mounts ($DIR and $DIR2) and a newly created directory tgt containing a file, cached on both mounts:
+
+	Set fail_loc=0x80000155 (OBD_FAIL_MDS_RENAME3) on the MDT.
+
+	Start mrename $DIR/$tdir/src $DIR/$tdir/tgt on mount 1.
+
+	While mount 1 pauses in OBD_FAIL_MDS_RENAME3, run mrename $DIR2/$tdir/tgt $DIR2/$tdir/saved on mount 2.
+
+	After mount 1's rename finishes, ls $DIR/$tdir/saved returns empty and rm -rf $DIR/$tdir fails with Directory not empty.
+
+Fix
+
+Set LA_FLAGS in obj->oo_attr.la_valid inside osd_create() when initializing obj->oo_attr.la_flags (matching LA_PROJID in osd_create() and __osd_object_attr_get()).
+
+--- Comment (gerrit, Sat, 12 Dec 2026 07:20:47 +0000) ---
+"Jinshan Xiong " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72580
+
+Subject: LU-21564 osd-zfs: set LA_FLAGS in oo_attr.la_valid in osd_create()
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 2dae6c35b1d7da431b241784bb318eeb7369ee3c

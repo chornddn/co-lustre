@@ -1,0 +1,112 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21564] osd-zfs: osd_create() omits LA_FLAGS, leaving S_DEAD stuck on live directories after rename race</title>
+                <link>https://jira.whamcloud.com/browse/LU-21564</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;On ZFS MDTs, a newly created directory can stay stuck with &lt;tt&gt;S_DEAD&lt;/tt&gt; on a client after a concurrent rename race. &lt;tt&gt;readdir()&lt;/tt&gt; then returns empty on that client while the directory still holds entries on the MDT, so &lt;tt&gt;rm -rf&lt;/tt&gt; fails with &lt;tt&gt;ENOTEMPTY&lt;/tt&gt; (&lt;tt&gt;Directory not empty&lt;/tt&gt;).&lt;/p&gt;
+
+&lt;p&gt;Seen in &lt;tt&gt;review-dne-zfs-subtest-change&lt;/tt&gt; (&lt;tt&gt;racer test_3&lt;/tt&gt;, Gerrit 72246 PS4, Lustre master with OpenZFS 2.4.4 on RHEL 9.7):&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;a href="https://testing.whamcloud.com/test_sessions/93ab8e49-6d40-43a5-b195-404870eef48c" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://testing.whamcloud.com/test_sessions/93ab8e49-6d40-43a5-b195-404870eef48c&lt;/a&gt;&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="RootCause"&gt;&lt;/a&gt;Root Cause&lt;/h3&gt;
+
+&lt;p&gt;In &lt;tt&gt;lustre/osd-zfs/osd_object.c&lt;/tt&gt;, &lt;tt&gt;osd_create()&lt;/tt&gt; copies &lt;tt&gt;*attr&lt;/tt&gt; into &lt;tt&gt;obj-&amp;gt;oo_attr&lt;/tt&gt; and sets &lt;tt&gt;obj-&amp;gt;oo_attr.la_flags = 0&lt;/tt&gt; when &lt;tt&gt;LA_FLAGS&lt;/tt&gt; is unset (added in &lt;a href="https://jira.whamcloud.com/browse/LU-16743" title="ZFS sanity test_316: lfs migrate -m1 failed: no such file or directory" class="issue-link" data-issue-key="LU-16743"&gt;&lt;del&gt;LU-16743&lt;/del&gt;&lt;/a&gt;), but does not set &lt;tt&gt;LA_FLAGS&lt;/tt&gt; in &lt;tt&gt;obj-&amp;gt;oo_attr.la_valid&lt;/tt&gt;. Until the object is evicted from MDT cache and reloaded via &lt;tt&gt;__osd_object_attr_get()&lt;/tt&gt;, &lt;tt&gt;osd_attr_get()&lt;/tt&gt; omits &lt;tt&gt;LA_FLAGS&lt;/tt&gt; and &lt;tt&gt;mdt_pack_attr2body()&lt;/tt&gt; omits &lt;tt&gt;OBD_MD_FLFLAGS&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;When client 1 calls &lt;tt&gt;rename(src, tgt)&lt;/tt&gt; with a cached positive dentry for a directory &lt;tt&gt;tgt&lt;/tt&gt; that contains entries, and client 2 concurrently renames &lt;tt&gt;tgt&lt;/tt&gt; to &lt;tt&gt;saved&lt;/tt&gt; before client 1's RPC reaches the MDT:&lt;/p&gt;
+&lt;ol&gt;
+	&lt;li&gt;The MDT sees no entry at &lt;tt&gt;tgt&lt;/tt&gt;, moves &lt;tt&gt;src&lt;/tt&gt; to &lt;tt&gt;tgt&lt;/tt&gt;, and returns 0.&lt;/li&gt;
+	&lt;li&gt;Linux &lt;tt&gt;vfs_rename()&lt;/tt&gt; unconditionally sets &lt;tt&gt;S_DEAD&lt;/tt&gt; on &lt;tt&gt;tgt&lt;/tt&gt;'s inode even though it is still live at &lt;tt&gt;saved&lt;/tt&gt; with &lt;tt&gt;i_nlink &amp;gt;= 2&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;When client 1 later accesses &lt;tt&gt;saved&lt;/tt&gt;, &lt;tt&gt;ll_update_inode()&lt;/tt&gt; calls &lt;tt&gt;ll_update_inode_flags()&lt;/tt&gt; (which overwrites &lt;tt&gt;inode-&amp;gt;i_flags&lt;/tt&gt; and clears &lt;tt&gt;S_DEAD&lt;/tt&gt;) only when &lt;tt&gt;OBD_MD_FLFLAGS&lt;/tt&gt; is set.&lt;/li&gt;
+	&lt;li&gt;Because &lt;tt&gt;osd-zfs&lt;/tt&gt; omits &lt;tt&gt;LA_FLAGS&lt;/tt&gt; on cached newly created objects, &lt;tt&gt;S_DEAD&lt;/tt&gt; stays set on client 1 until the inode is evicted. &lt;tt&gt;iterate_dir()&lt;/tt&gt; skips &lt;tt&gt;ll_iterate()&lt;/tt&gt; for &lt;tt&gt;IS_DEADDIR()&lt;/tt&gt; inodes, so &lt;tt&gt;ls&lt;/tt&gt; shows an empty directory and &lt;tt&gt;rmdir()&lt;/tt&gt; fails with &lt;tt&gt;-ENOTEMPTY&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;&lt;tt&gt;osd-ldiskfs&lt;/tt&gt; always sets &lt;tt&gt;LA_FLAGS&lt;/tt&gt; in &lt;tt&gt;osd_inode_getattr()&lt;/tt&gt;, so ldiskfs MDTs clear &lt;tt&gt;S_DEAD&lt;/tt&gt; on the next lookup. Missing &lt;tt&gt;OBD_MD_FLFLAGS&lt;/tt&gt; on newly created ZFS objects also skips &lt;tt&gt;S_NOSEC&lt;/tt&gt; clearing in &lt;tt&gt;ll_update_inode()&lt;/tt&gt; and leaves &lt;tt&gt;LLAPI_SCAN_ATTRS&lt;/tt&gt; unset in &lt;tt&gt;llapi_scan&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Reproducer"&gt;&lt;/a&gt;Reproducer&lt;/h3&gt;
+
+&lt;p&gt;On a ZFS MDT with two client mounts (&lt;tt&gt;$DIR&lt;/tt&gt; and &lt;tt&gt;$DIR2&lt;/tt&gt;) and a newly created directory &lt;tt&gt;tgt&lt;/tt&gt; containing a file, cached on both mounts:&lt;/p&gt;
+&lt;ol&gt;
+	&lt;li&gt;Set &lt;tt&gt;fail_loc=0x80000155&lt;/tt&gt; (&lt;tt&gt;OBD_FAIL_MDS_RENAME3&lt;/tt&gt;) on the MDT.&lt;/li&gt;
+	&lt;li&gt;Start &lt;tt&gt;mrename $DIR/$tdir/src $DIR/$tdir/tgt&lt;/tt&gt; on mount 1.&lt;/li&gt;
+	&lt;li&gt;While mount 1 pauses in &lt;tt&gt;OBD_FAIL_MDS_RENAME3&lt;/tt&gt;, run &lt;tt&gt;mrename $DIR2/$tdir/tgt $DIR2/$tdir/saved&lt;/tt&gt; on mount 2.&lt;/li&gt;
+	&lt;li&gt;After mount 1's rename finishes, &lt;tt&gt;ls $DIR/$tdir/saved&lt;/tt&gt; returns empty and &lt;tt&gt;rm -rf $DIR/$tdir&lt;/tt&gt; fails with &lt;tt&gt;Directory not empty&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;h3&gt;&lt;a name="Fix"&gt;&lt;/a&gt;Fix&lt;/h3&gt;
+
+&lt;p&gt;Set &lt;tt&gt;LA_FLAGS&lt;/tt&gt; in &lt;tt&gt;obj-&amp;gt;oo_attr.la_valid&lt;/tt&gt; inside &lt;tt&gt;osd_create()&lt;/tt&gt; when initializing &lt;tt&gt;obj-&amp;gt;oo_attr.la_flags&lt;/tt&gt; (matching &lt;tt&gt;LA_PROJID&lt;/tt&gt; in &lt;tt&gt;osd_create()&lt;/tt&gt; and &lt;tt&gt;__osd_object_attr_get()&lt;/tt&gt;).&lt;/p&gt;</description>
+                <environment />
+        <key id="101405">LU-21564</key>
+            <summary>osd-zfs: osd_create() omits LA_FLAGS, leaving S_DEAD stuck on live directories after rename race</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="jinshanx">Jinshan Xiong</reporter>
+                        <labels>
+                    </labels>
+                <created>Sat, 12 Dec 2026 06:15:05 +0000</created>
+                <updated>Sat, 12 Dec 2026 07:20:47 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="508988" author="gerrit" created="Sat, 12 Dec 2026 07:20:47 +0000">&lt;p&gt;"Jinshan Xiong &amp;lt;jinshanx@google.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/72580" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/72580&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21564" title="osd-zfs: osd_create() omits LA_FLAGS, leaving S_DEAD stuck on live directories after rename race" class="issue-link" data-issue-key="LU-21564"&gt;LU-21564&lt;/a&gt; osd-zfs: set LA_FLAGS in oo_attr.la_valid in osd_create()&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 2dae6c35b1d7da431b241784bb318eeb7369ee3c&lt;/p&gt;</comment>
+                    </comments>
+                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="75594">LU-16743</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="101298">LU-21466</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i075lr:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>
