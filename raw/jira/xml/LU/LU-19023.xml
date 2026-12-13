@@ -109,11 +109,100 @@ mballoc:
                         <labels>
                     </labels>
                 <created>Thu, 15 May 2025 18:12:38 +0000</created>
-                <updated>Fri, 11 Dec 2026 09:36:04 +0000</updated>
+                <updated>Sun, 13 Dec 2026 03:11:25 +0000</updated>
                                                                                 <due />
                             <votes>0</votes>
-                                    <watches>8</watches>
+                                    <watches>9</watches>
                                                                             <comments>
+                            <comment id="509090" author="bobijam" created="Sun, 13 Dec 2026 03:10:04 +0000">&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;Just FYI                                                                                                                                                                                                      
+   ========================================================================                                                                                                                               
+   VALIDATION: LU-19023 mballoc cr-loop patch (59255) vs splitting the                                                                                                                                    
+   request - lab measurement on srv27-build, kernel 5.14.0-570.58.1.el9_6                                                                                                                                 
+   ========================================================================                                                                                                                               
+                                                                                                                                                                                                          
+   Setup                                                                                                                                                                                                  
+     ldiskfs.ko built from this b_es7_0 tree, series ldiskfs-5.14-rhel9.6                                                                                                                                 
+     each variant ran on its own copy of the same filesystem image                                                                                                                                        
+     variants:                                                                                                                                                                                            
+       base       tree as it is                                                                                                                                                                           
+       p59255     cr-loop failure memory (the change committed as e1bd565837)                                                                                                                             
+       split 1/4  request capped at 1/4 of a block group                                                                                                                                                  
+       split 1/2  request capped at 1/2 of a block group                                                                                                                                                  
+     cr2 groups_considered = block-group visits in the cr2 criteria loop                                                                                                                                  
+     (the count that becomes the stall: one full pass = number of groups)                                                                                                                                 
+                                                                                                                                                                                                          
+   ------------------------------------------------------------------------                                                                                                                               
+   Test 1: 200 GB fs, 51200 groups of 4 MB, one used block in every group                                                                                                                                 
+           fallocate -l 100G                                                                                                                                                                              
+   ------------------------------------------------------------------------                                                                                                                               
+     variant      time       cr2 groups_considered   cr2 loops   extents                                                                                                                                  
+     ---------    ------     ---------------------   ---------   -------                                                                                                                                  
+     base         32.38 s          1,312,051,200         25626     25626                                                                                                                                  
+     p59255        3.20 s             13,158,400           257     25626                                                                                                                                  
+     split 1/4     1.19 s                    286             0     34224                                                                                                                                  
+                                                                                                                                                                                                          
+     p59255: 10.1x faster, extent count identical (25626) - allocation                                                                                                                                    
+             result unchanged; buddies_generated 50138 -&amp;gt; 26198                                                                                                                                           
+     split:  fastest here, but +34% extents (25626 -&amp;gt; 34224)                                                                                                                                              
+                                                                                                                                                                                                          
+   ------------------------------------------------------------------------                                                                                                                               
+   Test 2: 100 GB fs, 25600 groups of 4 MB, 600 of 1024 blocks used in                                                                                                                                    
+           every group (424 free) - the "nearly full" case                                                                                                                                                
+           fallocate -l 30G                                                                                                                                                                               
+   ------------------------------------------------------------------------                                                                                                                               
+     variant      time       cr2 groups_considered   cr2 loops   cr1 groups   extents                                                                                                                     
+     ---------    ------     ---------------------   ---------   ----------   -------                                                                                                                     
+     base         12.79 s          474,419,200         18532        92,771     18532                                                                                                                      
+     p59255        1.40 s            4,761,600           186         1,041     18532                                                                                                                      
+     split 1/4     7.64 s          258,585,666         10101       858,756     33923                                                                                                                      
+     split 1/2    11.74 s          472,396,372         18452     1,572,100     18532                                                                                                                      
+                                                                                                                                                                                                          
+     p59255: 9.1x faster, extents identical (18532)                                                                                                                                                       
+     split 1/4: 1.7x only, extents +83% (18532 -&amp;gt; 33923), and cr1/cr2                                                                                                                                     
+                still scan because ext4 preallocation (PA) requests go                                                                                                                                    
+                through ext4_mb_normalize_group_request() and bypass the cap                                                                                                                              
+     split 1/2: no benefit at all (11.74 s vs 12.79 s): 512-block request                                                                                                                                 
+                still exceeds the 424 blocks a group can give, so cr2 walks                                                                                                                               
+                every group exactly as before                                                                                                                                                             
+                                                                                                                                                                                                          
+   ------------------------------------------------------------------------                                                                                                                               
+   Post-commit check (commit e1bd565837, Test 1 image, fallocate -l 100G)                                                                                                                                 
+   ------------------------------------------------------------------------                                                                                                                               
+     mb_cX_ttl0 = 100 (default)     4.16 s    cr2 groups 13,158,400   25626 extents                                                                                                                       
+     mb_cX_ttl0 = 0   (feature off) 36.62 s   cr2 groups 1,312,051,200 25626 extents                                                                                                                      
+                                                                                                                                                                                                          
+     the sysfs tunable works and disables the optimisation cleanly, and the                                                                                                                               
+     whole speed-up comes from the new code path                                                                                                                                                          
+                                                                                                                                                                                                          
+   ========================================================================                                                                                                                               
+   CONCLUSIONS                                                                                                                                                                                            
+   ========================================================================                                                                                                                               
+    1. Root cause confirmed. ext4_mb_normalize_request() trims a request to                                                                                                                               
+       at most EXT4_BLOCKS_PER_GROUP, and Lustre sets GET_BLOCKS_NO_NORMALIZE                                                                                                                             
+       for ranges &amp;lt;= 128MB, so the allocator is always asked for one whole                                                                                                                                
+       block group. On any filesystem where every group holds some blocks, no                                                                                                                             
+       group can satisfy that, so cr1/cr2 walk every group for every chunk and                                                                                                                            
+       cr3 finally hands out what it can. Measured: one full walk per 128MB                                                                                                                               
+       chunk (1.31 billion group visits for a 100G fallocate).                                                                                                                                            
+                                                                                                                                                                                                          
+    2. 59255 works and is layout-neutral. 9-10x faster in both filesystem                                                                                                                                 
+       states with the extent count bit-identical; it only stops re-scanning a                                                                                                                            
+       size that has already failed. This is why it is the reasonable thing to                                                                                                                            
+       backport: no change to allocation results, no change in fragmentation,                                                                                                                             
+       one tunable to turn it off.                                                                                                                                                                        
+                                                                                                                                                                                                          
+    3. "Split the request smaller" is right in direction, not sufficient as a                                                                                                                             
+       fixed rule. It only helps when the chunk is smaller than what a group                                                                                                                              
+       can actually give: at 424 free blocks per group a 1/2-group split is a                                                                                                                             
+       no-op and a 1/4-group split gains 1.7x while fragmenting the file 83%                                                                                                                              
+       more. It also leaves ext4's own preallocation requests uncapped. A                                                                                                                                 
+       correct split has to be sized from the free space per group, i.e. it                                                                                                                               
+       belongs where that information is (free-order index, or the failure                                                                                                                                
+       memory of 59255), not as a constant in the caller.                                                                                                                                                 
+   ========================================================================                                                                                                                               
+ &lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;</comment>
                             <comment id="502177" author="adilger" created="Sat, 26 Sep 2026 01:26:13 +0000">&lt;p&gt;&lt;a href="https://jira.whamcloud.com/secure/ViewProfile.jspa?name=zam" class="user-hover" rel="zam"&gt;zam&lt;/a&gt;, have you looked into the upstream kernel mballoc to see if this is fixed there?  I'm OK to land patches into ldiskfs to fix these problems, but we can't &lt;b&gt;only&lt;/b&gt; be adding patches to ldiskfs and never pushing them upstream.  It also seems like &lt;tt&gt;fallocate(100GiB)&lt;/tt&gt; is doing something wrong in the current implementation to do so much group searching each time.&lt;/p&gt;</comment>
                             <comment id="502086" author="zam" created="Fri, 25 Sep 2026 10:29:04 +0000">&lt;p&gt;&amp;gt; another fallocate wouldn't take that long AFAIU.&lt;br/&gt;
 no it does not:&lt;/p&gt;

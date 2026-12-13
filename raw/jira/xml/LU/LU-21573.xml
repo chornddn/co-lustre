@@ -1,0 +1,163 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21573] llite: LU-15459 discards non-ENOSPC async write errors, close()/fsync() return 0 after silent data loss</title>
+                <link>https://jira.whamcloud.com/browse/LU-21573</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Summary"&gt;&lt;/a&gt;Summary&lt;/h3&gt;
+
+&lt;p&gt;Since &lt;a href="https://jira.whamcloud.com/browse/LU-15459" title="close(2) fails with EIO on enosp" class="issue-link" data-issue-key="LU-15459"&gt;&lt;del&gt;LU-15459&lt;/del&gt;&lt;/a&gt; ("llite: clear async errors on write commit sync", commit 73d5ee7033, landed for 2.15), a non-recoverable asynchronous write error can be silently discarded. The application's buffered write(), close() and fsync() all return success while the affected pages never reach the OST, and the region later reads back as zeroes.&lt;/p&gt;
+
+&lt;p&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-15459" title="close(2) fails with EIO on enosp" class="issue-link" data-issue-key="LU-15459"&gt;&lt;del&gt;LU-15459&lt;/del&gt;&lt;/a&gt; was meant to drop the stale &lt;b&gt;-ENOSPC&lt;/b&gt; left behind after the sync fallback. However, vvp_io_write_commit() clears &lt;b&gt;every&lt;/b&gt; async error, including -EIO, -ENOENT and -ESTALE for pages that were already discarded from the cache.&lt;/p&gt;
+
+&lt;p&gt;Affected: b2_15, b2_16 and master (code unchanged on master). A 2.14-based tree without &lt;a href="https://jira.whamcloud.com/browse/LU-15459" title="close(2) fails with EIO on enosp" class="issue-link" data-issue-key="LU-15459"&gt;&lt;del&gt;LU-15459&lt;/del&gt;&lt;/a&gt; reports the error correctly (close() returns -EIO).&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Howithappens"&gt;&lt;/a&gt;How it happens&lt;/h3&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;An async OST_WRITE fails with an error that osc_recoverable_error() does not retry (for example -ESTALE or -ENOENT). brw_interpret() -&amp;gt; osc_process_ar() records it in ar_rc and sets ar_force_sync. osc_extent_finish() -&amp;gt; vvp_vmpage_error() then ends writeback, leaving the pages clean in the page cache, but the data is not on the OST.&lt;/li&gt;
+	&lt;li&gt;The next buffered write to the same file gets -EDQUOT from osc_enter_cache() (forced sync) and falls back to vvp_io_commit_sync(), which succeeds.&lt;/li&gt;
+	&lt;li&gt;vvp_io_write_commit() then runs the &lt;a href="https://jira.whamcloud.com/browse/LU-15459" title="close(2) fails with EIO on enosp" class="issue-link" data-issue-key="LU-15459"&gt;&lt;del&gt;LU-15459&lt;/del&gt;&lt;/a&gt; code:
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-java"&gt;		&lt;span class="code-keyword"&gt;if&lt;/span&gt; (lli-&amp;gt;lli_clob != NULL)
+			lov_read_and_clear_async_rc(lli-&amp;gt;lli_clob);
+		lli-&amp;gt;lli_async_rc = 0;
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+&lt;p&gt;The return value of lov_read_and_clear_async_rc() is ignored, so the recorded error is lost.&lt;/p&gt;&lt;/li&gt;
+	&lt;li&gt;ll_flush() (close) and ll_fsync() find no error and return 0. After the page cache is dropped, reads of the first region return zeroes.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;Client debug log from the reproducer below (2.16-based client):&lt;/p&gt;
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;osc_cache.c:1746:osc_enter_cache()              Process leaving ... (rc=-122)
+vvp_io.c:1135:vvp_io_commit_sync()              Process leaving (rc=1048576)
+lov_object.c:2470:lov_read_and_clear_async_rc() Process leaving (rc=-2)
+vvp_io.c:1395:vvp_io_write_commit()             Process leaving (rc=0)
+vvp_io_write_start() f911.sanity: write bytes 0, result: 1048576
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;We first saw this in large-scale fault-injection testing. During rolling OSS upgrades/restarts, a client that was never evicted received "ost_write ... failed: rc = -116" as the OST finished recovery. FIO's buffered write phase then completed with err=0, and the later read-verify found zero-filled 4 MiB blocks ("verify: bad magic header 0"). Why the OST returns -ESTALE to a non-evicted client is a separate server-side question. This ticket covers the client discarding the error.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Reproducer%28sanitytest%2Cdeterministic%29"&gt;&lt;/a&gt;Reproducer (sanity test, deterministic)&lt;/h3&gt;
+
+&lt;p&gt;Uses the existing OBD_FAIL_SRV_ENOENT (0x217): -ENOENT takes the same non-recoverable client path as -ESTALE.&lt;/p&gt;
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-java"&gt;	$LFS setstripe -c 1 -i 0 $file
+	do_facet ost1 &lt;span class="code-quote"&gt;"$LCTL set_param fail_loc=0x80000217"&lt;/span&gt;   # OBD_FAIL_SRV_ENOENT, once
+	multiop_bg_pause $file Ow${sz}_w${sz}c                 # write 1, pause, write 2, close
+	local pid=$!
+	sync                                                   # flush write 1 -&amp;gt; -ENOENT
+	do_facet ost1 &lt;span class="code-quote"&gt;"$LCTL set_param fail_loc=0"&lt;/span&gt;
+	kill -USR1 $pid; wait $pid; rc=$?                      # write 2 (forced sync) + close
+	sync; echo 3 &amp;gt; /proc/sys/vm/drop_caches; cancel_lru_locks osc
+	# expected: rc != 0 (close reports the lost write); actual: rc == 0 and
+	# [0, sz) reads back as zeroes
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+&lt;p&gt;(On 2.16+ clients, llite.*.hybrid_io=0 is needed so the 1 MiB writes stay buffered.)&lt;/p&gt;
+
+&lt;p&gt;Results:&lt;/p&gt;
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;Client tree&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-15459" title="close(2) fails with EIO on enosp" class="issue-link" data-issue-key="LU-15459"&gt;&lt;del&gt;LU-15459&lt;/del&gt;&lt;/a&gt; clear present&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;Result&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;2.14-based&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;no&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;close: Input/output error (rc=5), error reported&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;2.16.0-based&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;yes&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;write+close rc=0, first 1 MiB all zeroes (silent loss)&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;2.16.0-based + proposed fix&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;clears only -EDQUOT/-ENOSPC&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;close: Input/output error, sanity test_27T still passes&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;h3&gt;&lt;a name="Proposedfix"&gt;&lt;/a&gt;Proposed fix&lt;/h3&gt;
+
+&lt;p&gt;Keep &lt;a href="https://jira.whamcloud.com/browse/LU-15459" title="close(2) fails with EIO on enosp" class="issue-link" data-issue-key="LU-15459"&gt;&lt;del&gt;LU-15459&lt;/del&gt;&lt;/a&gt;'s intent (do not fail close() for space/quota errors that the sync write recovered from), but keep any other async error latched so ll_flush()/ll_fsync() report it:&lt;/p&gt;
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-java"&gt;		&lt;span class="code-object"&gt;int&lt;/span&gt; async_rc = 0;
+		...
+		&lt;span class="code-keyword"&gt;if&lt;/span&gt; (lli-&amp;gt;lli_clob != NULL)
+			async_rc = lov_read_and_clear_async_rc(lli-&amp;gt;lli_clob);
+		&lt;span class="code-keyword"&gt;if&lt;/span&gt; (lli-&amp;gt;lli_async_rc == -EDQUOT ||
+		    lli-&amp;gt;lli_async_rc == -ENOSPC)
+			lli-&amp;gt;lli_async_rc = 0;
+		&lt;span class="code-keyword"&gt;if&lt;/span&gt; (async_rc &amp;amp;&amp;amp; async_rc != -EDQUOT &amp;amp;&amp;amp; async_rc != -ENOSPC &amp;amp;&amp;amp;
+		    !lli-&amp;gt;lli_async_rc)
+			lli-&amp;gt;lli_async_rc = async_rc;
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+&lt;p&gt;With this change the reproducer passes (close() returns -EIO) and sanity test_27T (the &lt;a href="https://jira.whamcloud.com/browse/LU-15459" title="close(2) fails with EIO on enosp" class="issue-link" data-issue-key="LU-15459"&gt;&lt;del&gt;LU-15459&lt;/del&gt;&lt;/a&gt; test) still passes. The dropped data is still lost, but it is no longer reported as success. We can push the patch together with the new sanity test.&lt;/p&gt;
+
+&lt;p&gt;Related: &lt;a href="https://jira.whamcloud.com/browse/LU-15459" title="close(2) fails with EIO on enosp" class="issue-link" data-issue-key="LU-15459"&gt;&lt;del&gt;LU-15459&lt;/del&gt;&lt;/a&gt; (introduced the clear), &lt;a href="https://jira.whamcloud.com/browse/LU-19791" title="the cached writes are dropped silently if the quota is over limit" class="issue-link" data-issue-key="LU-19791"&gt;&lt;del&gt;LU-19791&lt;/del&gt;&lt;/a&gt; (same silent cached-write loss symptom from a server-side quota trigger), &lt;a href="https://jira.whamcloud.com/browse/LU-17896" title="lov_read_and_clear_async_rc() to check DoM component" class="issue-link" data-issue-key="LU-17896"&gt;LU-17896&lt;/a&gt; (lov_read_and_clear_async_rc() does not cover DoM components).&lt;/p&gt;</description>
+                <environment />
+        <key id="101416">LU-21573</key>
+            <summary>llite: LU-15459 discards non-ENOSPC async write errors, close()/fsync() return 0 after silent data loss</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="chrd">Christopher Davis</reporter>
+                        <labels>
+                    </labels>
+                <created>Sun, 13 Dec 2026 01:46:54 +0000</created>
+                <updated>Sun, 13 Dec 2026 02:32:50 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="509019" author="gerrit" created="Sun, 13 Dec 2026 02:32:50 +0000">&lt;p&gt;"Chris Davis &amp;lt;chrd@google.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/72605" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/72605&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21573" title="llite: LU-15459 discards non-ENOSPC async write errors, close()/fsync() return 0 after silent data loss" class="issue-link" data-issue-key="LU-21573"&gt;LU-21573&lt;/a&gt; llite: keep async write errors after sync fallback&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: a703452077681199b91faa75b97af1fe37e882e2&lt;/p&gt;</comment>
+                    </comments>
+                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i075o7:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

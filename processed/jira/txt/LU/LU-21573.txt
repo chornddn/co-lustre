@@ -1,0 +1,113 @@
+Key:        LU-21573
+Summary:    llite: LU-15459 discards non-ENOSPC async write errors, close()/fsync() return 0 after silent data loss
+Link:       https://jira.whamcloud.com/browse/LU-21573
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Christopher Davis
+Created:    Sun, 13 Dec 2026 01:46:54 +0000
+Updated:    Sun, 13 Dec 2026 02:32:50 +0000
+
+--- Description ---
+Summary
+
+Since LU-15459 ("llite: clear async errors on write commit sync", commit 73d5ee7033, landed for 2.15), a non-recoverable asynchronous write error can be silently discarded. The application's buffered write(), close() and fsync() all return success while the affected pages never reach the OST, and the region later reads back as zeroes.
+
+LU-15459 was meant to drop the stale -ENOSPC left behind after the sync fallback. However, vvp_io_write_commit() clears every async error, including -EIO, -ENOENT and -ESTALE for pages that were already discarded from the cache.
+
+Affected: b2_15, b2_16 and master (code unchanged on master). A 2.14-based tree without LU-15459 reports the error correctly (close() returns -EIO).
+
+How it happens
+
+	An async OST_WRITE fails with an error that osc_recoverable_error() does not retry (for example -ESTALE or -ENOENT). brw_interpret() -> osc_process_ar() records it in ar_rc and sets ar_force_sync. osc_extent_finish() -> vvp_vmpage_error() then ends writeback, leaving the pages clean in the page cache, but the data is not on the OST.
+
+	The next buffered write to the same file gets -EDQUOT from osc_enter_cache() (forced sync) and falls back to vvp_io_commit_sync(), which succeeds.
+
+	vvp_io_write_commit() then runs the LU-15459 code:
+
+		if (lli->lli_clob != NULL)
+			lov_read_and_clear_async_rc(lli->lli_clob);
+		lli->lli_async_rc = 0;
+
+The return value of lov_read_and_clear_async_rc() is ignored, so the recorded error is lost.
+
+	ll_flush() (close) and ll_fsync() find no error and return 0. After the page cache is dropped, reads of the first region return zeroes.
+
+Client debug log from the reproducer below (2.16-based client):
+
+osc_cache.c:1746:osc_enter_cache()              Process leaving ... (rc=-122)
+vvp_io.c:1135:vvp_io_commit_sync()              Process leaving (rc=1048576)
+lov_object.c:2470:lov_read_and_clear_async_rc() Process leaving (rc=-2)
+vvp_io.c:1395:vvp_io_write_commit()             Process leaving (rc=0)
+vvp_io_write_start() f911.sanity: write bytes 0, result: 1048576
+
+We first saw this in large-scale fault-injection testing. During rolling OSS upgrades/restarts, a client that was never evicted received "ost_write ... failed: rc = -116" as the OST finished recovery. FIO's buffered write phase then completed with err=0, and the later read-verify found zero-filled 4 MiB blocks ("verify: bad magic header 0"). Why the OST returns -ESTALE to a non-evicted client is a separate server-side question. This ticket covers the client discarding the error.
+
+Reproducer (sanity test, deterministic)
+
+Uses the existing OBD_FAIL_SRV_ENOENT (0x217): -ENOENT takes the same non-recoverable client path as -ESTALE.
+
+	$LFS setstripe -c 1 -i 0 $file
+	do_facet ost1 "$LCTL set_param fail_loc=0x80000217"   # OBD_FAIL_SRV_ENOENT, once
+	multiop_bg_pause $file Ow${sz}_w${sz}c                 # write 1, pause, write 2, close
+	local pid=$!
+	sync                                                   # flush write 1 -> -ENOENT
+	do_facet ost1 "$LCTL set_param fail_loc=0"
+	kill -USR1 $pid; wait $pid; rc=$?                      # write 2 (forced sync) + close
+	sync; echo 3 > /proc/sys/vm/drop_caches; cancel_lru_locks osc
+	# expected: rc != 0 (close reports the lost write); actual: rc == 0 and
+	# [0, sz) reads back as zeroes
+
+(On 2.16+ clients, llite.*.hybrid_io=0 is needed so the 1 MiB writes stay buffered.)
+
+Results:
+
+Client tree
+LU-15459 clear present
+Result
+
+2.14-based
+no
+close: Input/output error (rc=5), error reported
+
+2.16.0-based
+yes
+write+close rc=0, first 1 MiB all zeroes (silent loss)
+
+2.16.0-based + proposed fix
+clears only -EDQUOT/-ENOSPC
+close: Input/output error, sanity test_27T still passes
+
+Proposed fix
+
+Keep LU-15459's intent (do not fail close() for space/quota errors that the sync write recovered from), but keep any other async error latched so ll_flush()/ll_fsync() report it:
+
+		int async_rc = 0;
+		...
+		if (lli->lli_clob != NULL)
+			async_rc = lov_read_and_clear_async_rc(lli->lli_clob);
+		if (lli->lli_async_rc == -EDQUOT ||
+		    lli->lli_async_rc == -ENOSPC)
+			lli->lli_async_rc = 0;
+		if (async_rc && async_rc != -EDQUOT && async_rc != -ENOSPC &&
+		    !lli->lli_async_rc)
+			lli->lli_async_rc = async_rc;
+
+With this change the reproducer passes (close() returns -EIO) and sanity test_27T (the LU-15459 test) still passes. The dropped data is still lost, but it is no longer reported as success. We can push the patch together with the new sanity test.
+
+Related: LU-15459 (introduced the clear), LU-19791 (same silent cached-write loss symptom from a server-side quota trigger), LU-17896 (lov_read_and_clear_async_rc() does not cover DoM components).
+
+--- Comment (gerrit, Sun, 13 Dec 2026 02:32:50 +0000) ---
+"Chris Davis " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72605
+
+Subject: LU-21573 llite: keep async write errors after sync fallback
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: a703452077681199b91faa75b97af1fe37e882e2
