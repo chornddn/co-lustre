@@ -7,16 +7,17 @@ Branch:     master
 Status:     NEW
 Owner:      Patrick Farrell
 Created:    2024-05-08 21:40:36.000000000
-Updated:    2026-12-08 04:55:06.000000000
-Patch Set:  4
-Insertions: +341
-Deletions:  -32
-Comments:   20 (2 unresolved)
+Updated:    2026-12-14 01:04:09.000000000
+Patch Set:  5
+Insertions: +350
+Deletions:  -33
+Comments:   22 (2 unresolved)
 Hashtags:   pw_shepherd
 
 --- Labels ---
-  Code-Review: Keguang Xu: +1; Alex Deiter: +1
-  Verified: Maloo: +1; jenkins: +1
+  Code-Review: Keguang Xu: +1
+  Patch-Lock: (no votes)
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Gerrit AI review for Lustre, patrick bot
@@ -26,46 +27,33 @@ Hashtags:   pw_shepherd
 LU-17831 osc: batch discard adjacent pages on cancel
 
 Lock cancel discarded each cacheable page with cl_page_own() and
-cl_page_discard().  That takes a folio lock and a
-generic_error_remove_folio() call per page, which dominates when
-a large extent lock covers many GiB of cache.  Truncating a
-contiguous file range with truncate_inode_pages_range() walks the
-page cache once and drops the whole run without per-page
-ownership, so it is much cheaper when many adjacent pages can go
-together.
+cl_page_discard().  That folio lock and
+generic_error_remove_folio() per page dominate when a large
+extent covers many GiB of base-page cache.
+truncate_inode_pages_range() is cheaper for a long contiguous
+run, but a whole-object truncate is not safe: one OST object's
+pages can sit in file ranges that hold another stripe, and
+without invalidate_lock (LU-20157) that waits on the other
+stripe's reader (sanityn 126a-c).
 
-A full-object truncate is still unsafe: the pages of one OST
-object can span file ranges that hold pages of other stripes.
-With invalidate_lock gone (LU-20157), truncating those ranges
-waits on the folio lock of a reader of another stripe and
-reintroduces the deadlock sanityn 126a-c cover.
+Discard only file-contiguous runs of this object when a run is
+long enough and no page in it is freeing; holes and short runs
+stay page by page.  Add cl_object_discard_range() /
+coo_discard_range (vvp_discard_range) and
+cl_page_discard_prepare() so osc can truncate through llite
+after cpo_discard.  check_and_discard_cb() and osc_discard_cb()
+share the path.  Run adjacency and the truncate end use cp_npgs
+for large folios (LU-19895).
 
-Discard file-contiguous runs with a range truncate when a run is
-long enough and no page in it is being freed.  A hole ends a run;
-a short run or a page left after truncate is discarded page by
-page.  Add cl_object_discard_range() and coo_discard_range, so osc
-asks llite to truncate the range in vvp_discard_range() and the
-page cache is handled only in llite.  Split
-cl_page_discard_prepare() out of cl_page_discard() so the batch
-path runs cpo_discard before truncation removes the unowned
-folios.  Both check_and_discard_cb() and osc_discard_cb() share
-this path, so punch and DoM write-lock discard benefit too.
+Large folios already cut how many cl_pages a cancel walks, so
+this helps less on a mostly max-order cache.  It still matters
+for many base pages (large_folios=0, pre-6.12 kernels, EC/parity
+base pages, stripe-edge fallbacks) and for a long run of
+adjacent large folios.
 
-osc_discard_range_ok() checks that no page in a run is being
-freed before truncating its file range.  A folio leaves the page
-cache only after its cl_page is deleted, so this also catches a
-page that is no longer mapped.  The check narrows the race window
-but does not close it.  The range truncate empties the whole file
-range: it also removes a folio added to a slot of the run after the
-check, or after its first pass freed the slot, and waits for that
-folio's lock.  Only a clean folio read under another lock can be
-added there (a PR lock granted during the cancel, another FLR
-mirror, or an EC placeholder), so the cost is a dropped cache page
-and a wait for its read.
-
-Cancelling 8 GiB of cached pages on an 8-vCPU VM (1 MDT, 4 OSTs,
-hybrid_io=0, median of 3 runs against the LU-20157 baseline; LRU
-clear uses osc_discard_cb, 2-mount BAST uses check_and_discard_cb):
+Cancelling 8 GiB on an 8-vCPU VM (1 MDT, 4 OSTs, hybrid_io=0,
+median of 3 runs vs LU-20157 without large folios; LRU uses
+osc_discard_cb, 2-mount BAST uses check_and_discard_cb):
 
   Case (layout)             Before    After   Change
   write LRU  (c1, 1M)      1307 ms  1147 ms   -12.2%
@@ -78,11 +66,12 @@ clear uses osc_discard_cb, 2-mount BAST uses check_and_discard_cb):
   read  BAST (c4, 1M)      1454 ms  1282 ms   -11.8%
   read  BAST (c4, 64K)     1617 ms  1439 ms   -11.0%
 
-Add sanityn 126d and 126e: LRU cancel of one stripe must not wait
-for a paused reader of another, and must keep the other stripe's
-cached units.
+Gains on a large-folio baseline were not remeasured.
 
-Test-Parameters: testlist=sanityn env=ONLY="126a 126b 126c",ONLY_MINUTES=30
+Add sanityn 126d and 126e for LRU cancel vs a paused reader on
+another stripe.
+
+Test-Parameters: testlist=sanityn env=ONLY="126a 126b 126c 126d 126e",ONLY_MINUTES=30
 Test-Parameters: testlist=sanity env=ONLY="255d 833",ONLY_MINUTES=30
 Signed-off-by: Patrick Farrell <patrick.farrell@oracle.com>
 Signed-off-by: Keguang Xu <kxu@ddn.com>
@@ -884,3 +873,152 @@ Patch Set 4:
 
 [lander-bot:mn-conflict]
 Notice! This patch conflicts with commit 8ce4e36c5df LU-19895 clio: enable large folios for buffered I/O that was already cherry-picked to master-next, consider rebasing your patch on top of that change.
+
+--- Message (Keguang Xu, 2026-12-14 00:36:16.000000000) ---
+Uploaded patch set 5.
+
+Outdated Votes:
+* Code-Review+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-14 00:39:07.000000000) ---
+Patch Set 5:
+
+Code-wise looks good to me.
+
+--- Message (Keguang Xu, 2026-12-14 00:44:45.000000000) ---
+Patch Set 5: Code-Review+1
+
+(1 comment)
+
+--- Message (wc-checkpatch, 2026-12-14 00:47:00.000000000) ---
+Patch Set 5:
+
+(1 comment)
+
+1 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-14 01:03:12.000000000) ---
+Patch Set 5: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/139727/ : SUCCESS
+
+--- Message (Maloo, 2026-12-14 01:04:09.000000000) ---
+Patch Set 5:
+
+#### The following sessions will be run for Build 139727 (patch #5):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=139727&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=139727#redirect
