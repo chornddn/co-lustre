@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Qian Yingjin
 Reporter:   Qian Yingjin
 Created:    Wed, 1 Jul 2026 07:01:17 +0000
-Updated:    Fri, 6 Nov 2026 19:19:44 +0000
+Updated:    Mon, 14 Dec 2026 09:40:48 +0000
 
 --- Description ---
 Stuck umount stack looks like :
@@ -138,49 +138,21 @@ I have also examined the directory inodes being handled by each of the ll_sa_ an
 
 So, all of these points tend to indicate that file has been close()ed/release (and ll_deauthorize_statahead() is called) during the timing window where ll_sa_ Kthread has been created and sai_task is being initialized unprotected in start_statahead_thread().
 
---- Comment (apercher, Thu, 2 Jul 2026 07:52:50 +0000) ---
-I have a similar problem with version 2.15.8+.
+--- Comment (gerrit, Mon, 27 Jul 2026 13:57:59 +0000) ---
+"Etienne AUJAMES " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/67570
 
---- Comment (qian_wc, Tue, 7 Jul 2026 04:10:15 +0000) ---
-[root@qian lustre-release.git]# git diff
-diff --git a/lustre/llite/statahead.c b/lustre/llite/statahead.c
-index a565d3295e..698b32d0f7 100644
---- a/lustre/llite/statahead.c
-+++ b/lustre/llite/statahead.c
-@@ -1723,7 +1723,26 @@ static int start_statahead_thread(struct inode *dir, struct dentry *dentry,
-                ll_start_agl(parent, sai);
- 
-        atomic_inc(&sbi->ll_sa_total);
--       sai->sai_task = task;
-+
-+       /*
-+        * When a user thread calls open/readdir/closedir() in one thread
-+        * context and perform stat() on subsequent dentry in another thread
-+        * context (This is a common stat workload in mpiFileUtils/dwalk and the
-+        * statahead thread is started in the stat thread context), it may
-+        * result in that the user has already called closedir() on the parent
-+        * directory to deauthorize the statahead but the statahead thread does
-+        * not start yet and set @sai_task with the statahead task pointer.
-+        * This may cause the finished statahead thread waiting endless for the
-+        * user to call closedir() to deauthorize the statahead and wakeup the
-+        * statahead thread.
-+        * To avoid this case, we check lli_sa_enabled before setting sai_task.
-+        * By this way, the statahead thread can check @sai_task and know that
-+        * it is deauthorized and should quit immediately in the above case.
-+        */
-+       spin_lock(&lli->lli_sa_lock);
-+       if (lli->lli_sa_enabled)
-+               sai->sai_task = task;
-+       spin_unlock(&lli->lli_sa_lock);
- 
-        wake_up_process(task);
+Subject: LU-20443 llite: use atomic state machine for statahead threads
 
-This is a simple path for 2.14
+Project: fs/lustre-release
 
---- Comment (JIRAUSER18717, Wed, 8 Jul 2026 12:41:55 +0000) ---
-qian_wc won't you push a master patch ?
+Branch: master
 
-Or do you consider that due to non-trivial changes in lustre/ptlrpc/statahead.c this no longer applies ?
+Current Patch Set: 1
+
+Commit: 4ca7e229c6a64fb846e306962e842d859e88a457
+
+--- Comment (eaujames, Mon, 20 Jul 2026 13:22:39 +0000) ---
+On master, the code uses schedule_timeout(), so the race is less visible.
 
 --- Comment (eaujames, Mon, 20 Jul 2026 13:13:32 +0000) ---
 Reproducer for 2.15.8:
@@ -372,18 +344,46 @@ This seems to be a race between start_statahead_thread() and ll_deauthorize_stat
 
 	Once statahead starts and sai_task is set, the thread remains blocked and never wakes up.
 
---- Comment (eaujames, Mon, 20 Jul 2026 13:22:39 +0000) ---
-On master, the code uses schedule_timeout(), so the race is less visible.
+--- Comment (JIRAUSER18717, Wed, 8 Jul 2026 12:41:55 +0000) ---
+qian_wc won't you push a master patch ?
 
---- Comment (gerrit, Mon, 27 Jul 2026 13:57:59 +0000) ---
-"Etienne AUJAMES " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/67570
+Or do you consider that due to non-trivial changes in lustre/ptlrpc/statahead.c this no longer applies ?
 
-Subject: LU-20443 llite: use atomic state machine for statahead threads
+--- Comment (qian_wc, Tue, 7 Jul 2026 04:10:15 +0000) ---
+[root@qian lustre-release.git]# git diff
+diff --git a/lustre/llite/statahead.c b/lustre/llite/statahead.c
+index a565d3295e..698b32d0f7 100644
+--- a/lustre/llite/statahead.c
++++ b/lustre/llite/statahead.c
+@@ -1723,7 +1723,26 @@ static int start_statahead_thread(struct inode *dir, struct dentry *dentry,
+                ll_start_agl(parent, sai);
+ 
+        atomic_inc(&sbi->ll_sa_total);
+-       sai->sai_task = task;
++
++       /*
++        * When a user thread calls open/readdir/closedir() in one thread
++        * context and perform stat() on subsequent dentry in another thread
++        * context (This is a common stat workload in mpiFileUtils/dwalk and the
++        * statahead thread is started in the stat thread context), it may
++        * result in that the user has already called closedir() on the parent
++        * directory to deauthorize the statahead but the statahead thread does
++        * not start yet and set @sai_task with the statahead task pointer.
++        * This may cause the finished statahead thread waiting endless for the
++        * user to call closedir() to deauthorize the statahead and wakeup the
++        * statahead thread.
++        * To avoid this case, we check lli_sa_enabled before setting sai_task.
++        * By this way, the statahead thread can check @sai_task and know that
++        * it is deauthorized and should quit immediately in the above case.
++        */
++       spin_lock(&lli->lli_sa_lock);
++       if (lli->lli_sa_enabled)
++               sai->sai_task = task;
++       spin_unlock(&lli->lli_sa_lock);
+ 
+        wake_up_process(task);
 
-Project: fs/lustre-release
+This is a simple path for 2.14
 
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 4ca7e229c6a64fb846e306962e842d859e88a457
+--- Comment (apercher, Thu, 2 Jul 2026 07:52:50 +0000) ---
+I have a similar problem with version 2.15.8+.
