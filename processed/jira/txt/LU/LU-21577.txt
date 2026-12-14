@@ -1,0 +1,159 @@
+Key:        LU-21577
+Summary:    lnet: grow NI tx credits with the number of peers
+Link:       https://jira.whamcloud.com/browse/LU-21577
+Type:       Improvement
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Christopher Davis
+Created:    Mon, 14 Dec 2026 04:30:33 +0000
+Updated:    Mon, 14 Dec 2026 04:43:32 +0000
+
+--- Description ---
+Problem
+
+A socklnd NI has one pool of tx credits (credits, default 256) that
+
+all of its sends share. Each peer NI can hold up to peer_credits
+
+(default 8) of them. A send to a dead peer keeps its NI credit until
+
+socklnd times it out (about 50 s with client defaults).
+
+When a node talks to many peer NIDs and several go away at once, the
+
+dead peers use up the NI pool. Sends to live peers (reconnects,
+
+recovery replays, bulk replies, AST replies) then wait on the NI tx
+
+queue until the dead sends time out, and clients are evicted.
+
+This is easy to hit when servers have one NID per OST
+
+(external_disc_visibility=servicenode, LU-20290). On a 109-OSS /
+
+872-OST cluster, each client tracks about 895 server NIDs, so the
+
+credit need is 8 x 895 = 7160, far above 256. In GCP-361 the client tx
+
+credits dropped to -611 and -1005 during OSS restarts, and lone-MDT
+
+recovery evicted 421-497 of 561 clients. Setting credits=8192 on
+
+the clients cut the evictions to 114/1022.
+
+The right value depends on the size of the file system and on how many
+
+file systems a client mounts. On servers it depends on the number of
+
+clients. It has to be set at module load on every node, and most sites
+
+(and the GKE CSI driver) leave it at 256.
+
+Observation
+
+The per-peer limit already caps what can be in flight on an NI at
+
+peer_credits x number of peers. An NI limit below that adds no
+
+protection, only head-of-line blocking behind dead peers. socklnd
+
+allocates tx descriptors per send (ksocknal_alloc_tx()), so a
+
+larger limit costs no memory. LNDs with preallocated pools (o2iblnd,
+
+kfilnd) are different and are not changed.
+
+Proposed change
+
+Add lnet_auto_tx_credits and lnet_auto_tx_credits_max (default
+
+65536). The default of lnet_auto_tx_credits is 0, so nothing
+
+changes unless it is set. It can be set at runtime without a module
+
+reload. When it is 1, for LNDs that set a new
+
+lnd_dynamic_tx_credits flag (socklnd only), the monitor thread
+
+grows each NI's tx queues to
+
+peer_credits x (peer NIs bound to the net). Credits only grow, and
+
+are reset when the NI restarts. Queues that already have waiting
+
+messages get the new credits in tq_credits_pending. These are
+
+handed out per CPT the same way lnet_return_tx_credits_locked()
+
+does, without ln_api_mutex held (LU-15616). The send and
+
+credit-return fast paths are unchanged. The monitor thread takes the
+
+exclusive net lock only when peers, NIs or the limit changed, or when
+
+credits are still pending.
+
+A per-net credits: auto tunable (netlink/YAML) could follow if
+
+preferred. socklnd has a free lnd_pad field in its tunables that
+
+could carry it without an ABI change.
+
+New test sanity-lnet test_650: it uses delay rules to make four fake
+
+dead peers hold their credits.
+
+	With auto-sizing off, it checks that a ping to a live peer waits
+
+  behind them (control).
+
+	It enables auto-sizing while the ping is queued, and checks that the
+
+  ping goes out within seconds.
+
+	It checks that the grown pool fits all dead peers plus live traffic.
+
+Testing so far
+
+sanity-lnet test with the test only and no kernel change, on 2.16
+
+(Rocky 8, tcp): the control phase showed the live ping waiting about
+
+20 s behind the dead peers, and the auto-sizing phase failed with
+
+"Ping took 20s with auto-sizing on", as expected. Runs with the kernel
+
+change on 2.16 and on master are in progress.
+
+Related
+
+	LU-21058: connect RPCs skip LNet credits. Complementary: this change
+
+  helps every RPC type.
+
+	LU-21085: cancel queued messages on MD unlink (same credit queues).
+
+	LU-15909: spill sends to a net with a free credit. Spill decisions
+
+  that use absolute NI credits need to account for auto-sized nets.
+
+	LU-17515: dynamic conns_per_peer. Same "self-tuning socklnd" goal, but
+
+  a different resource (sockets, not credits).
+
+	GCP-361: the field report.
+
+--- Comment (gerrit, Mon, 14 Dec 2026 04:43:32 +0000) ---
+"Chris Davis " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72648
+
+Subject: LU-21577 lnet: grow NI tx credits with the number of peers
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 2007a97f4a39a7d17e5da1915e9879cabe1f2f4d

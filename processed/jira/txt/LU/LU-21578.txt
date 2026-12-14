@@ -1,0 +1,62 @@
+Key:        LU-21578
+Summary:    OST umount hangs in obd_exports_barrier() due to leaked soft sync commit callback
+Link:       https://jira.whamcloud.com/browse/LU-21578
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Sohei Koyama
+Reporter:   Sohei Koyama
+Created:    Mon, 14 Dec 2026 05:37:01 +0000
+Updated:    Mon, 14 Dec 2026 06:27:09 +0000
+
+--- Description ---
+OST umount can hang forever in obd_exports_barrier(). The hang happens when a client export still has references after the client has disconnected. These references come from soft sync commit callbacks that were registered on write transactions that never started, so the callbacks were never called.
+
+When a client has many uncommitted (unstable) pages, it sets the OBD_BRW_SOFT_SYNC flag on its write RPCs. For such a write, ofd_commitrw_write() registers a commit callback, ofd_cb_soft_sync(), at the out_stop label. Registering it takes a reference on the client export with class_export_cb_get(). Normally the journal commits, the callback runs, and the reference is released.
+
+The problem is that out_stop is also reached when dt_declare_write_commit(), dt_declare_attr_set() or ofd_trans_start() fails. In that case the transaction was never started, but the callback is still registered and the export reference is still taken. osd_trans_stop() then frees the unstarted transaction without calling its commit callbacks. As a result, the reference is never released. Each failed write leaks one reference, and client resends that fail the same way leak more. This only happens for asynchronous writes, and only when the error is not -ENOSPC, because -ENOSPC sets th_sync and the callback is not registered. Quota errors such as -EDQUOT or -EINPROGRESS are possible triggers.
+
+The leak has no visible effect while the client is connected. After the client disconnects, its export stays on obd_unlinked_exports because of the leaked references. When the OST is later unmounted or failed over, obd_exports_barrier() waits for that export forever. The console shows the export with only callback references left, and the OSS must be rebooted to finish the umount.
+
+The issue can be reproduced on a single node with current master (d3c4863212) using OBD_FAIL_OST_DQACQ_NET to make some writes fail before the transaction starts:
+
+ 
+
+lctl set_param llite.*.max_cached_mb=64
+lctl set_param osc.-OST0000-osc-[!M]*.max_pages_per_rpc=256
+lctl set_param osc.-OST0000-osc-[!M]*.max_rpcs_in_flight=2
+lfs setstripe -i 0 -c 1 /mnt/lustre/f1
+lctl set_param fail_val=4 fail_loc=0x08000230   # OBD_FAIL_OST_DQACQ_NET, ~1 in 4 writes
+dd if=/dev/zero of=/mnt/lustre/f1 bs=1M count=400
+lctl set_param fail_loc=0 fail_val=0; sync
+umount /mnt/lustre
+umount /mnt/ost0                                 # hangs
+
+Lustre: lustre-OST0000 is waiting for obd_unlinked_exports more than 16 seconds. The obd refcount = 5. Is it stuck? 
+Lustre: lustre-OST0000: UNLINKED 00000000f5ef34b4 0ed44696-e486-4d85-843f-c66f9f4782cf 0@lo 76 (0 76 0) 1 0 0 0: 0000000000000000  4294967700 stale:0
+[] obd_exports_barrier+0x81/0x150 [obdclass] 
+[] ofd_fini+0xa9/0x330 [ofd] 
+[] ofd_device_fini+0x39/0xe0 [ofd] 
+[] obd_precleanup.isra.0+0xaa/0x2c0 [obdclass] 
+[] class_cleanup+0x18a/0x620 [obdclass] 
+[] class_process_config+0xbdd/0x1b30 [obdclass] 
+[] class_manual_cleanup+0x3ab/0x8a0 [obdclass] 
+[] server_put_super+0xace/0xc80 [ptlrpc] 
+[] generic_shutdown_super+0x7f/0x100 
+[] kill_anon_super+0x16/0x40 
+[] deactivate_locked_super+0x33/0xb0 
+[] cleanup_mnt+0xba/0x150
+
+--- Comment (gerrit, Mon, 14 Dec 2026 06:23:15 +0000) ---
+"Sohei Koyama " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72649
+
+Subject: LU-21578 ofd: add soft sync callback after trans start
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 42a6a7f6f6ac674b83e28b6df00c3d4ef44ded69

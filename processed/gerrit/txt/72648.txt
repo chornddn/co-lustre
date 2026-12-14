@@ -1,0 +1,98 @@
+Change:     72648
+Subject:    LU-21577 lnet: grow NI tx credits with the number of peers
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72648
+Change-Id:  I37b6ca11b8890c50813be3be48fb6505f3ee2a79
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      Chris Davis
+Created:    2026-12-14 04:43:31.000000000
+Updated:    2026-12-14 05:40:50.000000000
+Patch Set:  1
+Insertions: +548
+Deletions:  -0
+Comments:   5 (0 unresolved)
+
+--- Labels ---
+  Code-Review: (no votes)
+  Patch-Lock: (no votes)
+  Verified: jenkins: +1
+
+--- Commit Message ---
+LU-21577 lnet: grow NI tx credits with the number of peers
+
+A socklnd NI has one pool of tx credits ('credits', default 256)
+that all of its sends share. A send to a dead peer keeps its NI
+credit until the LND times it out (about 50 s with defaults), and
+each dead peer can hold up to 'peer_credits' (8) of them. When a
+node talks to many peer NIDs and several of them go away at once,
+for example when a server with one NID per OST restarts, the dead
+peers use up the pool. Sends to live peers, including reconnects,
+recovery replays, bulk replies and AST replies, then wait on the NI
+tx queue until the dead sends time out, and clients get evicted.
+
+The per-peer limit already caps what can be in flight on an NI at
+peer_credits x (number of peers), so an NI limit below that adds no
+protection, only head-of-line blocking. socklnd allocates its tx
+descriptors per send, so a larger limit costs no memory. Today the
+right value has to be worked out from the size of the file system
+and set at module load, on every client and server.
+
+Add lnet_auto_tx_credits. When it is set to 1, for LNDs that set the
+new lnd_dynamic_tx_credits flag (socklnd only), the monitor thread
+grows each active NI's tx queues to peer_credits x (number of peer
+NIs bound to the net), up to lnet_auto_tx_credits_max (default 65536
+per queue). The default is 0, so nothing changes unless it is set.
+LNDs that size preallocated pools from 'credits' (o2iblnd, kfilnd,
+gnilnd) are unchanged.
+
+- net_npeer_nis counts the peer NIs bound to each local net. It is
+  updated wherever lpni_net is set or cleared.
+- Growth runs under the ln_api_mutex (trylock, so the monitor never
+  waits behind DLC) and lnet_net_lock(LNET_LOCK_EX), for every NI
+  on the net at once, so ni_tx_credits stays comparable between NIs
+  for Multi-Rail NI selection.
+- A queue with messages already waiting gets the new credits in
+  tq_credits_pending. They are handed out per CPT, one per waiting
+  message, the same way lnet_return_tx_credits_locked() does, so
+  (tq_credits < 0) == !list_empty(&tq_delayed) keeps holding. This
+  step holds NI references instead of the ln_api_mutex, because it
+  can call into the LND (LU-15616).
+- The send and credit-return fast paths are unchanged.
+- Credits only grow. They are reset when the NI restarts.
+
+Add sanity-lnet.d/test_650.ltsh. It makes fake dead peers hold their
+credits with delay rules. It checks that a ping to a live peer waits
+behind them with auto-sizing off, goes out within seconds once
+auto-sizing is enabled, and still goes out when the grown pool holds
+all dead peers.
+
+Test-Parameters: testlist=sanity-lnet env=ONLY=650
+Assisted-by: Jetski:gemini
+Change-Id: I37b6ca11b8890c50813be3be48fb6505f3ee2a79
+Signed-off-by: Chris Davis <chrd@google.com>
+
+--- Review History ---
+
+--- Message (Chris Davis, 2026-12-14 04:43:31.000000000) ---
+Uploaded patch set 1.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-14 04:46:31.000000000) ---
+Patch Set 1:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-14 04:52:21.000000000) ---
+Patch Set 1:
+
+(5 comments)
+
+5 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-14 05:12:03.000000000) ---
+Patch Set 1: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/139733/ : SUCCESS

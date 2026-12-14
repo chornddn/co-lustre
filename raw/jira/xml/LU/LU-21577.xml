@@ -1,0 +1,149 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21577] lnet: grow NI tx credits with the number of peers</title>
+                <link>https://jira.whamcloud.com/browse/LU-21577</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Problem"&gt;&lt;/a&gt;Problem&lt;/h3&gt;
+
+&lt;p&gt;A socklnd NI has one pool of tx credits (&lt;tt&gt;credits&lt;/tt&gt;, default 256) that&lt;br/&gt;
+all of its sends share. Each peer NI can hold up to &lt;tt&gt;peer_credits&lt;/tt&gt;&lt;br/&gt;
+(default 8) of them. A send to a dead peer keeps its NI credit until&lt;br/&gt;
+socklnd times it out (about 50 s with client defaults).&lt;/p&gt;
+
+&lt;p&gt;When a node talks to many peer NIDs and several go away at once, the&lt;br/&gt;
+dead peers use up the NI pool. Sends to live peers (reconnects,&lt;br/&gt;
+recovery replays, bulk replies, AST replies) then wait on the NI tx&lt;br/&gt;
+queue until the dead sends time out, and clients are evicted.&lt;/p&gt;
+
+&lt;p&gt;This is easy to hit when servers have one NID per OST&lt;br/&gt;
+(&lt;tt&gt;external_disc_visibility=servicenode&lt;/tt&gt;, &lt;a href="https://jira.whamcloud.com/browse/LU-20290" title="LNet: add multitenant-aware filtered discovery/push views" class="issue-link" data-issue-key="LU-20290"&gt;LU-20290&lt;/a&gt;). On a 109-OSS /&lt;br/&gt;
+872-OST cluster, each client tracks about 895 server NIDs, so the&lt;br/&gt;
+credit need is 8 x 895 = 7160, far above 256. In GCP-361 the client tx&lt;br/&gt;
+credits dropped to -611 and -1005 during OSS restarts, and lone-MDT&lt;br/&gt;
+recovery evicted 421-497 of 561 clients. Setting &lt;tt&gt;credits=8192&lt;/tt&gt; on&lt;br/&gt;
+the clients cut the evictions to 114/1022.&lt;/p&gt;
+
+&lt;p&gt;The right value depends on the size of the file system and on how many&lt;br/&gt;
+file systems a client mounts. On servers it depends on the number of&lt;br/&gt;
+clients. It has to be set at module load on every node, and most sites&lt;br/&gt;
+(and the GKE CSI driver) leave it at 256.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Observation"&gt;&lt;/a&gt;Observation&lt;/h3&gt;
+
+&lt;p&gt;The per-peer limit already caps what can be in flight on an NI at&lt;br/&gt;
+&lt;tt&gt;peer_credits x number of peers&lt;/tt&gt;. An NI limit below that adds no&lt;br/&gt;
+protection, only head-of-line blocking behind dead peers. socklnd&lt;br/&gt;
+allocates tx descriptors per send (&lt;tt&gt;ksocknal_alloc_tx()&lt;/tt&gt;), so a&lt;br/&gt;
+larger limit costs no memory. LNDs with preallocated pools (o2iblnd,&lt;br/&gt;
+kfilnd) are different and are not changed.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Proposedchange"&gt;&lt;/a&gt;Proposed change&lt;/h3&gt;
+
+&lt;p&gt;Add &lt;tt&gt;lnet_auto_tx_credits&lt;/tt&gt; and &lt;tt&gt;lnet_auto_tx_credits_max&lt;/tt&gt; (default&lt;br/&gt;
+65536). The default of &lt;tt&gt;lnet_auto_tx_credits&lt;/tt&gt; is 0, so nothing&lt;br/&gt;
+changes unless it is set. It can be set at runtime without a module&lt;br/&gt;
+reload. When it is 1, for LNDs that set a new&lt;br/&gt;
+&lt;tt&gt;lnd_dynamic_tx_credits&lt;/tt&gt; flag (socklnd only), the monitor thread&lt;br/&gt;
+grows each NI's tx queues to&lt;br/&gt;
+&lt;tt&gt;peer_credits x (peer NIs bound to the net)&lt;/tt&gt;. Credits only grow, and&lt;br/&gt;
+are reset when the NI restarts. Queues that already have waiting&lt;br/&gt;
+messages get the new credits in &lt;tt&gt;tq_credits_pending&lt;/tt&gt;. These are&lt;br/&gt;
+handed out per CPT the same way &lt;tt&gt;lnet_return_tx_credits_locked()&lt;/tt&gt;&lt;br/&gt;
+does, without &lt;tt&gt;ln_api_mutex&lt;/tt&gt; held (&lt;a href="https://jira.whamcloud.com/browse/LU-15616" title="sanity-lnet test_226: Timeout occurred after 112 minutes, last suite running was sanity-lnet" class="issue-link" data-issue-key="LU-15616"&gt;&lt;del&gt;LU-15616&lt;/del&gt;&lt;/a&gt;). The send and&lt;br/&gt;
+credit-return fast paths are unchanged. The monitor thread takes the&lt;br/&gt;
+exclusive net lock only when peers, NIs or the limit changed, or when&lt;br/&gt;
+credits are still pending.&lt;/p&gt;
+
+&lt;p&gt;A per-net &lt;tt&gt;credits: auto&lt;/tt&gt; tunable (netlink/YAML) could follow if&lt;br/&gt;
+preferred. socklnd has a free &lt;tt&gt;lnd_pad&lt;/tt&gt; field in its tunables that&lt;br/&gt;
+could carry it without an ABI change.&lt;/p&gt;
+
+&lt;p&gt;New test sanity-lnet test_650: it uses delay rules to make four fake&lt;br/&gt;
+dead peers hold their credits.&lt;/p&gt;
+&lt;ol&gt;
+	&lt;li&gt;With auto-sizing off, it checks that a ping to a live peer waits&lt;br/&gt;
+  behind them (control).&lt;/li&gt;
+	&lt;li&gt;It enables auto-sizing while the ping is queued, and checks that the&lt;br/&gt;
+  ping goes out within seconds.&lt;/li&gt;
+	&lt;li&gt;It checks that the grown pool fits all dead peers plus live traffic.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;h3&gt;&lt;a name="Testingsofar"&gt;&lt;/a&gt;Testing so far&lt;/h3&gt;
+
+&lt;p&gt;sanity-lnet test with the test only and no kernel change, on 2.16&lt;br/&gt;
+(Rocky 8, tcp): the control phase showed the live ping waiting about&lt;br/&gt;
+20 s behind the dead peers, and the auto-sizing phase failed with&lt;br/&gt;
+"Ping took 20s with auto-sizing on", as expected. Runs with the kernel&lt;br/&gt;
+change on 2.16 and on master are in progress.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Related"&gt;&lt;/a&gt;Related&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-21058" title="Client reconnect stuck behind peer tx credits during server recovery" class="issue-link" data-issue-key="LU-21058"&gt;&lt;del&gt;LU-21058&lt;/del&gt;&lt;/a&gt;: connect RPCs skip LNet credits. Complementary: this change&lt;br/&gt;
+  helps every RPC type.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-21085" title="ptlrpc: expired request stays queued in LNet until peer credits return" class="issue-link" data-issue-key="LU-21085"&gt;LU-21085&lt;/a&gt;: cancel queued messages on MD unlink (same credit queues).&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-15909" title="Track Peer/Network credits at peer net/net level - use for path selection" class="issue-link" data-issue-key="LU-15909"&gt;LU-15909&lt;/a&gt;: spill sends to a net with a free credit. Spill decisions&lt;br/&gt;
+  that use absolute NI credits need to account for auto-sized nets.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-17515" title="dynamically tune 'conns_per_peer' as needed" class="issue-link" data-issue-key="LU-17515"&gt;LU-17515&lt;/a&gt;: dynamic conns_per_peer. Same "self-tuning socklnd" goal, but&lt;br/&gt;
+  a different resource (sockets, not credits).&lt;/li&gt;
+	&lt;li&gt;GCP-361: the field report.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101483">LU-21577</key>
+            <summary>lnet: grow NI tx credits with the number of peers</summary>
+                <type id="4" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11310&amp;avatarType=issuetype">Improvement</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="chrd">Christopher Davis</reporter>
+                        <labels>
+                    </labels>
+                <created>Mon, 14 Dec 2026 04:30:33 +0000</created>
+                <updated>Mon, 14 Dec 2026 04:43:32 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="509128" author="gerrit" created="Mon, 14 Dec 2026 04:43:32 +0000">&lt;p&gt;"Chris Davis &amp;lt;chrd@google.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/72648" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/72648&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21577" title="lnet: grow NI tx credits with the number of peers" class="issue-link" data-issue-key="LU-21577"&gt;LU-21577&lt;/a&gt; lnet: grow NI tx credits with the number of peers&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 2007a97f4a39a7d17e5da1915e9879cabe1f2f4d&lt;/p&gt;</comment>
+                    </comments>
+                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i075p3:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

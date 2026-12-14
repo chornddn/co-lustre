@@ -8,11 +8,78 @@ Resolution: Unresolved
 Assignee:   Di Wang
 Reporter:   Di Wang
 Created:    Mon, 7 Dec 2026 05:12:45 +0000
-Updated:    Mon, 14 Dec 2026 00:57:21 +0000
-Attachments: Metadata write-back cache (v2).pdf, image-2026-12-11-15-35-40-032.png, image-2026-12-11-15-43-47-030.png, image-2026-12-11-16-08-29-640.png
+Updated:    Mon, 14 Dec 2026 06:20:21 +0000
+Attachments: Metadata write-back cache (v2).pdf, image-2026-12-11-15-35-40-032.png, image-2026-12-11-15-43-47-030.png, image-2026-12-11-16-08-29-640.png, image-2026-12-13-22-17-21-937.png
 
 --- Description ---
 Create a new ticket to track metadata writeback cache work without using MemFS.
+
+--- Comment (JIRAUSER24000, Mon, 14 Dec 2026 06:20:21 +0000) ---
+>Do you have a comparison with the single-client case?
+
+Performance gain is obvious with less threads, and the further drop may due to async_max_limit(the parameter I added to limit max number of async operations in WBC cache). Let me do some further investigations.
+
+--- Comment (JIRAUSER24000, Mon, 14 Dec 2026 06:13:58 +0000) ---
+>No. They are not two separate caches. 
+
+Ah, they did share the same ll_inode_info, but they use two separate iops(memfs_file_operations) for unflushed file, and it also cause problems like wbc_ioctl(), which currently only handle a few cases and returns -ENOTTY for the rest, for example lfs getstripe, path2fid, swap layouts, HSM and leases. each of these needs a MemFS case.  I think grant and quota almost have no control for these unflushed file as well? (please correct me if I misunderstand)
+
+> When a lock BAST occurs on the root WBC inode that has taken an EX lock, it should grant locks to its children.
+
+In v1 one EX lock on the root covers the whole unflushed subtree, so a conflict must create every child on the MDT inside the callback. That works for a new private directory, but not for existing or shared ones. Each file and directory needs its own lock from the start, which is what v2 does. This is hard with MemFS: unflushed children have no MDT inode to lock, and MemFS lookup and readdir need the directory complete in the dcache.
+
+>MemFS is embedded into Lustre; we can treat it as a cache inside Lustre.
+
+Lustre already has the inode, dentry and page cache, and the DLM. v2 adds write-back on top of them and keeps the normal Lustre operations. I do not see what the MemFS operations add, apart from the costs above. For PCC, honestly, I do not see much difference between v1 and v2. In v2 the plan is to attach new files to PCC-RW at create, so their data stays local. This is not implemented yet. For code structure, I kept the write-back code apart from the rest of llite. It is in its own files (ll_wb_*.c). Each kind of logged op has its own callbacks in an ops table. Each VFS operation decides in one place whether it goes to write-back. So the normal Lustre path stays readable, and the write-back part can be reviewed separately.
+
+>I am not clear how no-MemFS performs memory reclaim in this case. The no-MemFS mechanism implements its own flush/writeback mechanism. Can it handle various memory pressure situations from dirtied inodes and dirtied cache pages?
+
+It handled by expire age, RAM-sized marks with pacing, and a shrinker that sends the log, syncfs() and fsync() wait for it.
+
+>for unflushed regular files, because the layout has not been instantiated, how should space grant be performed for the cache pages written to them? This is a problem that both approaches need to solve.
+
+Yes. in the current implementation,  v2 holds at most 64 KiB per file by default before the create reply, and OST space is only checked, not reserved. Since that data fits in one stripe, it could be charged to the grant the client already holds on each OSC, and moved to the right OSC at the reply. Hmm, this needs more thought.
+
+>For quota, we may need to implement a Quota Slave mechanism on the client, similar to OST, to reserve quota for files that have not yet been flushed to the server.
+
+Yes, this has been implemented for V2. Though DoM data before the reply is not reserved yet.
+
+--- Comment (qian_wc, Mon, 14 Dec 2026 04:26:58 +0000) ---
+Hi,
+
+I have been very busy with TCU recently (we are in GA). MetaWBC has not been updated for a while, so I recalled its design and implementation.
+
+It seems there may be a misunderstanding of MetaWBC’s design and implementation. There are no separate caches; they are the same cache.
+
+1. Two separate caches double the work for existing mechanisms such as grant and quota.
+
+No. They are not two separate caches. Again, MemFS is embedded into Lustre FS. MemFS does not mean maintaining two separate sets of icache, dcache, and page cache for MemFS and Lustre—they are shared. For inodes, both use `@ll_inode_info`, but with private data for metadata writeback caching (`@wbc_inode`) to track the inode state (whether it has been flushed/F to the server, whether all subdirectories or files are cached and pinned in Complete/C state, etc.). The inode, dentry, and page cache are all the same. The FID is also the same. The only difference is the state of the file.
+
+Fine-grained lock handling, which WBC needs to match plain Lustre in shared directories, is hard when LDLM callbacks must act on MemFS objects. It is much easier when the cache is inside Lustre. This is probably the most important reason.
+
+Again, MemFS is embedded into Lustre FS. They use the same inode, dentry, and page caches. The FID is also the same. DLM lock handling is the same as before and acts on a Lustre file. When a lock BAST occurs on the root WBC inode that has taken an EX lock, it should grant locks to its children.
+
+WBC should need no extra configuration. Ideally the metadata write-back cache behaves like the data write-back cache, which also works better with the Linux kernel.
+
+MetaWBC can work without any configuration; it only needs to be enabled or disabled. It reuses a lot of code from the Linux kernel and the writeback framework, avoiding reinventing the wheel. It can reuse many kernel functions to support `fsync()` and `sync()`.
+
+Another benefit would be recovery, with the single metadata cache, replay the dirty metadata would be much easier.
+
+MetaWBC supports recovery and replay; moreover, it also supports batched-update RPC recovery. Again, there are same files and they are not two different file objects.
+
+ 
+
+In summary, MemFS is embedded into Lustre; we can treat it as a cache inside Lustre.
+
+Rather than saying that MetaWBC uses an embedded MemFS in Lustre, it is more accurate to say that Lustre files have different states when metadata writeback is enabled—for example, Flush (F) and Complete (C). For example, to support client-local `lookup()` and `readdir()`, before a directory is flushed to the server, the dentries corresponding to all subfiles and subdirectories under that directory must be pinned in memory. This is exactly the implementation principle of MemFS (ramfs/tmpfs). Before a regular file is flushed to the server (i.e., while it is in a non-Flush state), because the Lustre file’s layout has not been instantiated, data is written to the page cache, and its operations and management are similar to those of MemFS.
+
+Because the file has not been allocated stripes (layout), data can only be cached in client memory. In this case, how should quota and grant be implemented? To prevent the client from buffering excessive data for such files, MetaWBC can specify that a file in the UnFlushed MemFS state may buffer at most 100 MiB of data. Once this limit is exceeded, the regular file must be flushed back from the top down, the layout must be instantiated, and the dirty pages must be written to the OST. We can set the total amount of dirty page cache in MemFS (for example, 96 GiB). In addition, MetaWBC can leverage the mature memory management and writeback mechanisms of the Linux kernel to automatically reclaim memory when memory pressure occurs.
+
+I am not clear how no-MemFS performs memory reclaim in this case. The no-MemFS mechanism implements its own flush/writeback mechanism. Can it handle various memory pressure situations from dirtied inodes and dirtied cache pages?
+
+I think the most important issue is: for unflushed regular files, because the layout has not been instantiated, how should space grant be performed for the cache pages written to them? This is a problem that both approaches need to solve.
+
+For quota, we may need to implement a Quota Slave mechanism on the client, similar to OST, to reserve quota for files that have not yet been flushed to the server.
 
 --- Comment (sihara, Mon, 14 Dec 2026 00:57:21 +0000) ---
 diwa These are very impressive numbers!
