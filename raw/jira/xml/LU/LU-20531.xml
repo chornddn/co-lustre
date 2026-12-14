@@ -34,13 +34,182 @@
                         <labels>
                     </labels>
                 <created>Tue, 28 Jul 2026 15:26:36 +0000</created>
-                <updated>Tue, 10 Nov 2026 01:00:05 +0000</updated>
+                <updated>Mon, 14 Dec 2026 18:40:45 +0000</updated>
                                             <version>Lustre 2.15.8</version>
                                     <fixVersion>Upstream</fixVersion>
                                         <due>Fri, 31 Jul 2026 00:00:00 +0000</due>
                             <votes>0</votes>
-                                    <watches>3</watches>
+                                    <watches>4</watches>
                                                                             <comments>
+                            <comment id="509216" author="chrisw" created="Mon, 14 Dec 2026 18:40:45 +0000">&lt;p&gt;Note that commit &lt;tt&gt;42df8fee80&lt;/tt&gt; ("&lt;a href="https://jira.whamcloud.com/browse/LU-11509" title="LDLM: replace client lock LRU with improved cache algorithm" class="issue-link" data-issue-key="LU-11509"&gt;&lt;del&gt;LU-11509&lt;/del&gt;&lt;/a&gt; ldlm: cancel privileged locks before replay") makes this deadlock much easier to hit during ordinary MDT failover on &lt;tt&gt;ldlm_lock_replay_thread&lt;/tt&gt;, because it demotes all locks on &lt;tt&gt;ns_unused_priv_list&lt;/tt&gt; so they are cancelled locally before replay rather than replayed.&lt;/p&gt;
+
+&lt;p&gt;Even though &lt;tt&gt;mdc_cancel_weight()&lt;/tt&gt; skips &lt;tt&gt;MDS_INODELOCK_OPEN&lt;/tt&gt; locks, a separate reused &lt;tt&gt;LOOKUP&lt;/tt&gt;/&lt;tt&gt;PERM&lt;/tt&gt; lock on the same inode (e.g. a &lt;tt&gt;PR&lt;/tt&gt; lock with &lt;tt&gt;0x1b&lt;/tt&gt; alongside a &lt;tt&gt;CR&lt;/tt&gt; &lt;tt&gt;OPEN&lt;/tt&gt; lock with &lt;tt&gt;0xd&lt;/tt&gt; that does not hold &lt;tt&gt;PERM&lt;/tt&gt;) is promoted to &lt;tt&gt;ns_unused_priv_list&lt;/tt&gt;, demoted and cancelled by &lt;tt&gt;ldlm_cancel_unused_locks_for_replay()&lt;/tt&gt;, and its final &lt;tt&gt;iput()&lt;/tt&gt; in &lt;tt&gt;ll_lock_cancel_bits()&lt;/tt&gt; evicts the inode and sends a synchronous &lt;tt&gt;MDS_CLOSE&lt;/tt&gt; for the still-cached &lt;tt&gt;och&lt;/tt&gt;. That permanently self-deadlocks the import in &lt;tt&gt;REPLAY_LOCKS&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;We hit this repeatedly in failover stress testing after picking up &lt;tt&gt;42df8fee80&lt;/tt&gt;, reproduced it cleanly in a single-node test, and verified that patchset 22 of &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/67599" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/67599&lt;/a&gt; resolves it.&lt;/p&gt;</comment>
+                            <comment id="505612" author="JIRAUSER19474" created="Tue, 10 Nov 2026 01:00:05 +0000">&lt;p&gt;Update: root cause of the reported stack, and a fix that has been tested against it.&lt;/p&gt;
+
+&lt;p&gt;The hung ldlm_bl threads in the report are doing ordinary LRU cancellation.&lt;br/&gt;
+The close comes from evicting the PARENT directory of a pruned dentry:&lt;br/&gt;
+d_prune_aliases() drops the dentry's reference on its parent, and if that was&lt;br/&gt;
+the parent's last reference the parent is evicted and ll_clear_inode() closes&lt;br/&gt;
+its cached open handle synchronously. If that handle's MDT is down, the&lt;br/&gt;
+ldlm_bl thread waits for as long as the MDT is away. The pool is shared by&lt;br/&gt;
+every namespace on the node, so cancellation for healthy MDTs stops too. With&lt;br/&gt;
+DNE the lock and the open handle can be on different MDTs.&lt;/p&gt;
+
+&lt;p&gt;Reproduced on mainline, matching the reported stack frame for frame. One lab&lt;br/&gt;
+assist: the parent must be evicted on its last iput, forced here with&lt;br/&gt;
+llite.*.inode_cache=0.&lt;/p&gt;
+
+&lt;p&gt;The earlier theory that the replay thread issues the close is wrong for these&lt;br/&gt;
+trees: the pre-replay cancel uses the no-wait policy and mdc_cancel_weight()&lt;br/&gt;
+refuses OPEN locks.&lt;/p&gt;
+
+&lt;p&gt;Fix posted as &lt;a href="https://review.whamcloud.com/67599" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/67599&lt;/a&gt; patchset 17 (llite only):&lt;br/&gt;
+closes and eviction iputs from the cancel path run in a per-sb workqueue; the&lt;br/&gt;
+cancelling thread keeps the old ordering while the MDT is reachable and stops&lt;br/&gt;
+waiting once it is not. Two new recovery-small tests, test_172 and test_173,&lt;br/&gt;
+fail without the fix and pass with it. Full recovery-small passes except&lt;br/&gt;
+test_156 (tot_granted after OST eviction), which fails the same way unpatched&lt;br/&gt;
+on this setup.&lt;/p&gt;</comment>
+                            <comment id="504831" author="JIRAUSER19474" created="Fri, 30 Oct 2026 23:49:56 +0000">&lt;p&gt;Root cause, with a one-line fix. Patch:&lt;br/&gt;
+&lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/67599" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/67599&lt;/a&gt;&lt;/p&gt;
+
+&lt;p&gt;The reported stack is ten ldlm_bl threads blocked in obd_get_mod_rpc_slot().&lt;br/&gt;
+They are acquirers, not the holder. For all ten to be parked, the avail test&lt;br/&gt;
+in genops.c requires cl_close_rpcs_in_flight != 0, so an unseen thread held&lt;br/&gt;
+the reserved close slot. That thread is the import's own ldlm_lock_replay&lt;br/&gt;
+kthread, and it is absent from the report because ptlrpc_set_wait() sleeps&lt;br/&gt;
+TASK_IDLE / TASK_INTERRUPTIBLE and is invisible to khungtaskd. The mechanism&lt;br/&gt;
+predicts its own absence from the evidence.&lt;/p&gt;
+
+&lt;p&gt;At LUSTRE_IMP_REPLAY_LOCKS, __ldlm_replay_locks() first calls&lt;br/&gt;
+ldlm_cancel_unused_locks_for_replay(), which runs every unused lock's&lt;br/&gt;
+CANCELING AST inline on that thread. A LOOKUP/PERM cancel reaches&lt;br/&gt;
+ll_prune_aliases(), drops the last dentry of an inode whose open handle is&lt;br/&gt;
+still cached by an OPEN lock, and ll_clear_inode() then has to issue&lt;br/&gt;
+MDS_CLOSE. That close is parked by ptlrpc_import_delay_req() while holding&lt;br/&gt;
+the close slot, and the import cannot reach FULL until the same thread&lt;br/&gt;
+returns and drops imp_replay_inflight.&lt;/p&gt;
+
+&lt;p&gt;The cycle is permanent, and that is provable from source: a non-FULL import&lt;br/&gt;
+is not pinged (pinger.c), cannot be set DISCON (ptlrpc_set_import_discon()&lt;br/&gt;
+requires FULL), cannot be advanced by the state machine (imp_replay_inflight&lt;br/&gt;
+never reaches 0), and ptlrpc_abort_inflight() skips requests of the current&lt;br/&gt;
+generation. No timeout, eviction or reconnect breaks it, which is consistent&lt;br/&gt;
+with the duration observed and with the reboot-only resolution.&lt;/p&gt;
+
+&lt;p&gt;Note the page-cache theory in the original analysis does not hold: there is&lt;br/&gt;
+no truncate_inode_pages or page-wait frame anywhere in the full stack.&lt;/p&gt;
+
+&lt;p&gt;Fix: set rq_allow_replay on the close so it is not deferred during its own&lt;br/&gt;
+import's recovery. The target already processes MDS_CLOSE while recovering -&lt;br/&gt;
+tgt_filter_recovery_request() lists it, and target_queue_recovery_request()&lt;br/&gt;
+processes rather than queues a request with no transno, which a fresh close&lt;br/&gt;
+has. Direct in-tree precedent: ldlm_cli_cancel_req() does exactly this for a&lt;br/&gt;
+cross-MDT LDLM_CANCEL, for the same deadlock class, but is gated on&lt;br/&gt;
+OBD_CONNECT_MDS_MDS so it never covers a close issued through llite.&lt;/p&gt;
+
+&lt;p&gt;Measured with a matched A/B, same harness, this one line as the only&lt;br/&gt;
+variable:&lt;/p&gt;
+
+&lt;p&gt;                                   unpatched      patched&lt;br/&gt;
+  o35 "req waiting for recovery"       1             0&lt;br/&gt;
+  o35 "allow during recovery"          0            26&lt;br/&gt;
+  ldlm_bl parked (state S)           727 samples    0 of 730&lt;br/&gt;
+  imp_replay_inflight              stuck at 10    drained to 0&lt;br/&gt;
+  recovery outcome                  COMPLETE      COMPLETE&lt;/p&gt;
+
+&lt;p&gt;Also built and smoke-tested on 2.15.8 (kernel 5.10) against a live 3-MDT DNE&lt;br/&gt;
+filesystem: all MDCs and OSCs reach FULL, with normal I/O timings.&lt;br/&gt;
+recovery-small tests 1, 4, 5, 6, 8, 9 and the new 171 all pass on the patched&lt;br/&gt;
+build.&lt;/p&gt;
+
+&lt;p&gt;On the two options discussed earlier: option A is this fix. Option C appears&lt;br/&gt;
+to be a no-op - mdc_cancel_weight() already returns 0 for any lock holding&lt;br/&gt;
+MDS_INODELOCK_OPEN, and the replay pass is exactly the no-wait policy that&lt;br/&gt;
+consults it; separately, the observed close came from a LOOKUP/PERM cancel,&lt;br/&gt;
+so protecting OPEN-bit locks would not have prevented it. Worth noting that&lt;br/&gt;
+ldlm_cancel_no_wait_policy()'s own comment promises not to pick locks that&lt;br/&gt;
+would need an RPC "to close a file" - that contract is already violated&lt;br/&gt;
+today, and mdc_cancel_weight() cannot honour it.&lt;/p&gt;
+
+&lt;p&gt;The open-locking hypothesis is correct and load-bearing: ll_md_close() skips&lt;br/&gt;
+the real close precisely when md_lock_match() finds a cached OPEN lock, which&lt;br/&gt;
+is what leaves the handle for eviction to close. Without opencache the path&lt;br/&gt;
+is not reachable from an AST at all.&lt;/p&gt;
+
+&lt;p&gt;Why there is no reproducer. A test that fails without the fix would have to&lt;br/&gt;
+observe that the close was parked on imp_delayed_list, and that is not&lt;br/&gt;
+observable through any stable interface - mdc.*.import exposes rpcs: &lt;/p&gt;
+{
+inflight, unregistering, timeouts, avg_waittime }
+&lt;p&gt; and no delayed-request&lt;br/&gt;
+counter. The only remaining signal is the CDEBUG text from&lt;br/&gt;
+ptlrpc_import_delay_req(), and those two strings are the two branches of the&lt;br/&gt;
+very "if" that rq_allow_replay controls, so a test grepping them asserts only&lt;br/&gt;
+that the flag just set is set. It restates the implementation, cannot catch a&lt;br/&gt;
+bug in it, and stops asserting anything the moment the message is reworded.&lt;br/&gt;
+The patch therefore carries a regression guard only: recovery-small test_171&lt;br/&gt;
+passes with and without the fix, and checks recovery COMPLETE, zero&lt;br/&gt;
+evictions, and every seeded file still at its original size with a matching&lt;br/&gt;
+checksum. The size matters because mdc_close() carries an mdt_rec_setattr, so&lt;br/&gt;
+a lost close shows up as a short file.&lt;/p&gt;
+
+&lt;p&gt;What is not established. The original field condition is not reproduced.&lt;br/&gt;
+Every lab variant either self-heals once the target returns or requires the&lt;br/&gt;
+target never to return, and the defining feature - persisting for over two&lt;br/&gt;
+hours after the peer was healthy again - was not reproduced. The import state&lt;br/&gt;
+was never captured in the field, so identifying it as REPLAY_LOCKS is&lt;br/&gt;
+inference from the timeline. On a single-client, single-node configuration&lt;br/&gt;
+there is no replay window to drive a close into at all: the import reports&lt;br/&gt;
+"FULL state after 0 sec" and not one RPC of any opcode is delayed. This fix&lt;br/&gt;
+also removes only the demonstrated trigger, not the whole class - the untimed&lt;br/&gt;
+wait in obd_get_mod_rpc_slot() and the inline Data-on-MDT flush in&lt;br/&gt;
+ll_lock_cancel_bits() are untouched and remain separate blocking points.&lt;/p&gt;</comment>
+                            <comment id="499639" author="JIRAUSER19474" created="Fri, 14 Aug 2026 16:03:00 +0000">&lt;p&gt;Here's how I reproduced and validated the fix using fail injection parameters&lt;/p&gt;
+
+&lt;p&gt;Parameter Value Effect&lt;br/&gt;
+fail_loc 0x32e OBD_FAIL_LDLM_REPLAY_PAUSE — pauses inside ldlm_cancel_unused_locks_for_replay during reconnect&lt;br/&gt;
+fail_val 2 2-second pause duration&lt;br/&gt;
+The 2s pause widens the window where lock cancel callbacks (bl_ast) fire while the import is still in REPLAY_LOCKS state. This ensures enough bl threads enter mdc_close() simultaneously to drain the pool.&lt;/p&gt;
+&lt;h1&gt;&lt;a name="Prerequisites%3A3MDTfilesystem%2Cclientat%24DIR"&gt;&lt;/a&gt;Prerequisites: 3-MDT filesystem, client at $DIR&lt;/h1&gt;
+&lt;h1&gt;&lt;a name="1.GenerateOPENbitlocks"&gt;&lt;/a&gt;1. Generate OPEN-bit locks&lt;/h1&gt;
+
+&lt;p&gt;lctl set_param llite.*.opencache_threshold_count=1&lt;br/&gt;
+lfs mkdir -c 3 $DIR/testdir&lt;br/&gt;
+for i in $(seq 0 99); do echo data &amp;gt; $DIR/testdir/f$i; done&lt;br/&gt;
+for i in $(seq 0 99); do cat $DIR/testdir/f$i &amp;gt; /dev/null; done&lt;/p&gt;
+&lt;h1&gt;&lt;a name="2.VerifylocksonMDT0001"&gt;&lt;/a&gt;2. Verify locks on MDT0001&lt;/h1&gt;
+
+&lt;p&gt;lctl get_param -n ldlm.namespaces.&lt;em&gt;MDT0001&lt;/em&gt;mdc*.lock_count&lt;/p&gt;
+&lt;h1&gt;&lt;a name="Shouldshow%3E50"&gt;&lt;/a&gt;Should show &amp;gt; 50&lt;/h1&gt;
+&lt;h1&gt;&lt;a name="3.Armfailloconclient"&gt;&lt;/a&gt;3. Arm fail_loc on client&lt;/h1&gt;
+
+&lt;p&gt;lctl set_param fail_val=2 fail_loc=0x32e&lt;/p&gt;
+&lt;h1&gt;&lt;a name="4.CrashMDT0001%28forcestoprestarttheMDSinstance%29"&gt;&lt;/a&gt;4. Crash MDT0001 (force stop + restart the MDS instance)&lt;/h1&gt;
+&lt;h1&gt;&lt;a name="5.Wait90s%2Cthencheck%3A"&gt;&lt;/a&gt;5. Wait 90s, then check:&lt;/h1&gt;
+
+&lt;p&gt;lctl get_param mdc.&lt;em&gt;MDT0001&lt;/em&gt;.import | grep state:&lt;/p&gt;
+&lt;h1&gt;&lt;a name="Withfix%3AFULL"&gt;&lt;/a&gt;With fix: FULL&lt;/h1&gt;
+&lt;h1&gt;&lt;a name="Withoutfix%3AREPLAYLOCKS%28permanentdeadlock%29"&gt;&lt;/a&gt;Without fix: REPLAY_LOCKS (permanent deadlock)&lt;/h1&gt;
+&lt;h1&gt;&lt;a name="6.Trynewactivity%3A"&gt;&lt;/a&gt;6. Try new activity:&lt;/h1&gt;
+
+&lt;p&gt;mkdir $DIR/newdir&lt;/p&gt;
+&lt;h1&gt;&lt;a name="Withfix%3Asucceedsinstantly"&gt;&lt;/a&gt;With fix: succeeds instantly&lt;/h1&gt;
+&lt;h1&gt;&lt;a name="Withoutfix%3Ahangsforever%28onlyrebootclears%29"&gt;&lt;/a&gt;Without fix: hangs forever (only reboot clears)&lt;/h1&gt;</comment>
+                            <comment id="499637" author="gerrit" created="Fri, 14 Aug 2026 15:50:59 +0000">&lt;p&gt;"Vandana Rungta &amp;lt;vrungta@amazon.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/68014" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/68014&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-20531" title="cross-MDT close from ldlm_bl deadlocks the blocking-AST thread pool when the MDC import is not FULL" class="issue-link" data-issue-key="LU-20531"&gt;LU-20531&lt;/a&gt; tests: add reproducer for cross-MDT close deadlock&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: de501680a4ae77d8b101e863f339c3a7172d602d&lt;/p&gt;</comment>
+                            <comment id="498682" author="gerrit" created="Tue, 28 Jul 2026 17:49:45 +0000">&lt;p&gt;"Vandana Rungta &amp;lt;vrungta@amazon.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/67599" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/67599&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-20531" title="cross-MDT close from ldlm_bl deadlocks the blocking-AST thread pool when the MDC import is not FULL" class="issue-link" data-issue-key="LU-20531"&gt;LU-20531&lt;/a&gt; mdc: fix cross-MDT close blocking-AST thread deadlock&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 4386bfa994a87b7047c81ef5a17df7a81f58dd9f&lt;/p&gt;</comment>
                             <comment id="498671" author="JIRAUSER19474" created="Tue, 28 Jul 2026 15:29:58 +0000">&lt;p&gt;1. SUMMARY&lt;/p&gt;
 
 &lt;p&gt;--------------------------------------------------------------------------------&lt;/p&gt;
@@ -394,170 +563,6 @@
 &lt;p&gt;waiters are waiting on an event that can never occur. Running this path from&lt;/p&gt;
 
 &lt;p&gt;ldlm_bl context turns that into a pool-wide, cluster-visible deadlock.&lt;/p&gt;</comment>
-                            <comment id="498682" author="gerrit" created="Tue, 28 Jul 2026 17:49:45 +0000">&lt;p&gt;"Vandana Rungta &amp;lt;vrungta@amazon.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/67599" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/67599&lt;/a&gt;&lt;br/&gt;
-Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-20531" title="cross-MDT close from ldlm_bl deadlocks the blocking-AST thread pool when the MDC import is not FULL" class="issue-link" data-issue-key="LU-20531"&gt;LU-20531&lt;/a&gt; mdc: fix cross-MDT close blocking-AST thread deadlock&lt;br/&gt;
-Project: fs/lustre-release&lt;br/&gt;
-Branch: master&lt;br/&gt;
-Current Patch Set: 1&lt;br/&gt;
-Commit: 4386bfa994a87b7047c81ef5a17df7a81f58dd9f&lt;/p&gt;</comment>
-                            <comment id="499637" author="gerrit" created="Fri, 14 Aug 2026 15:50:59 +0000">&lt;p&gt;"Vandana Rungta &amp;lt;vrungta@amazon.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/68014" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/68014&lt;/a&gt;&lt;br/&gt;
-Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-20531" title="cross-MDT close from ldlm_bl deadlocks the blocking-AST thread pool when the MDC import is not FULL" class="issue-link" data-issue-key="LU-20531"&gt;LU-20531&lt;/a&gt; tests: add reproducer for cross-MDT close deadlock&lt;br/&gt;
-Project: fs/lustre-release&lt;br/&gt;
-Branch: master&lt;br/&gt;
-Current Patch Set: 1&lt;br/&gt;
-Commit: de501680a4ae77d8b101e863f339c3a7172d602d&lt;/p&gt;</comment>
-                            <comment id="499639" author="JIRAUSER19474" created="Fri, 14 Aug 2026 16:03:00 +0000">&lt;p&gt;Here's how I reproduced and validated the fix using fail injection parameters&lt;/p&gt;
-
-&lt;p&gt;Parameter Value Effect&lt;br/&gt;
-fail_loc 0x32e OBD_FAIL_LDLM_REPLAY_PAUSE — pauses inside ldlm_cancel_unused_locks_for_replay during reconnect&lt;br/&gt;
-fail_val 2 2-second pause duration&lt;br/&gt;
-The 2s pause widens the window where lock cancel callbacks (bl_ast) fire while the import is still in REPLAY_LOCKS state. This ensures enough bl threads enter mdc_close() simultaneously to drain the pool.&lt;/p&gt;
-&lt;h1&gt;&lt;a name="Prerequisites%3A3MDTfilesystem%2Cclientat%24DIR"&gt;&lt;/a&gt;Prerequisites: 3-MDT filesystem, client at $DIR&lt;/h1&gt;
-&lt;h1&gt;&lt;a name="1.GenerateOPENbitlocks"&gt;&lt;/a&gt;1. Generate OPEN-bit locks&lt;/h1&gt;
-
-&lt;p&gt;lctl set_param llite.*.opencache_threshold_count=1&lt;br/&gt;
-lfs mkdir -c 3 $DIR/testdir&lt;br/&gt;
-for i in $(seq 0 99); do echo data &amp;gt; $DIR/testdir/f$i; done&lt;br/&gt;
-for i in $(seq 0 99); do cat $DIR/testdir/f$i &amp;gt; /dev/null; done&lt;/p&gt;
-&lt;h1&gt;&lt;a name="2.VerifylocksonMDT0001"&gt;&lt;/a&gt;2. Verify locks on MDT0001&lt;/h1&gt;
-
-&lt;p&gt;lctl get_param -n ldlm.namespaces.&lt;em&gt;MDT0001&lt;/em&gt;mdc*.lock_count&lt;/p&gt;
-&lt;h1&gt;&lt;a name="Shouldshow%3E50"&gt;&lt;/a&gt;Should show &amp;gt; 50&lt;/h1&gt;
-&lt;h1&gt;&lt;a name="3.Armfailloconclient"&gt;&lt;/a&gt;3. Arm fail_loc on client&lt;/h1&gt;
-
-&lt;p&gt;lctl set_param fail_val=2 fail_loc=0x32e&lt;/p&gt;
-&lt;h1&gt;&lt;a name="4.CrashMDT0001%28forcestoprestarttheMDSinstance%29"&gt;&lt;/a&gt;4. Crash MDT0001 (force stop + restart the MDS instance)&lt;/h1&gt;
-&lt;h1&gt;&lt;a name="5.Wait90s%2Cthencheck%3A"&gt;&lt;/a&gt;5. Wait 90s, then check:&lt;/h1&gt;
-
-&lt;p&gt;lctl get_param mdc.&lt;em&gt;MDT0001&lt;/em&gt;.import | grep state:&lt;/p&gt;
-&lt;h1&gt;&lt;a name="Withfix%3AFULL"&gt;&lt;/a&gt;With fix: FULL&lt;/h1&gt;
-&lt;h1&gt;&lt;a name="Withoutfix%3AREPLAYLOCKS%28permanentdeadlock%29"&gt;&lt;/a&gt;Without fix: REPLAY_LOCKS (permanent deadlock)&lt;/h1&gt;
-&lt;h1&gt;&lt;a name="6.Trynewactivity%3A"&gt;&lt;/a&gt;6. Try new activity:&lt;/h1&gt;
-
-&lt;p&gt;mkdir $DIR/newdir&lt;/p&gt;
-&lt;h1&gt;&lt;a name="Withfix%3Asucceedsinstantly"&gt;&lt;/a&gt;With fix: succeeds instantly&lt;/h1&gt;
-&lt;h1&gt;&lt;a name="Withoutfix%3Ahangsforever%28onlyrebootclears%29"&gt;&lt;/a&gt;Without fix: hangs forever (only reboot clears)&lt;/h1&gt;</comment>
-                            <comment id="504831" author="JIRAUSER19474" created="Fri, 30 Oct 2026 23:49:56 +0000">&lt;p&gt;Root cause, with a one-line fix. Patch:&lt;br/&gt;
-&lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/67599" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/67599&lt;/a&gt;&lt;/p&gt;
-
-&lt;p&gt;The reported stack is ten ldlm_bl threads blocked in obd_get_mod_rpc_slot().&lt;br/&gt;
-They are acquirers, not the holder. For all ten to be parked, the avail test&lt;br/&gt;
-in genops.c requires cl_close_rpcs_in_flight != 0, so an unseen thread held&lt;br/&gt;
-the reserved close slot. That thread is the import's own ldlm_lock_replay&lt;br/&gt;
-kthread, and it is absent from the report because ptlrpc_set_wait() sleeps&lt;br/&gt;
-TASK_IDLE / TASK_INTERRUPTIBLE and is invisible to khungtaskd. The mechanism&lt;br/&gt;
-predicts its own absence from the evidence.&lt;/p&gt;
-
-&lt;p&gt;At LUSTRE_IMP_REPLAY_LOCKS, __ldlm_replay_locks() first calls&lt;br/&gt;
-ldlm_cancel_unused_locks_for_replay(), which runs every unused lock's&lt;br/&gt;
-CANCELING AST inline on that thread. A LOOKUP/PERM cancel reaches&lt;br/&gt;
-ll_prune_aliases(), drops the last dentry of an inode whose open handle is&lt;br/&gt;
-still cached by an OPEN lock, and ll_clear_inode() then has to issue&lt;br/&gt;
-MDS_CLOSE. That close is parked by ptlrpc_import_delay_req() while holding&lt;br/&gt;
-the close slot, and the import cannot reach FULL until the same thread&lt;br/&gt;
-returns and drops imp_replay_inflight.&lt;/p&gt;
-
-&lt;p&gt;The cycle is permanent, and that is provable from source: a non-FULL import&lt;br/&gt;
-is not pinged (pinger.c), cannot be set DISCON (ptlrpc_set_import_discon()&lt;br/&gt;
-requires FULL), cannot be advanced by the state machine (imp_replay_inflight&lt;br/&gt;
-never reaches 0), and ptlrpc_abort_inflight() skips requests of the current&lt;br/&gt;
-generation. No timeout, eviction or reconnect breaks it, which is consistent&lt;br/&gt;
-with the duration observed and with the reboot-only resolution.&lt;/p&gt;
-
-&lt;p&gt;Note the page-cache theory in the original analysis does not hold: there is&lt;br/&gt;
-no truncate_inode_pages or page-wait frame anywhere in the full stack.&lt;/p&gt;
-
-&lt;p&gt;Fix: set rq_allow_replay on the close so it is not deferred during its own&lt;br/&gt;
-import's recovery. The target already processes MDS_CLOSE while recovering -&lt;br/&gt;
-tgt_filter_recovery_request() lists it, and target_queue_recovery_request()&lt;br/&gt;
-processes rather than queues a request with no transno, which a fresh close&lt;br/&gt;
-has. Direct in-tree precedent: ldlm_cli_cancel_req() does exactly this for a&lt;br/&gt;
-cross-MDT LDLM_CANCEL, for the same deadlock class, but is gated on&lt;br/&gt;
-OBD_CONNECT_MDS_MDS so it never covers a close issued through llite.&lt;/p&gt;
-
-&lt;p&gt;Measured with a matched A/B, same harness, this one line as the only&lt;br/&gt;
-variable:&lt;/p&gt;
-
-&lt;p&gt;                                   unpatched      patched&lt;br/&gt;
-  o35 "req waiting for recovery"       1             0&lt;br/&gt;
-  o35 "allow during recovery"          0            26&lt;br/&gt;
-  ldlm_bl parked (state S)           727 samples    0 of 730&lt;br/&gt;
-  imp_replay_inflight              stuck at 10    drained to 0&lt;br/&gt;
-  recovery outcome                  COMPLETE      COMPLETE&lt;/p&gt;
-
-&lt;p&gt;Also built and smoke-tested on 2.15.8 (kernel 5.10) against a live 3-MDT DNE&lt;br/&gt;
-filesystem: all MDCs and OSCs reach FULL, with normal I/O timings.&lt;br/&gt;
-recovery-small tests 1, 4, 5, 6, 8, 9 and the new 171 all pass on the patched&lt;br/&gt;
-build.&lt;/p&gt;
-
-&lt;p&gt;On the two options discussed earlier: option A is this fix. Option C appears&lt;br/&gt;
-to be a no-op - mdc_cancel_weight() already returns 0 for any lock holding&lt;br/&gt;
-MDS_INODELOCK_OPEN, and the replay pass is exactly the no-wait policy that&lt;br/&gt;
-consults it; separately, the observed close came from a LOOKUP/PERM cancel,&lt;br/&gt;
-so protecting OPEN-bit locks would not have prevented it. Worth noting that&lt;br/&gt;
-ldlm_cancel_no_wait_policy()'s own comment promises not to pick locks that&lt;br/&gt;
-would need an RPC "to close a file" - that contract is already violated&lt;br/&gt;
-today, and mdc_cancel_weight() cannot honour it.&lt;/p&gt;
-
-&lt;p&gt;The open-locking hypothesis is correct and load-bearing: ll_md_close() skips&lt;br/&gt;
-the real close precisely when md_lock_match() finds a cached OPEN lock, which&lt;br/&gt;
-is what leaves the handle for eviction to close. Without opencache the path&lt;br/&gt;
-is not reachable from an AST at all.&lt;/p&gt;
-
-&lt;p&gt;Why there is no reproducer. A test that fails without the fix would have to&lt;br/&gt;
-observe that the close was parked on imp_delayed_list, and that is not&lt;br/&gt;
-observable through any stable interface - mdc.*.import exposes rpcs: &lt;/p&gt;
-{
-inflight, unregistering, timeouts, avg_waittime }
-&lt;p&gt; and no delayed-request&lt;br/&gt;
-counter. The only remaining signal is the CDEBUG text from&lt;br/&gt;
-ptlrpc_import_delay_req(), and those two strings are the two branches of the&lt;br/&gt;
-very "if" that rq_allow_replay controls, so a test grepping them asserts only&lt;br/&gt;
-that the flag just set is set. It restates the implementation, cannot catch a&lt;br/&gt;
-bug in it, and stops asserting anything the moment the message is reworded.&lt;br/&gt;
-The patch therefore carries a regression guard only: recovery-small test_171&lt;br/&gt;
-passes with and without the fix, and checks recovery COMPLETE, zero&lt;br/&gt;
-evictions, and every seeded file still at its original size with a matching&lt;br/&gt;
-checksum. The size matters because mdc_close() carries an mdt_rec_setattr, so&lt;br/&gt;
-a lost close shows up as a short file.&lt;/p&gt;
-
-&lt;p&gt;What is not established. The original field condition is not reproduced.&lt;br/&gt;
-Every lab variant either self-heals once the target returns or requires the&lt;br/&gt;
-target never to return, and the defining feature - persisting for over two&lt;br/&gt;
-hours after the peer was healthy again - was not reproduced. The import state&lt;br/&gt;
-was never captured in the field, so identifying it as REPLAY_LOCKS is&lt;br/&gt;
-inference from the timeline. On a single-client, single-node configuration&lt;br/&gt;
-there is no replay window to drive a close into at all: the import reports&lt;br/&gt;
-"FULL state after 0 sec" and not one RPC of any opcode is delayed. This fix&lt;br/&gt;
-also removes only the demonstrated trigger, not the whole class - the untimed&lt;br/&gt;
-wait in obd_get_mod_rpc_slot() and the inline Data-on-MDT flush in&lt;br/&gt;
-ll_lock_cancel_bits() are untouched and remain separate blocking points.&lt;/p&gt;</comment>
-                            <comment id="505612" author="JIRAUSER19474" created="Tue, 10 Nov 2026 01:00:05 +0000">&lt;p&gt;Update: root cause of the reported stack, and a fix that has been tested against it.&lt;/p&gt;
-
-&lt;p&gt;The hung ldlm_bl threads in the report are doing ordinary LRU cancellation.&lt;br/&gt;
-The close comes from evicting the PARENT directory of a pruned dentry:&lt;br/&gt;
-d_prune_aliases() drops the dentry's reference on its parent, and if that was&lt;br/&gt;
-the parent's last reference the parent is evicted and ll_clear_inode() closes&lt;br/&gt;
-its cached open handle synchronously. If that handle's MDT is down, the&lt;br/&gt;
-ldlm_bl thread waits for as long as the MDT is away. The pool is shared by&lt;br/&gt;
-every namespace on the node, so cancellation for healthy MDTs stops too. With&lt;br/&gt;
-DNE the lock and the open handle can be on different MDTs.&lt;/p&gt;
-
-&lt;p&gt;Reproduced on mainline, matching the reported stack frame for frame. One lab&lt;br/&gt;
-assist: the parent must be evicted on its last iput, forced here with&lt;br/&gt;
-llite.*.inode_cache=0.&lt;/p&gt;
-
-&lt;p&gt;The earlier theory that the replay thread issues the close is wrong for these&lt;br/&gt;
-trees: the pre-replay cancel uses the no-wait policy and mdc_cancel_weight()&lt;br/&gt;
-refuses OPEN locks.&lt;/p&gt;
-
-&lt;p&gt;Fix posted as &lt;a href="https://review.whamcloud.com/67599" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/67599&lt;/a&gt; patchset 17 (llite only):&lt;br/&gt;
-closes and eviction iputs from the cancel path run in a per-sb workqueue; the&lt;br/&gt;
-cancelling thread keeps the old ordering while the MDT is reachable and stops&lt;br/&gt;
-waiting once it is not. Two new recovery-small tests, test_172 and test_173,&lt;br/&gt;
-fail without the fix and pass with it. Full recovery-small passes except&lt;br/&gt;
-test_156 (tot_granted after OST eviction), which fails the same way unpatched&lt;br/&gt;
-on this setup.&lt;/p&gt;</comment>
                     </comments>
                     <attachments>
                     </attachments>
