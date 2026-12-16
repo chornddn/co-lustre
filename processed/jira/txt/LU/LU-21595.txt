@@ -1,0 +1,141 @@
+Key:        LU-21595
+Summary:    quota: lfs quota -a from a client in an offset nodemap returns partial results
+Link:       https://jira.whamcloud.com/browse/LU-21595
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Matt Rásó-Barnett
+Created:    Tue, 15 Dec 2026 11:35:21 +0000
+Updated:    Wed, 16 Dec 2026 18:11:49 +0000
+Links:      Related: is related to  LU-19328; Related: is related to  LU-18303; Related: is related to LU-19030
+
+--- Description ---
+lfs quota -a from a client whose nodemap has an ID offset returns only part of the listing, with no error:
+
+	at most 127 block limits and 127 inode limits, the first of each in the quota master's index order;
+
+	usage from MDT0000 and OST0000 only. An ID whose files are on any other MDT or OST shows no usage from them;
+
+	on a nodemap without admin, no user or group below the squash ID.
+
+Reproducer
+
+As root, on one node that is the servers and a client of a test filesystem with two OSTs, as llmount.sh makes. User N of the nodemap below is user 100000 + N on disk.
+
+# with nodemaps off: 200 users with a block limit, and user 7 with
+# 1 MiB on OST0001
+for i in $(seq 1 200); do
+	lfs setquota -u $((100000 + i)) -B $((10000 + i)) /mnt/lustre
+done
+mkdir /mnt/lustre/d
+lfs setstripe -c 1 -i 1 /mnt/lustre/d/f
+chown 100007 /mnt/lustre/d/f
+dd if=/dev/zero of=/mnt/lustre/d/f bs=1M count=1 conv=fsync
+
+# put this client in an offset nodemap
+lctl nodemap_add t
+lctl nodemap_add_range --name t --range $(lctl list_nids | head -n 1)
+lctl nodemap_add_offset --name t --offset 100000 --limit 100000
+lctl nodemap_modify --name t --property admin --value 1
+lctl nodemap_modify --name t --property trusted --value 1
+lctl nodemap_activate 1
+sleep 10
+
+# 1. how many of the 200 users are listed
+lfs quota -a -u -n --bhardlimit /mnt/lustre |
+	awk '$1 ~ /^[0-9]+$/ && $1 >= 1 && $1  | wc -l
+# 2. user 7's usage, directly and from the listing
+lfs quota -u 7 /mnt/lustre
+lfs quota -a -u -n --busage /mnt/lustre | awk '$1 == 7'
+
+# 3. the same listing with root squashed
+lctl nodemap_modify --name t --property admin --value 0
+sleep 10
+lfs quota -a -u -n --bhardlimit /mnt/lustre |
+	awk '$1 ~ /^[0-9]+$/ && $1 >= 1 && $1  | wc -l
+
+On master d3c4863212, on a node with one MDT and two OSTs:
+
+Step
+Result
+Expected
+
+1. Users listed
+127
+200
+
+2. User 7, lfs quota -u 7
+1024 KiB
+1024 KiB
+
+2. User 7, lfs quota -a
+0 KiB
+1024 KiB
+
+3. Users listed, admin off
+0
+200
+
+Also checked on a lab with two servers, two MDTs, six OSTs and separate clients, from a tenant with an offset and idmaps, made untrusted, with 200 idmapped users, 20 groups and 20 projects. On 2.17.63 none of them is listed. With the fix all are, and the usage of a file on OST0003 matches lfs quota -u, -g and -p for its owner.
+
+Cause
+
+LU-19030 (ed5c93a97c) made the listing respect the nodemap. lquota_iter_change_qid() maps the request's range, qc_iter_qid_start and qc_iter_qid_end, from client IDs to filesystem IDs, and writes the result into the request. mdt_quotactl() and ofd_quotactl() copy the request into the reply with QCTL_COPY_NO_PNAME(), so the reply carries the mapped range.
+
+The client copies each reply over its request (mdc_quotactl(), osc_quotactl()), and obd_quota_iter() sends that request again. It does so on the next call to the same target and, from lmv_quotactl() and lov_quotactl(), to each next MDT and OST. The server maps the range a second time. With an offset at least as large as the limit, as here, both ends are then past the limit, and both squash to the squash ID plus the offset. lfs sends a range of 0 to 0 (no range). The first call maps it to 100000 to 199999, and every call after it maps that to 165534 to 165534, with the default squash ID.
+
+Two more cases go wrong on the first call:
+
+	nodemap_map_id() maps client ID 0 as root. Without admin, the range's start maps to the squash ID, so user and group listings lose every ID below it.
+
+	On a nodemap with idmaps and without trusted, the end of the range maps to the squash ID, so idmapped IDs above it are dropped.
+
+sanity-quota test_94, added by LU-19030, uses 5 IDs and checks only limits. These fit in the quota master's first reply, so it checks no second call and no target's usage.
+
+Fix
+
+Gerrit change to follow. The server stops mapping the range:
+
+	lquota_obj_iter() already maps each entry to its client ID and back, to drop the IDs the nodemap squashes. The range is now checked against that client ID.
+
+	lquota_iter_change_qid() goes, so the reply carries the client's range unchanged.
+
+	Entries outside the nodemap's offset window are skipped first, by a comparison on the filesystem ID. This also keeps out a squash ID at or past the limit, the one ID outside the window that maps back to itself.
+
+	obd_quota_iter() restores the client's range after each call, so a server without the fix maps it only once per call.
+
+As a side effect, without a nodemap, lfs quota -a -s N with no -e now lists from N, as lfs-quota(1) says, where it listed everything before.
+
+test_94 is extended to 150 IDs, with files on every MDT and OST, and checks every ID's limit and usage from inside the nodemap. It also checks a nodemap without admin, an idmap, a range, and a squash ID past the limit. It runs with quota enforcement off.
+
+Related tickets
+
+	LU-19030: introduced the double mapping; the fix carries Fixes: ed5c93a97c16.
+
+	LU-18303: not fixed here.
+	
+		With OST quota enforcement left on by an earlier subtest (test_1k), the extended test_94's files held grants across cleanup_lqes' MDT restart.
+
+		The suite's final OST unmount then hung twice in lquota_site_free() on "Inuse quota entry" messages, as in LU-18303.
+
+		test_94 now runs with enforcement off.
+
+	
+	
+
+	LU-19328: not fixed here. test_94 keeps the cleanup_lqes that ticket reports failing after the MDT restart.
+
+--- Comment (gerrit, Tue, 15 Dec 2026 12:32:59 +0000) ---
+"Matt Raso-Barnett " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72864
+
+Subject: LU-21595 quota: keep quota iteration range in client IDs
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 77fcf4657059c45afd5ab9c56387fc365cb41dcb

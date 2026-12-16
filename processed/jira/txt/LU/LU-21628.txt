@@ -1,0 +1,124 @@
+Key:        LU-21628
+Summary:    lnet: messages that an LND parks during a connect hold NI tx credits and starve sends to live peers
+Link:       https://jira.whamcloud.com/browse/LU-21628
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Chris Horn
+Created:    Wed, 16 Dec 2026 05:50:50 +0000
+Updated:    Wed, 16 Dec 2026 05:51:37 +0000
+Links:      Related: is related to  LU-16530; Related: is related to  LU-21630; Related: is related to  LU-21631; Related: is related to  LU-14499; Related: is related to  LU-21058; Related: is related to  LU-21577
+
+--- Description ---
+Problem
+
+lnet_post_send_locked() takes a peer tx credit and then an NI tx credit before the LND gets the message (lnet/lnet/lib-move.c:715-733, lib-move.c:736-751). Only msg_urgent skips both. When the LND has no connection to the peer, it parks the message while it connects. The LNDs socklnd, o2iblnd, kfilnd, efalnd and gnilnd all park this way. The message keeps both credits until an LND timer ends the hold, because LNet has no path to take a message back from an LND. Other sends on the NI wait on tq_delayed in first-in, first-out (FIFO) order. So a send to a live peer waits behind messages to dead peers.
+
+The trigger is a message count. Each dead peer NI holds at most peer_credits (P) NI credits. The defaults are C = 256 and P = 8 (lnet/lnet/api-ni.c:2484-2498). With them, one CPT queue fails after 32 dead peer NIs with one CPT. It fails after 16 with two CPTs (arithmetic only).
+
+Evidence
+
+Field. About 500 clients stayed up while about 870 server NIDs were down. One client NI with 256 credits went to -980 tx credits, with 1236 messages allocated. It stayed starved for about 270 s. With credits=8192, the lowest value stayed above 7112.
+
+VM test on master, no code change. LNet only, one CPT. Client NI credits=16, peer_credits=8. The load is 4 dead NIDs x 8 background lnetctl ping, then a timed ping to the live server:
+
+Run
+Live ping 1 ms
+Min tx
+Hold ms
+
+tcp, no dead peers
+5
+15
+n/a
+
+tcp, silent peers
+104,079
+-17
+118,027
+
+o2ib, no dead peers
+13
+15
+n/a
+
+o2ib, silent peers
+22,810
+-17
+44,843
+
+o2ib, silent peers, live ping with --urgent
+7
+-16
+44,848
+
+	Min tx agrees with the arithmetic: 16 - 32 dead pings - 1 live ping = -17.
+
+	20 dead peers with 1 ping each also starved the NI. So the trigger is a message count, not a peer count.
+
+	The queue drains in waves of one LND hold. In the tcp run, live ping 1 got credit 17 after two 50 s waves.
+
+-     nid: 10.99.0.13@o2ib
+      available_tx_credits: 1
+      min_tx_credits: 0
+      tx_q_num_of_buf: 504
+
+Full data in the first comment.
+
+Reproducer
+
+Two nodes on one L2 network. The server drops connects to a test subnet at ingress. A drop on the client is not silent.
+
+# both nodes
+echo 'options libcfs cpu_npartitions=1' > /etc/modprobe.d/zz-credit.conf
+modprobe lnet; lnetctl lnet configure
+lnetctl net add --net $LND --if eth0 --peer-credits 8 --credits 16
+lnetctl set discovery 0
+# server: aliases 10.99.0.11-14 on eth0, then
+tc qdisc add dev eth0 clsact
+tc filter add dev eth0 ingress protocol ip flower dst_ip 10.99.0.0/24 ip_proto tcp dst_port 988 action drop
+#   (o2ib RoCEv2: ip_proto udp dst_port 4791)
+# client
+lnetctl ping --timeout 30 $SRV
+for ip in 10.99.0.11 10.99.0.12 10.99.0.13 10.99.0.14; do
+	for j in $(seq 8); do lnetctl ping --timeout 170 $ip@$LND >/dev/null 2>&1 & done
+done
+sleep 1; time lnetctl ping --timeout 170 $SRV
+
+Expected result on master: NI tx reaches 17, and the live ping takes one LND hold period or more. With -urgent, it ends in a few ms.
+
+Proposed approach (untested)
+
+Rule: an NI tx credit pays only for a message that the LND can put on a connection that carries it now.
+
+	A new LND-neutral helper, lnet_msg_unpin_tx_credit(msg), returns the NI credit of a parked message. The message keeps its peer credit, so each dead peer NI still holds at most P messages.
+
+	The helper moves waiters to a per-NI ready list for an LNet worker. It does not send inline, because the caller can be writeback context with PF_MEMALLOC.
+
+	A per-NI cap of 32 x credits limits unpinned messages (LU-16530). Router forwards keep their charge.
+
+	Each LND calls the helper once at its park site, with no LND lock held. The conn must match the tx, not only the peer.
+
+	Main risk: a conn can come up between the lookup and the park, which gives one overcommit for each race. A CONFIG_PROVE_LOCKING run is a gate.
+
+Open questions
+
+	Without the NI charge, all dead peers can get a connect at once. Must the socklnd non-blocking connect change (LU-21630) land first?
+
+	o2iblnd has no reconnect backoff. Should kiblnd_launch_tx() keep a short negative cache of failed peers?
+
+	Is 32 x credits the right cap for each NI?
+
+Related tickets
+
+	Related to LU-21058 (master 03e732733f, Gerrit 70136). Urgent sends take no peer or NI credit. They cover connect RPCs only.
+
+	Related to LU-21577 (Gerrit 72648). socklnd NI tx credits grow with the peer count. That change makes the pool larger. It does not stop dead peers from holding credits.
+
+	Related to LU-16530 (memory risk of sends with no credit). It is the reason for the cap and the router exclusion above.
+
+	Related to LU-14499 (an LND discard hook was reverted). The approach below adds no LND op.
+
+	Related to LU-21631 (lnet: a send to a dead peer that ends in NETWORK_TIMEOUT lowers the health of the local NI).

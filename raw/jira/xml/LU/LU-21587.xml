@@ -1,0 +1,135 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21587] mdc: reopen committed files from a compact open record</title>
+                <link>https://jira.whamcloud.com/browse/LU-21587</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;For every open file, the client keeps the original MDS_OPEN request on the import replay list until the file is closed, even long after the open has committed on the MDT. That request is replayed as-is if the MDT restarts.&lt;/p&gt;
+
+&lt;p&gt;This costs about 1.86KB of client memory per open file: the 832-byte &lt;tt&gt;struct ptlrpc_request&lt;/tt&gt; plus a 1024-byte request buffer (the 648-760 byte message rounded up by &lt;tt&gt;null_alloc_reqbuf()&lt;/tt&gt;). The reply buffer is already freed early (&lt;a href="https://jira.whamcloud.com/browse/LU-9514" title="sanity test 51f times out due to out of memory" class="issue-link" data-issue-key="LU-9514"&gt;&lt;del&gt;LU-9514&lt;/del&gt;&lt;/a&gt;). That is the largest single item in the ~9.7KB the client uses per open file. With 100000 files open (sanity test_51f since &lt;a href="https://jira.whamcloud.com/browse/LU-20869" title="reduce run time of long-running tests" class="issue-link" data-issue-key="LU-20869"&gt;LU-20869&lt;/a&gt;), the saved opens alone are about 186MB, and 3GB test VMs ran out of memory during 2.18 smoke testing.&lt;/p&gt;
+
+&lt;p&gt;Keeping exact copies of old RPCs for hours, days or weeks also means the RPC format at replay time is the one from when the file was opened. That complicates upgrades, and it keeps committed opens on the replay list, where they slow down &lt;tt&gt;ptlrpc_free_committed()&lt;/tt&gt; (&lt;a href="https://jira.whamcloud.com/browse/LU-16741" title="defer &amp;amp; parallelize parts of ptlrpc_free_committed" class="issue-link" data-issue-key="LU-16741"&gt;LU-16741&lt;/a&gt;).&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Proposal"&gt;&lt;/a&gt;Proposal&lt;/h3&gt;
+
+&lt;p&gt;Once an open has committed, drop the saved request and keep only a compact record of the open in the file handle: FID, open flags, open handle cookie, lease and layout version, about 100 bytes. During recovery, generate a new open-by-FID RPC from that record, in the current RPC format, instead of replaying the saved one. Uncommitted opens still replay the saved request as today.&lt;/p&gt;
+
+&lt;p&gt;This was part of the "Simplified Interoperability" design (&lt;a href="https://wiki.lustre.org/Simplified_Interoperability#MDS_OPEN_request_replay" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://wiki.lustre.org/Simplified_Interoperability#MDS_OPEN_request_replay&lt;/a&gt;) described in &lt;a href="https://jira.whamcloud.com/browse/LU-5703" title="Quiesce client mountpoints from the server" class="issue-link" data-issue-key="LU-5703"&gt;LU-5703&lt;/a&gt;. The same handle-based reopen is needed by:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-5703" title="Quiesce client mountpoints from the server" class="issue-link" data-issue-key="LU-5703"&gt;LU-5703&lt;/a&gt; (quiesce client mountpoints): clients detach from their open files before a server restart and reopen them afterwards.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-3290" title="disallow ptlrpc RPCs with old client XIDs" class="issue-link" data-issue-key="LU-3290"&gt;LU-3290&lt;/a&gt; (disallow RPCs with old client XIDs) and &lt;a href="https://jira.whamcloud.com/browse/LU-15250" title="RPC Replay Signature" class="issue-link" data-issue-key="LU-15250"&gt;LU-15250&lt;/a&gt; (RPC replay signature): no years-old RPC is ever resent.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-20993" title="Stranded Replay Request Causing Server Recreate Stale MDT Object after MDS Reboot" class="issue-link" data-issue-key="LU-20993"&gt;LU-20993&lt;/a&gt;: a failed open replay, or one without &lt;tt&gt;md_open_data&lt;/tt&gt;, can be dropped instead of being replayed again at every MDT restart.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="TransnoandXIDofthereconstructedopen"&gt;&lt;/a&gt;Transno and XID of the reconstructed open&lt;/h3&gt;
+
+&lt;p&gt;&lt;b&gt;Transno:&lt;/b&gt; keep the original open transno in the compact record (8 bytes) and send it in the reconstructed request with &lt;tt&gt;MSG_REPLAY&lt;/tt&gt;.&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;Server: a committed open has a transno at or below the MDT's &lt;tt&gt;obd_last_committed&lt;/tt&gt;, and &lt;tt&gt;obd_next_recovery_transno&lt;/tt&gt; starts at &lt;tt&gt;obd_last_committed + 1&lt;/tt&gt;. So &lt;tt&gt;target_queue_recovery_request()&lt;/tt&gt; handles it immediately and never puts it in the transno-ordered &lt;tt&gt;obd_req_replay_queue&lt;/tt&gt;. Committed opens are not ordered against each other on the server today.&lt;/li&gt;
+	&lt;li&gt;Client: the only ordering needed is the existing one in &lt;tt&gt;ptlrpc_replay_next()&lt;/tt&gt;. All of &lt;tt&gt;imp_committed_list&lt;/tt&gt; is sent before the uncommitted &lt;tt&gt;imp_replay_list&lt;/tt&gt;, so every committed open is reopened before any uncommitted unlink, close or lock replay. Keeping the original transno leaves the &lt;tt&gt;rq_transno&lt;/tt&gt; order of that list, the &lt;tt&gt;imp_last_replay_transno&lt;/tt&gt; cursor and &lt;tt&gt;IMPF_RESEND_REPLAY&lt;/tt&gt; handling unchanged, as well as the pipelined committed-open replay proposed in &lt;a href="https://jira.whamcloud.com/browse/LU-21144" title="Fast unplanned MDT recovery at scale" class="issue-link" data-issue-key="LU-21144"&gt;LU-21144&lt;/a&gt;.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;tgt_last_rcvd_update()&lt;/tt&gt; takes the transno from the request and only raises &lt;tt&gt;lut_last_transno&lt;/tt&gt; if it is higher, and &lt;tt&gt;mdt_empty_transno()&lt;/tt&gt; writes the reply data under it, so the reopen changes no transno state on the server.&lt;/li&gt;
+	&lt;li&gt;Do not send transno 0: the request would then get &lt;tt&gt;++lut_last_transno&lt;/tt&gt; during recovery, which can collide with an uncommitted transno that another client has yet to replay.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;&lt;b&gt;XID:&lt;/b&gt; assign a new XID with &lt;tt&gt;ptlrpc_next_xid()&lt;/tt&gt; when the request is built, so no old XID is ever sent (&lt;a href="https://jira.whamcloud.com/browse/LU-3290" title="disallow ptlrpc RPCs with old client XIDs" class="issue-link" data-issue-key="LU-3290"&gt;LU-3290&lt;/a&gt;).&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;The new XID is above the export's &lt;tt&gt;exp_last_xid&lt;/tt&gt;, so &lt;tt&gt;process_req_last_xid()&lt;/tt&gt; accepts it without the &lt;tt&gt;MSG_REPLAY&lt;/tt&gt; exemption.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;req_can_reconstruct()&lt;/tt&gt; finds no saved reply for it, so it is handled as a new replay.&lt;/li&gt;
+	&lt;li&gt;If it is resent after a reconnect, it keeps that new XID like any other request. A reopen is idempotent anyway: the MDT finds the existing open by its open handle cookie.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;&lt;b&gt;MDT side:&lt;/b&gt; the replay path already tries &lt;tt&gt;mdt_open_by_fid()&lt;/tt&gt; first, so a reconstructed open-by-FID with &lt;tt&gt;MSG_REPLAY&lt;/tt&gt;, the original transno, the old open handle cookie and the original open flags needs no new server code.&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;Drop &lt;tt&gt;MDS_OPEN_CREAT&lt;/tt&gt; from the reconstructed request. A committed create never needs to be redone, and leaving it out avoids recreating unlinked files (&lt;a href="https://jira.whamcloud.com/browse/LU-20993" title="Stranded Replay Request Causing Server Recreate Stale MDT Object after MDS Reboot" class="issue-link" data-issue-key="LU-20993"&gt;LU-20993&lt;/a&gt;).&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;-ENOENT&lt;/tt&gt; then fails the reopen of that one file. The client drops it instead of retrying it, losing that one open as an eviction would, rather than aborting replay for the whole client.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;Possible interim steps:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;Trim the saved request buffer to the real message size once the request is sent, saving 264-376 bytes per open file.&lt;/li&gt;
+	&lt;li&gt;Under memory pressure, ask the MDT to commit opens sooner (like &lt;tt&gt;OBD_BRW_SOFT_SYNC&lt;/tt&gt; for writes), so &lt;tt&gt;mdc_commit_open()&lt;/tt&gt; can free the saved requests.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101493">LU-21587</key>
+            <summary>mdc: reopen committed files from a compact open record</summary>
+                <type id="4" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11310&amp;avatarType=issuetype">Improvement</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="adilger">Andreas Dilger</reporter>
+                        <labels>
+                    </labels>
+                <created>Tue, 15 Dec 2026 00:58:18 +0000</created>
+                <updated>Tue, 15 Dec 2026 06:45:24 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="99987">LU-20993</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="18739">LU-3290</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="46127">LU-9514</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="26823">LU-5703</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="101358">LU-21520</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="67241">LU-15250</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="75587">LU-16741</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="99626">LU-20869</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i075rb:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

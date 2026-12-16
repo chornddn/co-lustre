@@ -1,0 +1,169 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21629] ldlm: recovery evicts known clients at soft expiry while they still connect</title>
+                <link>https://jira.whamcloud.com/browse/LU-21629</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Problem"&gt;&lt;/a&gt;Problem&lt;/h3&gt;
+
+&lt;p&gt;At soft expiry in the connect phase, a recovering target evicts every export that has not joined recovery. The target does not check if the client of that export is still connecting. The target thus evicts a known client that is alive but late. The target also evicts a client whose connect RPC waits in &lt;tt&gt;target_handle_connect()&lt;/tt&gt;. That handler sets &lt;tt&gt;exp_in_recovery&lt;/tt&gt; only after &lt;tt&gt;ptlrpc_connection_get()&lt;/tt&gt;, which can wait on LNet discovery (&lt;tt&gt;lustre/ldlm/ldlm_lib.c:1872&lt;/tt&gt;, &lt;tt&gt;:1964&lt;/tt&gt;, &lt;tt&gt;:2746-2751&lt;/tt&gt;). Late arrivals are normal after a large restart. Imperative recovery (IR) with the default &lt;tt&gt;ir_factor&lt;/tt&gt; of 5 also cuts the soft window to half of the soft limit.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Evidence"&gt;&lt;/a&gt;Evidence&lt;/h3&gt;
+
+&lt;p&gt;Field data: about 509 tcp clients, 109 OSS nodes with 8 NIDs each, 22 MDS nodes. All servers restarted together. IR shrank the window from 300 s to 150 s. An "arrival" is the first "connection from" line of a client UUID.&lt;/p&gt;
+
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;Case&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;Evicted&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;Fact&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;Run 1, first MDT&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;180, at 149.6 s&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;Newest known arrival 0.36 s before expiry. All 180 arrived by 199.9 s.&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;Run 1, second MDT&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;385&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;Newest known arrival 0.18 s before expiry. Last evicted client arrived at 208.3 s.&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;Run 2, two MDTs with DNE&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;421 and 434&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;118 and 104 had a connect RPC in the target before the eviction.&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;&lt;tt&gt;ir_factor=10&lt;/tt&gt; (300 s window)&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;0 in 3 of 4 restarts&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;The fourth restart evicted 365 of 537 clients. No logs.&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;p&gt;In run 1, 13 more MDTs evicted 126 to 385 clients each. These MDTs have no debug log, and nobody has checked them in detail.&lt;/p&gt;
+
+&lt;p&gt;In run 2, up to 107 of 109 MDT service threads waited in &lt;tt&gt;target_handle_connect()&lt;/tt&gt; -&amp;gt; &lt;tt&gt;ptlrpc_connection_get()&lt;/tt&gt; -&amp;gt; &lt;tt&gt;LNetPrimaryNID()&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;Full data in the first comment.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Reproducer"&gt;&lt;/a&gt;Reproducer&lt;/h3&gt;
+
+&lt;p&gt;Not yet written. Proposed steps on test VMs: one MGS and MDS, one OSS, 5 tcp clients, &lt;tt&gt;TIMEOUT=20&lt;/tt&gt; (soft 60 s, hard 180 s).&lt;/p&gt;
+
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-java"&gt;replay_barrier mds1; &amp;lt;create files from all clients&amp;gt;; fail mds1
+# on the MDS, one rule &lt;span class="code-keyword"&gt;for&lt;/span&gt; each client:
+lctl net_drop_add -s &amp;lt;client NID&amp;gt; -d &amp;lt;MDS NID&amp;gt; -r 1
+# remove at 0, 25, 50 and 70 s after recovery start:
+lctl net_drop_del ...
+# read mdt.*.recovery_status, console, MDS debug log
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;Expected on the stock build, from the code: the target evicts the 70 s client at about 60 s. A client that never arrives must show the same eviction time on the stock and the patched build.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Proposedapproach%28untested%29"&gt;&lt;/a&gt;Proposed approach (untested)&lt;/h3&gt;
+
+&lt;p&gt;Not built. Nobody has run any part of this approach. A server-only gate of about 63 code lines:&lt;/p&gt;
+&lt;ul class="alternate" type="square"&gt;
+	&lt;li&gt;&lt;tt&gt;target_handle_connect()&lt;/tt&gt; stamps &lt;tt&gt;obd_recovery_last_arrival&lt;/tt&gt; for each connect from a known client. A known client has a &lt;tt&gt;last_rcvd&lt;/tt&gt; export that has not joined recovery or failed. MDT-to-MDT and lightweight connects do not stamp. A retry that gets &lt;tt&gt;-EALREADY&lt;/tt&gt; also stamps.&lt;/li&gt;
+	&lt;li&gt;At soft expiry in the connect phase, the gate checks the last arrival. If it is less than G ago, the target arms the timer at &lt;tt&gt;min(last + G, cap)&lt;/tt&gt; and does not evict. Otherwise it evicts as today.&lt;/li&gt;
+	&lt;li&gt;G is &lt;tt&gt;RECONNECT_DELAY_MAX&lt;/tt&gt; (60 s at default). The cap is start + 2/3 of the hard limit (600 s at default).&lt;/li&gt;
+	&lt;li&gt;The gate never evicts earlier than today. No wire, on-disk or tunable change.&lt;/li&gt;
+	&lt;li&gt;Projected, not run: a replay of run 1 arrival times gives 0 evictions, against 180 and 385.&lt;/li&gt;
+	&lt;li&gt;Main risk: run 2 needs connects to reach the stamp. That needs &lt;tt&gt;target_handle_connect()&lt;/tt&gt; to stop its wait on discovery. &lt;a href="https://jira.whamcloud.com/browse/LU-21599" title="lnet: LNetPrimaryNID() blocks on outstanding discovery Push ACK" class="issue-link" data-issue-key="LU-21599"&gt;LU-21599&lt;/a&gt; shortens part of the wait. Also, a dead client can hold recovery up to the cap while other known clients arrive.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Openquestions"&gt;&lt;/a&gt;Open questions&lt;/h3&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;Did the fourth &lt;tt&gt;ir_factor=10&lt;/tt&gt; restart have a gap longer than G between known arrivals?&lt;/li&gt;
+	&lt;li&gt;Is 2/3 of the hard limit the right cap? Replay after an eviction took 52 to 73 s in the field logs.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-20135" title=" Client reconnection extending recovery causes unnecessary delays and can lead to extra evictions" class="issue-link" data-issue-key="LU-20135"&gt;LU-20135&lt;/a&gt; asks for shorter waits for clients that are really gone. Does a gate that holds only on evidence fit that direction?&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;h3&gt;&lt;a name="Relatedtickets"&gt;&lt;/a&gt;Related tickets&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-20135" title=" Client reconnection extending recovery causes unnecessary delays and can lead to extra evictions" class="issue-link" data-issue-key="LU-20135"&gt;LU-20135&lt;/a&gt; (client reconnects extend recovery and cause extra evictions). Coordinate the direction with this ticket.&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-21599" title="lnet: LNetPrimaryNID() blocks on outstanding discovery Push ACK" class="issue-link" data-issue-key="LU-21599"&gt;LU-21599&lt;/a&gt; (Gerrit 72878, LNetPrimaryNID does not wait for the discovery push).&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-21058" title="Client reconnect stuck behind peer tx credits during server recovery" class="issue-link" data-issue-key="LU-21058"&gt;&lt;del&gt;LU-21058&lt;/del&gt;&lt;/a&gt; (Gerrit 70136, connect RPCs take no tx credits).&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101537">LU-21629</key>
+            <summary>ldlm: recovery evicts known clients at soft expiry while they still connect</summary>
+                <type id="4" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11310&amp;avatarType=issuetype">Improvement</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="hornc">Chris Horn</reporter>
+                        <labels>
+                    </labels>
+                <created>Wed, 16 Dec 2026 05:50:55 +0000</created>
+                <updated>Wed, 16 Dec 2026 05:52:10 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                <issuelinks>
+                            <issuelinktype id="10120">
+                    <name>Blocker</name>
+                                            <outwardlinks description="is blocking">
+                                        <issuelink>
+            <issuekey id="101540">LU-21632</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="101506">LU-21599</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="97098">LU-20135</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="100211">LU-21058</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i07613:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

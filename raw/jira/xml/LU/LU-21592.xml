@@ -1,0 +1,144 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21592] quota: NULL dereference in qmt_trans_start_with_slv() error path</title>
+                <link>https://jira.whamcloud.com/browse/LU-21592</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Problem"&gt;&lt;/a&gt;Problem&lt;/h3&gt;
+
+&lt;p&gt;When the quota master cannot start the transaction that updates the global&lt;br/&gt;
+quota index, qmt_trans_start_with_slv() logs the slave index FID and&lt;br/&gt;
+dereferences a NULL pointer.  The MDS oopses, and with kernel.panic_on_oops&lt;br/&gt;
+set the node panics, taking down every target on it, including MDT0000 which&lt;br/&gt;
+holds the quota master.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Crash"&gt;&lt;/a&gt;Crash&lt;/h3&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;BUG: kernel NULL pointer dereference, address: 0000000000000000
+Oops: 0000 [#1] SMP NOPTI
+RIP: 0010:qmt_trans_start_with_slv+0x4ca/0x930 [lquota]
+Call Trace:
+ qmt_trans_start_with_slv
+ qmt_set_with_lqe+0x94/0xe70 [lquota]
+ qmt_lqe_set_default+0x1d7/0x240 [lquota]
+ qmt_lqe_read+0x2b6/0x3a0 [lquota]
+ lqe_read+0x8d/0x200 [lquota]
+ lqe_locate_find+0x248/0x690 [lquota]
+ qmt_pool_lqe_lookup_lqa+0xb8/0x2a0 [lquota]
+ qmt_get+0x72/0x2c0 [lquota]
+ qmt_quotactl+0x82d/0xdb0 [lquota]
+ mdt_quotactl+0x3e6/0xd10 [mdt]
+ tgt_request_handle+0x3f3/0xdb0 [ptlrpc]
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;h3&gt;&lt;a name="Rootcause"&gt;&lt;/a&gt;Root cause&lt;/h3&gt;
+
+&lt;p&gt;qmt_trans_start_with_slv() takes a slave index object, which is NULL when&lt;br/&gt;
+only the global index is updated: qmt_trans_start() is the wrapper that always&lt;br/&gt;
+passes NULL, and all four of its callers use it, qmt_set_with_lqe(),&lt;br/&gt;
+qmt_delete_qid(), qmt_reset_slv_cb() and qmt_reset_qid().  The error path does&lt;br/&gt;
+not check for that:&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;lustre/quota/qmt_entry.c
+
+out:
+	if (rc) {
+		dt_trans_stop(env, qmt-&amp;gt;qmt_child, th);
+		th = ERR_PTR(rc);
+		LQUOTA_ERROR(lqes[0], "failed to slv declare write for "DFID
+			     ", rc:%d", PFID(lu_object_fid(&amp;amp;slv_obj-&amp;gt;do_lu)),
+			     rc);
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;do_lu is the first member of struct dt_object, so &amp;amp;slv_obj-&amp;gt;do_lu is 0 and&lt;br/&gt;
+lu_object_fid() reads address 0.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Howtohitit"&gt;&lt;/a&gt;How to hit it&lt;/h3&gt;
+
+&lt;p&gt;dt_trans_start_local() has to fail.  A full filesystem is enough: the backend&lt;br/&gt;
+dquot write returns -ENOSPC, ldiskfs aborts the journal and remounts&lt;br/&gt;
+read-only, and from then on every transaction start fails.  A quota lookup is&lt;br/&gt;
+enough to reach the code, because a lookup of an id that has no record writes&lt;br/&gt;
+a default record to the global index:&lt;/p&gt;
+
+&lt;p&gt;qmt_get() -&amp;gt; qmt_lqe_locate(find = false) -&amp;gt; qmt_lqe_read() -&amp;gt; -ENOENT -&amp;gt;&lt;br/&gt;
+qmt_lqe_set_default(create_record = true) -&amp;gt; qmt_set_with_lqe() -&amp;gt;&lt;br/&gt;
+qmt_trans_start()&lt;/p&gt;
+
+&lt;p&gt;So a read-only client operation, lfs quota for an id that was never used,&lt;br/&gt;
+takes the server down.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Reproducer"&gt;&lt;/a&gt;Reproducer&lt;/h3&gt;
+
+&lt;p&gt;Filesystem with quota enabled and the quota master on MDT0000:&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;# on the MDS that holds MDT0000
+lctl set_param fail_loc=0x19a          # OBD_FAIL_OSD_TXN_START
+# from a client, an id with no quota record
+lfs quota -q -u &amp;lt;unused uid&amp;gt; /mnt/lustre
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;The MDS oopses in qmt_trans_start_with_slv() and panics when panic_on_oops is&lt;br/&gt;
+set.  Seen on a 4 MDT / 8 OST ldiskfs filesystem, server kernel&lt;br/&gt;
+6.12.0-124.56.1.el10_1_lustre, on 2.16.0-ddn64 and 2.16.0-ddn67.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Fix"&gt;&lt;/a&gt;Fix&lt;/h3&gt;
+
+&lt;p&gt;Print the slave index FID only when the object is not NULL, and report the&lt;br/&gt;
+global index write otherwise.  That covers all four callers at once and does&lt;br/&gt;
+not change any behaviour besides the log message.  A sanity-quota test with&lt;br/&gt;
+OBD_FAIL_OSD_TXN_START is being prepared to cover it.&lt;/p&gt;</description>
+                <environment />
+        <key id="101499">LU-21592</key>
+            <summary>quota: NULL dereference in qmt_trans_start_with_slv() error path</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="hongchao.zhang">Hongchao Zhang</assignee>
+                                    <reporter username="hongchao.zhang">Hongchao Zhang</reporter>
+                        <labels>
+                    </labels>
+                <created>Tue, 15 Dec 2026 10:40:06 +0000</created>
+                <updated>Tue, 15 Dec 2026 14:04:58 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i075sn:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

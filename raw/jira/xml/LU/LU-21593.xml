@@ -1,0 +1,162 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21593] llite: failed striped write still stores data and grows the file</title>
+                <link>https://jira.whamcloud.com/browse/LU-21593</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Summary"&gt;&lt;/a&gt;Summary&lt;/h3&gt;
+
+&lt;p&gt;A write() that fails with -EDQUOT on a file striped over more than one OST&lt;br/&gt;
+can still store data on the OSTs that had room, extend the file and leave a&lt;br/&gt;
+hole in front of it.  The caller is told that nothing was written: the write&lt;br/&gt;
+returns -1/EDQUOT and dd reports "0 bytes copied".  A file on a single OST is&lt;br/&gt;
+not affected, because its write is one RPC and either succeeds or fails as a&lt;br/&gt;
+whole.&lt;/p&gt;
+
+&lt;p&gt;Affected: master and b2_16 (the code is the same in both).&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Howithappens"&gt;&lt;/a&gt;How it happens&lt;/h3&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;LOV splits the write into one RPC per stripe chunk (lov_io_rw_iter_init()&lt;br/&gt;
+  advances one chunk at a time for a non-append IO) and parallel DIO submits&lt;br/&gt;
+  each chunk without waiting for the previous one (parallel_dio is on by&lt;br/&gt;
+  default).  All chunks of the write are in flight at the same time.&lt;/li&gt;
+	&lt;li&gt;Each OST checks the quota of its own chunk when the RPC arrives, so the set&lt;br/&gt;
+  of chunks that succeed is not a prefix of the write.  Which OSTs win&lt;br/&gt;
+  depends on when their RPCs arrive and how much quota each one has left.&lt;/li&gt;
+	&lt;li&gt;The chunks that succeeded are stored, and their stripe objects are longer&lt;br/&gt;
+  than before.  st_size is the largest size among the stripe objects&lt;br/&gt;
+  (lov_merge_lvb_kms() sets cat_size to the max), so the file grows to the end&lt;br/&gt;
+  of the last chunk that was stored and everything before it is a hole.&lt;br/&gt;
+  Readers get zeros there and no error.&lt;/li&gt;
+	&lt;li&gt;The error path drops the byte count: ll_file_io_generic() sets result = 0&lt;br/&gt;
+  when cl_sync_io_wait_recycle() returns an error, so the syscall returns&lt;br/&gt;
+  &lt;del&gt;EDQUOT with no hint that part of the data was stored.  io&lt;/del&gt;&amp;gt;ci_bytes counts&lt;br/&gt;
+  submitted bytes, not stored ones, so it cannot be used as a short count&lt;br/&gt;
+  either.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;h3&gt;&lt;a name="Stepstoreproduce"&gt;&lt;/a&gt;Steps to reproduce&lt;/h3&gt;
+
+&lt;p&gt;4 MDTs, 8 OSTs, ldiskfs, client and server 2.16, uid 70100 not in any tenant&lt;br/&gt;
+range, quota enabled on the MDT and the OSTs:&lt;/p&gt;
+
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-java"&gt;M=/mnt/lustre; D=$M/edq4; mkdir -p $D; chown qc1 $D
+head -c 4194304 /dev/urandom &amp;gt; /tmp/pat4m
+lfs setstripe -c 1 $D/s1_pwrite
+lfs setstripe -c -1 -S 64K $D/wide64k_pwrite
+u=$(lfs quota -q -u 70100 $M | awk &lt;span class="code-quote"&gt;'{gsub(/\*/,"",$2);print $2}'&lt;/span&gt;)
+lfs setquota -u 70100 -B $((u+2048)) $M   # 2 MiB of room &lt;span class="code-keyword"&gt;for&lt;/span&gt; a 4 MiB write
+su qc1 -c &lt;span class="code-quote"&gt;"dd &lt;span class="code-keyword"&gt;if&lt;/span&gt;=/tmp/pat4m of=$D/wide64k_pwrite bs=4M count=1 oflag=direct conv=notrunc"&lt;/span&gt;
+lctl set_param -n ldlm.namespaces.*osc*.lru_size=clear
+echo 3 &amp;gt; /proc/sys/vm/drop_caches
+stat -c %s $D/wide64k_pwrite
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;h3&gt;&lt;a name="Expectedbehaviour"&gt;&lt;/a&gt;Expected behaviour&lt;/h3&gt;
+
+&lt;p&gt;The write fails with -EDQUOT and the file is unchanged.  If part of the data&lt;br/&gt;
+was stored, the write returns a short byte count and st_size matches it.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Actualbehaviour"&gt;&lt;/a&gt;Actual behaviour&lt;/h3&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;dd: error writing 'wide64k_pwrite': Disk quota exceeded
+0+0 records out
+0 bytes copied
+size after: 3801088
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;3801088 is 58 x 64K chunks, and the 64K chunk map is&lt;br/&gt;
+DD000000DD000000DD000000DD000000DD000000DD000000DD000000DD: the two OSTs that&lt;br/&gt;
+had quota stored their chunk in every 512K round, the other six are holes:&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;data=16 zero=42 other=0
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;The same happens with 8 x 1M stripes (size grows to 1048576), with O_DIRECT&lt;br/&gt;
+append (196608) and with buffered append.  The -c 1 control file stays at size&lt;br/&gt;
+0 in every run.  Project quota behaves the same way.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Impact"&gt;&lt;/a&gt;Impact&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;Every reader, on any client, sees the larger file and reads zeros where the&lt;br/&gt;
+  hole is, with no error.&lt;/li&gt;
+	&lt;li&gt;After the error the application frees space and repeats the append.  The&lt;br/&gt;
+  retry goes after the data left by the failed write and returns success, so a&lt;br/&gt;
+  duplicated or partial record stays in the file: a 139264-byte prefix plus&lt;br/&gt;
+  one 4 MiB record is 4456448 bytes instead of 4333568.&lt;/li&gt;
+	&lt;li&gt;An application that resumes from st_size after the error carries the hole&lt;br/&gt;
+  forward.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;The stored part of the failed write is also charged to the quota of the user,&lt;br/&gt;
+which is consistent with what reached the disks, not an extra problem.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Fix"&gt;&lt;/a&gt;Fix&lt;/h3&gt;
+
+&lt;p&gt;The OSTs cannot take back what they stored, so the fix is on the client: when&lt;br/&gt;
+an extending write fails and the file grew, truncate the file back to the size&lt;br/&gt;
+it had before the write, and still return -EDQUOT.  Data stored below the old&lt;br/&gt;
+EOF is not taken back; that needs the quota of every stripe reserved before any&lt;br/&gt;
+data is sent, which is a separate and much larger change.&lt;/p&gt;
+
+&lt;p&gt;A subtest for sanity-quota goes with the fix.  Two OSTs are enough to&lt;br/&gt;
+reproduce: the failed write only needs to fill one of them.&lt;/p&gt;</description>
+                <environment />
+        <key id="101500">LU-21593</key>
+            <summary>llite: failed striped write still stores data and grows the file</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="hongchao.zhang">Hongchao Zhang</reporter>
+                        <labels>
+                    </labels>
+                <created>Tue, 15 Dec 2026 10:47:08 +0000</created>
+                <updated>Tue, 15 Dec 2026 14:17:33 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i075sv:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

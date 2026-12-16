@@ -1,0 +1,97 @@
+Key:        LU-21634
+Summary:    lfs mirror verify fails with ENXIO on an erasure-coded file after truncate and resync
+Link:       https://jira.whamcloud.com/browse/LU-21634
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Stephen Kim
+Created:    Wed, 16 Dec 2026 09:00:28 +0000
+Updated:    Wed, 16 Dec 2026 09:00:34 +0000
+Attachments: verify-enxio-repro.sh
+
+--- Description ---
+Environment
+
+	Lustre master (base 834440df45; reproduced with a tree built from it plus a few unmerged EC patches, 2.17.62)
+
+	osd-zfs, 10 OSTs, 1 MDT, EC enabled on the client (llite.*.enable_erasure_coding=1)
+
+	Found by an independent oracle test of EC resync/verify.
+
+Steps to reproduce
+
+Reproducer (a standalone shell script with these commands is attached):
+
+export LFS_EC_OK=yes
+lfs setstripe -E 1M -c 1 -E -1 -c 2 --ec 2+1 $F   # also fails with a single component: -c 2 --ec 2+1
+printf x | dd of=$F bs=1 seek=$((4*1024*1024)) conv=notrunc
+lfs mirror resync $F
+truncate -s 1 $F
+lfs mirror resync $F
+lfs mirror verify $F; echo rc=$?
+
+Observed
+
+lfs mirror verify rc=6
+lfs mirror mirror: failed SEEK_HOLE from 1048576: No such device or address (6)
+lfs mirror mirror: failed to SEEK_DATA parity mirror=2 at ec_pos=0: ...
+lfs mirror mirror: could not verify/resync hole on parity ... range [0, 1048576): ...
+lfs mirror mirror: ec verify failed for comp 0x00020003: ...
+
+Expected
+
+verify returns 0: the file is 1 byte, the parity is consistent.
+
+Analysis
+
+	After the second resync the parity mirror has st_size=1, but lseek(SEEK_DATA, 0) on it returns 1048576:
+
+  stale parity blocks beyond the new EOF are still reported as data. lseek(SEEK_HOLE, 1048576) then fails
+
+  with ENXIO because the offset is past EOF.
+
+	The data mirror behaves correctly: SEEK_DATA(0) returns ENXIO.
+
+	lustre/utils/liblustreapi_lseek.c llapi_data_seek() handles ENXIO from SEEK_DATA (returns EOF, length 0) but
+
+  not ENXIO from the following SEEK_HOLE, so the error is returned to
+
+  llapi_ec_verify_hole_by_seek_or_zero_content() (liblustreapi_layout.c), which fails the verify.
+
+	Note: the check if (data_off > hole_off) in llapi_data_seek() compares the failed lseek result (-1)
+
+  and is always false (dead code). It was left alone in the patch: changing it to offset would change
+
+  behaviour for callers that rely on (EOF, 0) for offsets past EOF.
+
+	Why the stale blocks exist: the EC resync only computes parity for [e_start, min(st_size, e_end)) of each
+
+  data component, and skips a component that starts past EOF ("This extent is past the end of the file so
+
+  we can just skip it", liblustreapi_layout.c). It never punches or truncates the parity of the range
+
+  beyond the new EOF, so parity written before the truncate stays in the parity objects. The next resync
+
+  after regrowth rewrites or punches them. (Code reading; not yet confirmed at the OSD level.)
+
+	Verified with a build of the tree without the fix: same file, same state, unfixed lfs gives rc=6 with the
+
+  messages above, fixed lfs gives rc=0.
+
+Not data corruption
+
+Regrow-then-degraded-read tests after the shrink returned correct data (stale parity is overwritten or
+
+punched by the resync that follows growth). This is a tool consistency problem between shrink and the
+
+next resync, not a data integrity problem.
+
+Proposed fix
+
+In llapi_data_seek(): if SEEK_HOLE fails with ENXIO after a successful SEEK_DATA, treat the data as lying
+
+at or past EOF and return (EOF, length 0), the same result as when SEEK_DATA itself returns ENXIO.
+
+Userspace only, no kernel change, no extra syscall on the normal path. Regression test: sanity-ec 313.

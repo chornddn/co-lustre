@@ -5,10 +5,10 @@ Type:       Improvement
 Priority:   Medium
 Status:     Open
 Resolution: Unresolved
-Assignee:   WC Triage
+Assignee:   Joe Grund
 Reporter:   Andreas Dilger
 Created:    Thu, 11 Jun 2026 23:16:10 +0000
-Updated:    Fri, 11 Dec 2026 14:53:35 +0000
+Updated:    Tue, 15 Dec 2026 23:24:27 +0000
 Links:      Related: is related to  LU-5703; Related: is related to  LU-19199; Related: is related to LU-21244; Related: is related to LU-21144
 
 --- Description ---
@@ -40,6 +40,50 @@ Interfaces
 
 	Tunables: maintenance_recovery_idle (reconnect-idle recovery bound), maintenance_ack_grace (directive ACK wait before evicting a straggler).
 
+The on-disk format used to keep client NIDs for maintenance mode is in https://review.whamcloud.com/72724 ("LU-20359 idl: define maint_data on-disk format"). It defines the maint_data file, whose OID (MAINT_DATA_OID = 4127) and OBD_INCOMPAT_MAINT flag are already reserved in master by https://review.whamcloud.com/68759 ("LU-20359 idl: reserve certified maintenance constants").
+
+Format
+
+#define LR_MAINT_MAGIC		0x4D41494E /* "MAIN" */
+
+struct lr_maint_data_header {
+	__u32 lmh_magic;	/* LR_MAINT_MAGIC */
+	__u32 lmh_client_count;	/* number of lr_maint_client records */
+	__u32 lmh_client_size;	/* sizeof(struct lr_maint_client) */
+	__u32 lmh_header_size;	/* sizeof(struct lr_maint_data_header) */
+	__u32 lmh_padding[12];
+};
+
+enum lr_maint_client_flags {
+	LR_MAINT_HINT_CAPABLE	= 0x00000001, /* decodes LDLM_MAINT_HINT */
+	LR_MAINT_PEER		= 0x00000002, /* server peer (OSP) */
+	LR_MAINT_CERTIFIED	= 0x00000004, /* clean at maintenance quiesce */
+};
+
+struct lr_maint_client {
+	struct obd_uuid	lmc_uuid;	/* copy of lcd_uuid for this slot */
+	__u32		lmc_flags;	/* enum lr_maint_client_flags */
+	struct lnet_nid	lmc_nid;	/* client NID, LNet wire format */
+};
+
+Both structs are 64 bytes (lmc_uuid at offset 0, lmc_flags at 40, lmc_nid at 44). Record N, at lmh_header_size + N * lmh_client_size, belongs to last_rcvd client slot N (ted_lr_idx). An empty lmc_uuid marks an unused slot. Header fields and lmc_flags are little-endian. lmc_nid is kept in struct lnet_nid wire format, so it holds IPv6 and other large NIDs. Both struct sizes are stored in the header so either struct can grow; readers should step through records at the on-disk size. New fields are added at the end of each struct, with lmh_client_size giving the record size.
+
+How the maint_data could share the file with unplanned restart (LU-21144)
+
+	Normal operation (LU-21144).* The maint_data file is an opportunistic cache used to contact clients after an unplanned restart:
+
+	Update a client's record when it connects, disconnects or changes NID. This does not need to be a sync write, or to be in the same transaction as last_rcvd: clients already update last_rcvd lazily on connect.
+
+	A record is valid only while its lmc_uuid matches lcd_uuid of the same last_rcvd slot. A stale or missing record only means a client is not notified and falls back to the normal recovery timeout, so no stronger consistency is needed.
+
+	Before using lmc_nid, check that NID_BYTES(&lmc_nid) , since LNet trusts nid_size as a length. Treat any bad header or record as "no NID", never as a mount error.
+
+Maintenance mode Before a planned restart, the target quiesces its clients and marks the clients that confirmed they are clean with LR_MAINT_CERTIFIED, then sets OBD_INCOMPAT_MAINT in last_rcvd. LR_MAINT_CERTIFIED is honoured only while that flag is set, and the flag is cleared when recovery completes. This is the extra gate between the two modes: normal operation never sets the incompat flag, so its lazily updated records can never be taken as a certified set.
+
+Maintenance mode writes the whole file in one pass at the quiesce: all records first, then the header last in a sync transaction. Writing the header last is only a safeguard against using a partly written file, not something the format requires. To work with unplanned recovery it could also use a file that is always present. The one requirement is that before setting OBD_INCOMPAT_MAINT in last_rcvd (or in the same transaction), the maintenance code must synchronously overwrite or zero any stale records in the file, so that no out-of-date record or LR_MAINT_CERTIFIED flag is honoured after the restart.
+
+At recovery, send a one-way LDLM_MAINT_HINT RPC to each certified client that has not reconnected yet, at its saved NID, so that it reconnects immediately instead of waiting for its import to retry. The probes in this ticket would use the saved NIDs in the same way.
+
 Tests in lustre/tests/replay-single.sh
 
 	test lctl maintenance start/stop drives quiescedidle state and the flag target
@@ -47,6 +91,19 @@ Tests in lustre/tests/replay-single.sh
 	a quiesced restart bounds recovery and preserves the live client
 
 	cancel-without-reboot resumes clients
+
+--- Comment (gerrit, Tue, 15 Dec 2026 00:44:21 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72724
+
+Subject: LU-20359 idl: define maint_data on-disk format
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: a43777378ab9bea28d8ad2b6f5303f99095057a1
 
 --- Comment (gerrit, Wed, 21 Oct 2026 17:12:31 +0000) ---
 "Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/68759/

@@ -1,0 +1,92 @@
+Key:        LU-21629
+Summary:    ldlm: recovery evicts known clients at soft expiry while they still connect
+Link:       https://jira.whamcloud.com/browse/LU-21629
+Type:       Improvement
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Chris Horn
+Created:    Wed, 16 Dec 2026 05:50:55 +0000
+Updated:    Wed, 16 Dec 2026 05:52:10 +0000
+Links:      Blocker: is blocking LU-21632; Related: is related to  LU-21599; Related: is related to  LU-20135; Related: is related to  LU-21058
+
+--- Description ---
+Problem
+
+At soft expiry in the connect phase, a recovering target evicts every export that has not joined recovery. The target does not check if the client of that export is still connecting. The target thus evicts a known client that is alive but late. The target also evicts a client whose connect RPC waits in target_handle_connect(). That handler sets exp_in_recovery only after ptlrpc_connection_get(), which can wait on LNet discovery (lustre/ldlm/ldlm_lib.c:1872, :1964, :2746-2751). Late arrivals are normal after a large restart. Imperative recovery (IR) with the default ir_factor of 5 also cuts the soft window to half of the soft limit.
+
+Evidence
+
+Field data: about 509 tcp clients, 109 OSS nodes with 8 NIDs each, 22 MDS nodes. All servers restarted together. IR shrank the window from 300 s to 150 s. An "arrival" is the first "connection from" line of a client UUID.
+
+Case
+Evicted
+Fact
+
+Run 1, first MDT
+180, at 149.6 s
+Newest known arrival 0.36 s before expiry. All 180 arrived by 199.9 s.
+
+Run 1, second MDT
+385
+Newest known arrival 0.18 s before expiry. Last evicted client arrived at 208.3 s.
+
+Run 2, two MDTs with DNE
+421 and 434
+118 and 104 had a connect RPC in the target before the eviction.
+
+ir_factor=10 (300 s window)
+0 in 3 of 4 restarts
+The fourth restart evicted 365 of 537 clients. No logs.
+
+In run 1, 13 more MDTs evicted 126 to 385 clients each. These MDTs have no debug log, and nobody has checked them in detail.
+
+In run 2, up to 107 of 109 MDT service threads waited in target_handle_connect() -> ptlrpc_connection_get() -> LNetPrimaryNID().
+
+Full data in the first comment.
+
+Reproducer
+
+Not yet written. Proposed steps on test VMs: one MGS and MDS, one OSS, 5 tcp clients, TIMEOUT=20 (soft 60 s, hard 180 s).
+
+replay_barrier mds1; ; fail mds1
+# on the MDS, one rule for each client:
+lctl net_drop_add -s  -d  -r 1
+# remove at 0, 25, 50 and 70 s after recovery start:
+lctl net_drop_del ...
+# read mdt.*.recovery_status, console, MDS debug log
+
+Expected on the stock build, from the code: the target evicts the 70 s client at about 60 s. A client that never arrives must show the same eviction time on the stock and the patched build.
+
+Proposed approach (untested)
+
+Not built. Nobody has run any part of this approach. A server-only gate of about 63 code lines:
+
+	target_handle_connect() stamps obd_recovery_last_arrival for each connect from a known client. A known client has a last_rcvd export that has not joined recovery or failed. MDT-to-MDT and lightweight connects do not stamp. A retry that gets -EALREADY also stamps.
+
+	At soft expiry in the connect phase, the gate checks the last arrival. If it is less than G ago, the target arms the timer at min(last + G, cap) and does not evict. Otherwise it evicts as today.
+
+	G is RECONNECT_DELAY_MAX (60 s at default). The cap is start + 2/3 of the hard limit (600 s at default).
+
+	The gate never evicts earlier than today. No wire, on-disk or tunable change.
+
+	Projected, not run: a replay of run 1 arrival times gives 0 evictions, against 180 and 385.
+
+	Main risk: run 2 needs connects to reach the stamp. That needs target_handle_connect() to stop its wait on discovery. LU-21599 shortens part of the wait. Also, a dead client can hold recovery up to the cap while other known clients arrive.
+
+Open questions
+
+	Did the fourth ir_factor=10 restart have a gap longer than G between known arrivals?
+
+	Is 2/3 of the hard limit the right cap? Replay after an eviction took 52 to 73 s in the field logs.
+
+	LU-20135 asks for shorter waits for clients that are really gone. Does a gate that holds only on evidence fit that direction?
+
+Related tickets
+
+	Related to LU-20135 (client reconnects extend recovery and cause extra evictions). Coordinate the direction with this ticket.
+
+	Related to LU-21599 (Gerrit 72878, LNetPrimaryNID does not wait for the discovery push).
+
+	Related to LU-21058 (Gerrit 70136, connect RPCs take no tx credits).

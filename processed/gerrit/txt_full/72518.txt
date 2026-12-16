@@ -7,18 +7,17 @@ Branch:     master
 Status:     NEW
 Owner:      Ronnie Sahlberg
 Created:    2026-12-11 04:25:32.000000000
-Updated:    2026-12-12 14:28:01.000000000
-Patch Set:  2
-Insertions: +1122
-Deletions:  -95
+Updated:    2026-12-16 05:44:27.000000000
+Patch Set:  3
+Insertions: +1197
+Deletions:  -112
 Comments:   8 (1 unresolved)
-Topic:      pt_ecro
-Hashtags:   pw_shepherd
+Hashtags:   pw_shepherd, pt_ecro
 
 --- Labels ---
   Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: Maloo: +1; jenkins: +1
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Gerrit AI review for Lustre
@@ -27,79 +26,32 @@ Hashtags:   pw_shepherd
 --- Commit Message ---
 LU-21501 llite: add degraded OBJECT I/O read of EC parity
 
-This adds support for degraded reads of EC parity objects in
-IO_SCOPE_OBJECT. If the OST object is unavailable, or its component is
-stale, the parity is computed from the data of its raid set.
+Add degraded read support for OBJECTs that hold EC parity. A new flag,
+LL_IO_SCOPE_FL_COMPUTE, controls what a read returns. With the flag,
+the parity is computed from the data of its raid set and returned
+instead of the object's data. Without it, the object's data is
+returned if the object is available and its component is not stale,
+and the computed parity otherwise.
 
-Add lov_ec_encoder_init(), lov_ec_encode() and lov_ec_encoder_fini()
-to compute the parity of a raid set in the kernel. They use the same
-Cauchy matrix as lfs mirror resync, so they produce the same bytes.
-For a raid set with one data stripe, each parity is a copy of the
-data. Kernel resync and immediate write can use them later.
+The flag is for lfs mirror verify and resync: verify compares the
+object's data with the computed parity to find a parity object that
+is present but holds the wrong data, and resync writes the computed
+parity back. What a read of a missing or unreachable parity object
+returns matters less, as that object must be replaced by a stripe
+swap.
 
-cl_object_obj_range() now also maps an offset in a parity object to
-the data it protects, with ec_parity_to_data(): the file offset of
-the data, k, p, and which parity the object holds. A degraded read of
-a parity object no longer waits for its OST. It reads the k data
-stripes in FILE scope, so an unreadable data stripe is rebuilt, and
-computes the parity a page at a time. Data outside the component or
-past the end of the file counts as zeros.
+lov_ec_encoder_init(), lov_ec_encode() and lov_ec_encoder_fini()
+compute the parity in the kernel with the same Cauchy matrix as lfs
+mirror resync, so they produce the same bytes.
 
-A parity object is as long as the longest data stripe of its raid set
-in the last row, as lfs mirror resync writes it apart from rounding
-up to the 4096 byte block size. The parity objects of a one byte file
-are one byte long.
+SEEK_DATA and SEEK_HOLE of an object that is read through the file
+now report holes: those of the file range a data object backs, and
+for parity, where the data it protects is a hole in every data
+stripe. They do not wait for an OST that another mirror or the parity
+can stand in for (new nowait mode of ll_lseek(), ci_lseek_nowait).
 
-A degraded read of a parity object in a stale component always
-computes the parity, even when its OST answers, so it returns the
-parity of the current data. Writing that back regenerates the object,
-so a parity object can be resynced or replaced by reading it and
-writing it back in OBJECT scope. SEEK_END of a stale parity object
-returns the computed size, as for an unreachable one.
-
-A degraded SEEK_DATA or SEEK_HOLE now reports holes, instead of
-treating the whole object as data. A data object has the holes of the
-file range it maps to, and a parity byte is a hole where the bytes it
-protects are holes in all k data stripes. The object bytes below the
-extent of the component are one hole. cl_object_obj_range() also
-returns the stripe size and the file stride between the stripe units
-of an object, so one FILE seek can skip many stripe units instead of
-one seek per stripe unit. The mapping moves to lov_lsm_obj_range(),
-which works on a bare layout.
-
-These seeks do not wait for an OST when another mirror or EC parity
-can stand in for it. ll_lseek() gets a nowait mode, and a new
-ci_lseek_nowait flag sends the LSEEK RPCs with no delay. In that mode
-a lock that fails with -ESHUTDOWN, -ENOTCONN or -ETIMEDOUT, as on an
-inactive OST, moves on to the next mirror, as -EAGAIN does. A range
-whose holes cannot be found is reported as data. An object with no
-other copy still waits for its OST, as file I/O does. With this, a
-copy loop in OBJECT scope can skip holes, which lfs mirror resync
-today finds by checking the data in userspace.
-
-A degraded read still needs the file size, which it gets with a
-glimpse. The glimpse fails if every mirror, including the parity, has
-an OST that cannot be reached.
-
-sanity-flr test_214f now also reads a parity object on a stopped OST
-and compares it with the stored parity.
-sanity-flr test_214g covers one raid set with two parities and, with
-6 OSTs, two raid sets, on a file with a hole and an unaligned end:
-- the degraded read of every parity object matches what resync stored
-- the two parities differ
-- the computed parity object size of a one byte file, and of a file
-  that ends in stripe 1
-- a stale parity object gives the same parity with its OST up or
-  down, writing it back regenerates the object, and resync then
-  stores the same bytes
-sanity-flr test_214h checks the exact data and hole map of degraded
-seeks:
-- a parity object with its OST down
-- a stale parity object with its OST up
-- an FLR data object with its OST down
-- a 1G hole in a parity object takes few LSEEK RPCs
-sanity-flr test_214e now expects the hole below the extent of a
-component.
+sanity-flr test_214g and test_214h cover computed parity and the
+seek maps, and test_214f reads a parity object on a stopped OST.
 
 Test-Parameters: testlist=sanity-flr ostcount=6
 Assisted-by: ClaudeCode:claude-opus-5-5
@@ -427,3 +379,155 @@ Patch Set 2:
 AI code review results below, please doublecheck
 
 Looks good. The code checked out; the only open item is a commit-message request from patch set 1 that is still unaddressed (inline).
+
+--- Message (Marc Vef, 2026-12-15 23:55:11.000000000) ---
+Topic pt_ecro removed
+
+--- Message (Marc Vef, 2026-12-15 23:55:13.000000000) ---
+Hashtag added: pt_ecro
+
+--- Message (Ronnie Sahlberg, 2026-12-16 01:21:38.000000000) ---
+Uploaded patch set 3.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-16 01:24:34.000000000) ---
+Patch Set 3:
+
+Looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-16 02:03:43.000000000) ---
+Patch Set 3:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-16 05:43:27.000000000) ---
+Patch Set 3: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/139949/ : SUCCESS
+
+--- Message (Maloo, 2026-12-16 05:44:27.000000000) ---
+Patch Set 3:
+
+#### The following sessions will be run for Build 139949 (patch #3):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=139949&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=139949#redirect

@@ -1,0 +1,90 @@
+Key:        LU-21630
+Summary:    socklnd: a silent peer holds a connd thread for the full TCP connect, so connects to live peers wait
+Link:       https://jira.whamcloud.com/browse/LU-21630
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Chris Horn
+Created:    Wed, 16 Dec 2026 05:51:05 +0000
+Updated:    Wed, 16 Dec 2026 05:52:09 +0000
+Links:      Blocker: is blocking LU-21632; Blocker: is blocked by LU-21339; Related: is related to  LU-8; Related: is related to  LU-21218; Related: is related to  LU-21058; Related: is related to  LU-20412; Related: is related to LU-21628
+
+--- Description ---
+Problem
+
+A socklnd connd thread calls a blocking TCP connect with no time bound (lnet/lnet/lib-socket.c:426). A silent peer address holds the thread for the full SYN retry time. That time is about 127 s on RHEL 8 and about 131 s on RHEL 10. All outgoing connects share one FIFO queue, ksnd_connd_routes. With the default nconnds_max=64, at most 63 connects run at the same time (socklnd_cb.c:2222-2224). When many peer NIDs are silent, a connect to a live peer waits in the queue behind them. Also, a refused connect doubles the retry interval up to max_reconnectms (60 s), although a refusal proves that the host is up (socklnd_cb.c:2003-2021).
+
+Evidence
+
+About 509 clients on tcp, each with two NIs, stayed mounted while all servers restarted. The MDS nodes started before the OSS nodes. Each client thus had about 1,744 silent NI-to-NID pairs during MDT recovery. One client and one MDS in one run:
+
+Fact
+Value
+
+Client conn to the MDS after LNet started on the MDS
+209.9 s (48.8 s backoff, 161.2 s connd queue wait)
+
+MDT recovery window closed after LNet started on the MDS
+162.2 s, so the client conn came 47.7 s late
+
+Client "No usable routes" lines for the MDS NID
+140 in 148 s
+
+Restarted MDS "Error -110 connecting" lines
+63 within 1.1 ms, then no outgoing conn for 168.0 s
+
+(lib-socket.c:lnet_sock_connect()) Error -110 connecting 1023 -> :988
+
+A server-only change cannot remove the client delay, because the full queue is on the node that dials. Full data in the first comment.
+
+Reproducer
+
+Not yet written. Proposed steps on test VMs:
+
+	Make N peer addresses silent with a sink interface and fixed neighbour entries.
+
+	On a node with two NIs, ping the N silent NIDs in the background. Use N = 9, 90 and 189.
+
+	Time a ping to a live NID that needs a new conn.
+
+	For the backoff case, stop LNet on node B for 60 s with the host up. Then start LNet and time the first good ping from node A.
+
+	Run the stock module as the negative control.
+
+Expected result on the stock module, from the code: the live ping waits when N is 63 or more.
+
+Proposed approach (untested)
+
+Not built and not run. Each of the three changes can land alone.
+
+	connd lost wakeup. ksocknal_connd() drops ksnd_connd_lock before it joins ksnd_connd_waitq (socklnd_cb.c:2240-2242). Join the queue before the unlock. This gap is from a source reading only.
+
+	Short retry after a refusal. After -ECONNREFUSED, cap the interval at 4 s for 300 s, with equal jitter. Both values are #define values.
+
+	Non-blocking TCP connect. connd calls kernel_connect() with O_NONBLOCK. A poll pass reads the socket state each 100 ms in process context. The attempt deadline is the SYN start plus ksocknal_timeout().
+
+	No wire change, no feature bit and no new module option.
+
+	A replay of the client log gives a conn about 5 to 8 s after LNet starts on the MDS. This value is an inference, not a result.
+
+	Main risk: a silent connect now stays open longer. A tx that waits on it holds an NI tx credit until its deadline, so LU-21058 becomes more important. LU-21339 must land first.
+
+Open questions
+
+	What is the right order with Gerrit 66738 (LU-20412)? Can the non-blocking change replace Gerrit 70391?
+
+	What does the poll pass cost at scale? A client with 17,440 silent entries reads 17,440 socket states each 100 ms under ksnd_connd_lock.
+
+	Does the 300 s refused window answer the concern of Gerrit 70266?
+
+Related tickets
+
+	Related to LU-20412 (Gerrit 66738, moves lib-socket.c and acceptor.c into ksocklnd). The two changes edit the same functions. Agree the order before a push.
+
+	Depends on LU-21339 (Gerrit 71493, keep the conns of other local NIs when a connect fails).
+
+	Related to LU-21058 (Gerrit 70136, connect RPCs take no tx credits).
+
+	Related to LU-8 (2010 request for a non-blocking connect in ksocklnd) and LU-21218 (Gerrit 70883).

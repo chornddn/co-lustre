@@ -1,0 +1,99 @@
+Key:        LU-21631
+Summary:    lnet: a send to a dead peer that ends in NETWORK_TIMEOUT lowers the health of the local NI
+Link:       https://jira.whamcloud.com/browse/LU-21631
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Chris Horn
+Created:    Wed, 16 Dec 2026 05:51:07 +0000
+Updated:    Wed, 16 Dec 2026 05:51:58 +0000
+Links:      Related: is related to  LU-21058; Related: is related to  LU-13571; Related: is related to  LU-19476; Related: is related to LU-21628
+
+--- Description ---
+Problem
+
+When a send to a dead peer ends in LNET_MSG_STATUS_NETWORK_TIMEOUT, LNet lowers the health of the local NI. The local NI did nothing wrong. lnet_health_check() calls lnet_handle_local_failure(ni) for this status (lnet/lnet/lib-msg.c:1052). Each call lowers ni_healthv by lnet_health_sensitivity (default 100, maximum 1000). So 10 failures with no success in between bring the health to 0. At 0, LNet sets the NI status to LNET_NI_STATUS_DOWN (include/linux/lnet/lib-lnet.h:1228-1236).
+
+socklnd, o2iblnd and kfilnd all use NETWORK_TIMEOUT when a tx to a dead peer expires. The o2iblnd LND has a second path: an aborted connect request to a silent peer gives -ENETDOWN, which maps to LOCAL_DROPPED (o2iblnd_cb.c:2551-2552). On a multi-rail node, lnet_get_best_ni() compares health before the other criteria (lnet/lnet/lib-move.c:1594). So LNet can move traffic off a healthy NI. Nobody has measured this effect.
+
+Evidence
+
+Full data in the first comment. Setup: master bf782e1fb7, no code change, a client with one NI, lnetctl ping to dead peers, credits=16, peer_credits=8, one CPT.
+
+Run
+Dead NIDs x pings
+Health results
+NI status DOWN seen?
+
+socklnd, unowned IP
+4 x 8
+27 remote_dropped, 5 remote_error, 0 network_timeout
+No
+
+socklnd, silent
+1 x 8
+8 network_timeout
+No
+
+socklnd, silent
+4 x 8
+32 network_timeout
+Yes, in 167 of 451 samples (250 ms), first at 62.0 s
+
+o2ib, unowned IP
+4 x 8
+32 network_timeout
+Yes, in 19 of 39 samples
+
+o2ib, silent
+4 x 8
+10 network_timeout, 22 local_dropped
+Yes, in the snapshot only. 0 of 173 samples.
+
+The NI status went to DOWN only in the runs with 10 or more local-failure results.
+
+The local penalty is deliberate. LU-13571 added it in 2.13.57, so that recovery finds the healthy side. LU-19476 (2.17.0) removed the exception for a node with one NI and for a failed recovery message. So on a node with one NI, the DOWN status is new behavior from LU-19476. A dead peer gives no recovery answer, and local NI recovery pings succeed. Our inference is that the local NI recovers, and the next dead-peer timeouts lower it again.
+
+Reproducer
+
+The single-NI case is already seen. The multi-rail case is a proposal. Nobody has run it.
+
+# Client, one NI. Setup of LU-21628, drop on the server ingress.
+lnetctl net show -v 3            # health and status before the load
+# 4 x 8 in the background, to silent NIDs:
+lnetctl ping --timeout 170  &
+# every 250 ms: the client nis line, and
+lnetctl net show -v 3
+# Negative control: lnet_health_sensitivity=0, repeat.
+
+For multi-rail, give the client two NIs on one LNet network and run a steady live load. Record the per-NI send counts and health every 1 s. Then send to the dead NIDs from both NIs, and then from one NI with a UDSP rule.
+
+Proposed approach (untested)
+
+	Do not lower the local NI health for a tx that the LND failed while it waited for a connection. The LND can mark such a tx with a remote status. socklnd already does this for -EHOSTUNREACH (socklnd_cb.c:364-369).
+
+	Or keep NETWORK_TIMEOUT, but skip lnet_handle_local_failure() when the local NI had successful sends to other peers in the same period.
+
+	For o2iblnd, review the -ENETDOWN code of the connect request abort. A silent peer is not a local failure.
+
+	Constraint: LU-13571 added the decrement for a failure where the LND does not know if the local or the remote NI failed. The kfilnd comments say that kfilnd does not know the cause (lnet/klnds/kfilnd/kfilnd_tn.c:697-713).
+
+Open questions
+
+	Does the local penalty move traffic off a healthy NI on a multi-rail node?
+
+	Should the DOWN status from health reach the ping buffer of a node that is not a router?
+
+	Which hstatus should each LND use for a tx that never got a connection?
+
+Related tickets
+
+	Related to LU-13571 (Gerrit 39898, ffd4523f2d). It made NETWORK_TIMEOUT lower the health of the local NI.
+
+	Related to LU-19476 (Gerrit 61825, 3f423f8d49). It applies the local health decrement on a node with one NI too, and sets the NI status from the health value.
+
+	Related to LU-21628 (lnet: messages that an LND parks during a connect hold NI tx credits). The same VM runs show both problems.
+
+	Related to LU-21058 (Gerrit 70136, urgent sends).

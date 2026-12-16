@@ -1,0 +1,176 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21631] lnet: a send to a dead peer that ends in NETWORK_TIMEOUT lowers the health of the local NI</title>
+                <link>https://jira.whamcloud.com/browse/LU-21631</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Problem"&gt;&lt;/a&gt;Problem&lt;/h3&gt;
+
+&lt;p&gt;When a send to a dead peer ends in &lt;tt&gt;LNET_MSG_STATUS_NETWORK_TIMEOUT&lt;/tt&gt;, LNet lowers the health of the local NI. The local NI did nothing wrong. &lt;tt&gt;lnet_health_check()&lt;/tt&gt; calls &lt;tt&gt;lnet_handle_local_failure(ni)&lt;/tt&gt; for this status (&lt;tt&gt;lnet/lnet/lib-msg.c:1052&lt;/tt&gt;). Each call lowers &lt;tt&gt;ni_healthv&lt;/tt&gt; by &lt;tt&gt;lnet_health_sensitivity&lt;/tt&gt; (default 100, maximum 1000). So 10 failures with no success in between bring the health to 0. At 0, LNet sets the NI status to &lt;tt&gt;LNET_NI_STATUS_DOWN&lt;/tt&gt; (&lt;tt&gt;include/linux/lnet/lib-lnet.h:1228-1236&lt;/tt&gt;).&lt;/p&gt;
+
+&lt;p&gt;socklnd, o2iblnd and kfilnd all use &lt;tt&gt;NETWORK_TIMEOUT&lt;/tt&gt; when a tx to a dead peer expires. The o2iblnd LND has a second path: an aborted connect request to a silent peer gives &lt;tt&gt;-ENETDOWN&lt;/tt&gt;, which maps to &lt;tt&gt;LOCAL_DROPPED&lt;/tt&gt; (&lt;tt&gt;o2iblnd_cb.c:2551-2552&lt;/tt&gt;). On a multi-rail node, &lt;tt&gt;lnet_get_best_ni()&lt;/tt&gt; compares health before the other criteria (&lt;tt&gt;lnet/lnet/lib-move.c:1594&lt;/tt&gt;). So LNet can move traffic off a healthy NI. Nobody has measured this effect.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Evidence"&gt;&lt;/a&gt;Evidence&lt;/h3&gt;
+
+&lt;p&gt;Full data in the first comment. Setup: master bf782e1fb7, no code change, a client with one NI, &lt;tt&gt;lnetctl ping&lt;/tt&gt; to dead peers, &lt;tt&gt;credits=16&lt;/tt&gt;, &lt;tt&gt;peer_credits=8&lt;/tt&gt;, one CPT.&lt;/p&gt;
+
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;Run&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;Dead NIDs x pings&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;Health results&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;NI status DOWN seen?&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;socklnd, unowned IP&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;4 x 8&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;27 &lt;tt&gt;remote_dropped&lt;/tt&gt;, 5 &lt;tt&gt;remote_error&lt;/tt&gt;, 0 &lt;tt&gt;network_timeout&lt;/tt&gt;&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;No&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;socklnd, silent&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;1 x 8&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;8 &lt;tt&gt;network_timeout&lt;/tt&gt;&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;No&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;socklnd, silent&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;4 x 8&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;32 &lt;tt&gt;network_timeout&lt;/tt&gt;&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;Yes, in 167 of 451 samples (250 ms), first at 62.0 s&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;o2ib, unowned IP&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;4 x 8&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;32 &lt;tt&gt;network_timeout&lt;/tt&gt;&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;Yes, in 19 of 39 samples&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;o2ib, silent&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;4 x 8&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;10 &lt;tt&gt;network_timeout&lt;/tt&gt;, 22 &lt;tt&gt;local_dropped&lt;/tt&gt;&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;Yes, in the snapshot only. 0 of 173 samples.&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;p&gt;The NI status went to DOWN only in the runs with 10 or more local-failure results.&lt;/p&gt;
+
+&lt;p&gt;The local penalty is deliberate. &lt;a href="https://jira.whamcloud.com/browse/LU-13571" title="Refine which network errors result in LNet Health activity" class="issue-link" data-issue-key="LU-13571"&gt;&lt;del&gt;LU-13571&lt;/del&gt;&lt;/a&gt; added it in 2.13.57, so that recovery finds the healthy side. &lt;a href="https://jira.whamcloud.com/browse/LU-19476" title="Have local NI status reflect LNet health" class="issue-link" data-issue-key="LU-19476"&gt;&lt;del&gt;LU-19476&lt;/del&gt;&lt;/a&gt; (2.17.0) removed the exception for a node with one NI and for a failed recovery message. So on a node with one NI, the DOWN status is new behavior from &lt;a href="https://jira.whamcloud.com/browse/LU-19476" title="Have local NI status reflect LNet health" class="issue-link" data-issue-key="LU-19476"&gt;&lt;del&gt;LU-19476&lt;/del&gt;&lt;/a&gt;. A dead peer gives no recovery answer, and local NI recovery pings succeed. Our inference is that the local NI recovers, and the next dead-peer timeouts lower it again.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Reproducer"&gt;&lt;/a&gt;Reproducer&lt;/h3&gt;
+
+&lt;p&gt;The single-NI case is already seen. The multi-rail case is a proposal. Nobody has run it.&lt;/p&gt;
+
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-java"&gt;# Client, one NI. Setup of LU-21628, drop on the server ingress.
+lnetctl net show -v 3            # health and status before the load
+# 4 x 8 in the background, to silent NIDs:
+lnetctl ping --timeout 170 &amp;lt;dead_nid&amp;gt; &amp;amp;
+# every 250 ms: the client nis line, and
+lnetctl net show -v 3
+# Negative control: lnet_health_sensitivity=0, repeat.
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;For multi-rail, give the client two NIs on one LNet network and run a steady live load. Record the per-NI send counts and health every 1 s. Then send to the dead NIDs from both NIs, and then from one NI with a UDSP rule.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Proposedapproach%28untested%29"&gt;&lt;/a&gt;Proposed approach (untested)&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;Do not lower the local NI health for a tx that the LND failed while it waited for a connection. The LND can mark such a tx with a remote status. socklnd already does this for &lt;tt&gt;-EHOSTUNREACH&lt;/tt&gt; (&lt;tt&gt;socklnd_cb.c:364-369&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;Or keep &lt;tt&gt;NETWORK_TIMEOUT&lt;/tt&gt;, but skip &lt;tt&gt;lnet_handle_local_failure()&lt;/tt&gt; when the local NI had successful sends to other peers in the same period.&lt;/li&gt;
+	&lt;li&gt;For o2iblnd, review the &lt;tt&gt;-ENETDOWN&lt;/tt&gt; code of the connect request abort. A silent peer is not a local failure.&lt;/li&gt;
+	&lt;li&gt;Constraint: &lt;a href="https://jira.whamcloud.com/browse/LU-13571" title="Refine which network errors result in LNet Health activity" class="issue-link" data-issue-key="LU-13571"&gt;&lt;del&gt;LU-13571&lt;/del&gt;&lt;/a&gt; added the decrement for a failure where the LND does not know if the local or the remote NI failed. The kfilnd comments say that kfilnd does not know the cause (&lt;tt&gt;lnet/klnds/kfilnd/kfilnd_tn.c:697-713&lt;/tt&gt;).&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Openquestions"&gt;&lt;/a&gt;Open questions&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;Does the local penalty move traffic off a healthy NI on a multi-rail node?&lt;/li&gt;
+	&lt;li&gt;Should the DOWN status from health reach the ping buffer of a node that is not a router?&lt;/li&gt;
+	&lt;li&gt;Which hstatus should each LND use for a tx that never got a connection?&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Relatedtickets"&gt;&lt;/a&gt;Related tickets&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-13571" title="Refine which network errors result in LNet Health activity" class="issue-link" data-issue-key="LU-13571"&gt;&lt;del&gt;LU-13571&lt;/del&gt;&lt;/a&gt; (Gerrit 39898, ffd4523f2d). It made &lt;tt&gt;NETWORK_TIMEOUT&lt;/tt&gt; lower the health of the local NI.&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-19476" title="Have local NI status reflect LNet health" class="issue-link" data-issue-key="LU-19476"&gt;&lt;del&gt;LU-19476&lt;/del&gt;&lt;/a&gt; (Gerrit 61825, 3f423f8d49). It applies the local health decrement on a node with one NI too, and sets the NI status from the health value.&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-21628" title="lnet: messages that an LND parks during a connect hold NI tx credits and starve sends to live peers" class="issue-link" data-issue-key="LU-21628"&gt;LU-21628&lt;/a&gt; (lnet: messages that an LND parks during a connect hold NI tx credits). The same VM runs show both problems.&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-21058" title="Client reconnect stuck behind peer tx credits during server recovery" class="issue-link" data-issue-key="LU-21058"&gt;&lt;del&gt;LU-21058&lt;/del&gt;&lt;/a&gt; (Gerrit 70136, urgent sends).&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101539">LU-21631</key>
+            <summary>lnet: a send to a dead peer that ends in NETWORK_TIMEOUT lowers the health of the local NI</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="hornc">Chris Horn</reporter>
+                        <labels>
+                    </labels>
+                <created>Wed, 16 Dec 2026 05:51:07 +0000</created>
+                <updated>Wed, 16 Dec 2026 05:51:58 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="100211">LU-21058</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="59213">LU-13571</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="92907">LU-19476</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                                <inwardlinks description="is related to">
+                                        <issuelink>
+            <issuekey id="101536">LU-21628</issuekey>
+        </issuelink>
+                            </inwardlinks>
+                                    </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i0761j:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

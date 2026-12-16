@@ -1,0 +1,128 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21634] lfs mirror verify fails with ENXIO on an erasure-coded file after truncate and resync</title>
+                <link>https://jira.whamcloud.com/browse/LU-21634</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h2&gt;&lt;a name="Environment"&gt;&lt;/a&gt;Environment&lt;/h2&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;Lustre master (base 834440df45; reproduced with a tree built from it plus a few unmerged EC patches, 2.17.62)&lt;/li&gt;
+	&lt;li&gt;osd-zfs, 10 OSTs, 1 MDT, EC enabled on the client (&lt;tt&gt;llite.*.enable_erasure_coding=1&lt;/tt&gt;)&lt;/li&gt;
+	&lt;li&gt;Found by an independent oracle test of EC resync/verify.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h2&gt;&lt;a name="Stepstoreproduce"&gt;&lt;/a&gt;Steps to reproduce&lt;/h2&gt;
+
+&lt;p&gt;Reproducer (a standalone shell script with these commands is attached):&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;export LFS_EC_OK=yes
+lfs setstripe -E 1M -c 1 -E -1 -c 2 --ec 2+1 $F   # also fails with a single component: -c 2 --ec 2+1
+printf x | dd of=$F bs=1 seek=$((4*1024*1024)) conv=notrunc
+lfs mirror resync $F
+truncate -s 1 $F
+lfs mirror resync $F
+lfs mirror verify $F; echo rc=$?
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;h2&gt;&lt;a name="Observed"&gt;&lt;/a&gt;Observed&lt;/h2&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;lfs mirror verify rc=6
+lfs mirror mirror: failed SEEK_HOLE from 1048576: No such device or address (6)
+lfs mirror mirror: failed to SEEK_DATA parity mirror=2 at ec_pos=0: ...
+lfs mirror mirror: could not verify/resync hole on parity ... range [0, 1048576): ...
+lfs mirror mirror: ec verify failed for comp 0x00020003: ...
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;h2&gt;&lt;a name="Expected"&gt;&lt;/a&gt;Expected&lt;/h2&gt;
+
+&lt;p&gt;verify returns 0: the file is 1 byte, the parity is consistent.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Analysis"&gt;&lt;/a&gt;Analysis&lt;/h2&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;After the second resync the parity mirror has st_size=1, but lseek(SEEK_DATA, 0) on it returns 1048576:&lt;br/&gt;
+  stale parity blocks beyond the new EOF are still reported as data. lseek(SEEK_HOLE, 1048576) then fails&lt;br/&gt;
+  with ENXIO because the offset is past EOF.&lt;/li&gt;
+	&lt;li&gt;The data mirror behaves correctly: SEEK_DATA(0) returns ENXIO.&lt;/li&gt;
+	&lt;li&gt;lustre/utils/liblustreapi_lseek.c llapi_data_seek() handles ENXIO from SEEK_DATA (returns EOF, length 0) but&lt;br/&gt;
+  not ENXIO from the following SEEK_HOLE, so the error is returned to&lt;br/&gt;
+  llapi_ec_verify_hole_by_seek_or_zero_content() (liblustreapi_layout.c), which fails the verify.&lt;/li&gt;
+	&lt;li&gt;Note: the check &lt;tt&gt;if (data_off &amp;gt; hole_off)&lt;/tt&gt; in llapi_data_seek() compares the failed lseek result (-1)&lt;br/&gt;
+  and is always false (dead code). It was left alone in the patch: changing it to &lt;tt&gt;offset&lt;/tt&gt; would change&lt;br/&gt;
+  behaviour for callers that rely on (EOF, 0) for offsets past EOF.&lt;/li&gt;
+	&lt;li&gt;Why the stale blocks exist: the EC resync only computes parity for [e_start, min(st_size, e_end)) of each&lt;br/&gt;
+  data component, and skips a component that starts past EOF ("This extent is past the end of the file so&lt;br/&gt;
+  we can just skip it", liblustreapi_layout.c). It never punches or truncates the parity of the range&lt;br/&gt;
+  beyond the new EOF, so parity written before the truncate stays in the parity objects. The next resync&lt;br/&gt;
+  after regrowth rewrites or punches them. (Code reading; not yet confirmed at the OSD level.)&lt;/li&gt;
+	&lt;li&gt;Verified with a build of the tree without the fix: same file, same state, unfixed lfs gives rc=6 with the&lt;br/&gt;
+  messages above, fixed lfs gives rc=0.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h2&gt;&lt;a name="Notdatacorruption"&gt;&lt;/a&gt;Not data corruption&lt;/h2&gt;
+
+&lt;p&gt;Regrow-then-degraded-read tests after the shrink returned correct data (stale parity is overwritten or&lt;br/&gt;
+punched by the resync that follows growth). This is a tool consistency problem between shrink and the&lt;br/&gt;
+next resync, not a data integrity problem.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Proposedfix"&gt;&lt;/a&gt;Proposed fix&lt;/h2&gt;
+
+&lt;p&gt;In llapi_data_seek(): if SEEK_HOLE fails with ENXIO after a successful SEEK_DATA, treat the data as lying&lt;br/&gt;
+at or past EOF and return (EOF, length 0), the same result as when SEEK_DATA itself returns ENXIO.&lt;br/&gt;
+Userspace only, no kernel change, no extra syscall on the normal path. Regression test: sanity-ec 313.&lt;/p&gt;</description>
+                <environment />
+        <key id="101542">LU-21634</key>
+            <summary>lfs mirror verify fails with ENXIO on an erasure-coded file after truncate and resync</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="thkim">Stephen Kim</reporter>
+                        <labels>
+                    </labels>
+                <created>Wed, 16 Dec 2026 09:00:28 +0000</created>
+                <updated>Wed, 16 Dec 2026 09:00:34 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                    <attachments>
+                            <attachment id="68353" name="verify-enxio-repro.sh" size="454" author="thkim" created="Wed, 16 Dec 2026 09:00:35 +0000" />
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i07627:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

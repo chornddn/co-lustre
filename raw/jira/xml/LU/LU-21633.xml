@@ -1,0 +1,170 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21633] ldiskfs: declare journal credits per handle, count shared blocks once</title>
+                <link>https://jira.whamcloud.com/browse/LU-21633</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;osd-ldiskfs computes the journal credits of a transaction handle by adding up a fixed estimate for each declared operation.  Each estimate counts the superblock, the object's inode, the quota entries, the quota file inode, and the block bitmaps and group descriptors again, although jbd2 charges a buffer only the first time it is dirtied in a transaction.  Compound handles reserve many times what they can use: on el10.2 an MDT create handle reserves 353 credits and uses about 10, an OST 1MiB write reserves 512 and uses 2, and the unlink of a 2000-stripe file reserves 61586.  Large reservations force early journal commits, make handles wait, and trigger the "credits &amp;gt; trans_max" warnings on small journals.&lt;/p&gt;
+
+&lt;p&gt;Add an ext4/ldiskfs interface similar to the OSD "declare" API.  The caller declares, before the handle starts, which inodes it will change and how (inode update, inode allocation, block mapping, xattr set, directory entry add or remove, orphan list, quota entry), and a stateful context (&lt;tt&gt;struct ext4_tcred&lt;/tt&gt;) accumulates the credits while counting shared blocks only once:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;the superblock once per handle;&lt;/li&gt;
+	&lt;li&gt;an inode table block once per object and per table block;&lt;/li&gt;
+	&lt;li&gt;a quota entry once per (type, id), and the quota file inode once per quota type.  An entry that the inode already holds is only rewritten, and an entry whose usage drops to zero is released outside the handle on kernels since v6.6;&lt;/li&gt;
+	&lt;li&gt;bitmaps and group descriptors at most once per group and per descriptor block of the filesystem;&lt;/li&gt;
+	&lt;li&gt;the old external xattr block of an inode once.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;osd-ldiskfs declares every change into this context next to the existing per-operation estimates, and starts the handle with the declared total.&lt;/p&gt;
+
+&lt;p&gt;Measured on el10.2 (4KiB blocks, single node, 10 runs each), credits reserved per handle:&lt;/p&gt;
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;handle&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;sum of estimates&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;declared&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;most used&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;MDT create&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;353&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;134&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;10&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;MDT create, non-root owner&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;719&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;280&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;11&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;MDT chown&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;572&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;264&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;8&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;MDT setxattr&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;248&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;35&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;2&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;MDT rename&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;327&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;111&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;5&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;MDT unlink&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;669&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;188&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;9&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;OST write 1MiB&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;512&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;31&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;2&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;OST first write, non-root owner&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;822&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;177&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;6&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;OST punch&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;511&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;31&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;3&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;unlink of 2000-stripe file&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;61586&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;1240&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;190&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;p&gt;The interface is developed as an ldiskfs patch (el10.2 series first) in a form intended for submission to upstream ext4, where the namespace and chown handles show similar reductions (create 63 -&amp;gt; 38, rename 69 -&amp;gt; 26).&lt;/p&gt;
+
+&lt;p&gt;This continues the work of &lt;a href="https://jira.whamcloud.com/browse/LU-1131" title="refine ldiskfs credits calculation" class="issue-link" data-issue-key="LU-1131"&gt;&lt;del&gt;LU-1131&lt;/del&gt;&lt;/a&gt;.&lt;/p&gt;
+
+&lt;p&gt;Patch in development branch LU-0000-ext4-credits.&lt;/p&gt;</description>
+                <environment />
+        <key id="101541">LU-21633</key>
+            <summary>ldiskfs: declare journal credits per handle, count shared blocks once</summary>
+                <type id="4" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11310&amp;avatarType=issuetype">Improvement</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="adilger">Andreas Dilger</assignee>
+                                    <reporter username="adilger">Andreas Dilger</reporter>
+                        <labels>
+                    </labels>
+                <created>Wed, 16 Dec 2026 08:37:41 +0000</created>
+                <updated>Wed, 16 Dec 2026 10:57:45 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>5</watches>
+                                                                            <comments>
+                            <comment id="509616" author="gerrit" created="Wed, 16 Dec 2026 10:57:45 +0000">&lt;p&gt;"Andreas Dilger &amp;lt;adilger@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/72941" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/72941&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21633" title="ldiskfs: declare journal credits per handle, count shared blocks once" class="issue-link" data-issue-key="LU-21633"&gt;LU-21633&lt;/a&gt; osd-ldiskfs: start handles with declared credits&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 8965bffe606cd195eab61b663ad4313c89169753&lt;/p&gt;</comment>
+                            <comment id="509615" author="gerrit" created="Wed, 16 Dec 2026 10:57:44 +0000">&lt;p&gt;"Andreas Dilger &amp;lt;adilger@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/72940" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/72940&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21633" title="ldiskfs: declare journal credits per handle, count shared blocks once" class="issue-link" data-issue-key="LU-21633"&gt;LU-21633&lt;/a&gt; ldiskfs: declare journal credits of a handle&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 73bd5655e4b4ef788ee135f9e0ba708bb0ca5075&lt;/p&gt;</comment>
+                    </comments>
+                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="13279">LU-1131</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i0761z:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

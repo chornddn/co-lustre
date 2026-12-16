@@ -1,0 +1,52 @@
+Key:        LU-21638
+Summary:    LFSCK dry run loops forever on a bad linkEA entry in the namespace double scan
+Link:       https://jira.whamcloud.com/browse/LU-21638
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Andrew Perepechko
+Created:    Wed, 16 Dec 2026 13:31:29 +0000
+Updated:    Wed, 16 Dec 2026 15:02:10 +0000
+
+--- Description ---
+In dry-run mode the namespace LFSCK can loop forever in the second phase: lfsck_namespace_double_scan_one() does not move to the next linkEA entry when it finds a bad one.
+
+Since LU-17010 (441902fa3d "lfsck: don't create trans in dryrun mode", 2.15.58), lfsck_namespace_shrink_linkea() returns 0 at once in dry-run mode, before it removes the entry from the in-memory linkEA (lfsck_linkea_del_buf() / lfsck_namespace_filter_linkea_entry()). Before that change it removed the entry from the buffer and returned 1 at the LPF_DRYRUN check after the lock.
+
+lfsck_namespace_double_scan_one() relies on that removal to advance: several branches of its while (ldata.ld_lee != NULL) loop call lfsck_namespace_shrink_linkea() and then continue without linkea_next_entry(), e.g. (master bf782e1fb7, lustre/lfsck/lfsck_namespace.c):
+
+	an invalid PFID or name (lfsck_namespace_unpack_linkea_entry() fails), line 3793;
+
+	a repeated linkEA entry (lfsck_namespace_filter_linkea_entry() > 0) with rc == 0, line 3814;
+
+	a lost parent while the linkEA has more entries, line 3844;
+
+	a parent that is not a directory (dt_try_as_dir() fails), line 3909.
+
+In dry-run mode the same entry is unpacked again on the next iteration, so the loop never ends. There is no stop check or reschedule point inside it, so the LFSCK assistant thread spins and a lctl lfsck_stop would wait for it.
+
+In dry-run mode lfsck_namespace_trace_update() does not add objects to the trace file, so the double scan only sees objects that an earlier real run left in the trace file, e.g. a namespace LFSCK that was stopped or interrupted and is then resumed with --dryrun. Such an object with an invalid, repeated or stale linkEA entry is enough.
+
+Found by code reading during the review of LU-21582; not reproduced. A fix could advance with linkea_next_entry() when lfsck_namespace_shrink_linkea() returns 0 in dry-run mode (or let it remove the entry from the in-memory buffer and return 1 there, as before LU-17010), and a sanity-lfsck test could resume an interrupted run with --dryrun on an object with a repeated linkEA entry (OBD_FAIL_LFSCK_LINKEA_MORE2).
+
+--- Comment (panda, Wed, 16 Dec 2026 15:02:10 +0000) ---
+Patch: https://review.whamcloud.com/72962
+
+Reproduced on master bf782e1fb7: a namespace LFSCK stopped at the start of the second stage with a repeated linkEA entry in the trace file (OBD_FAIL_LFSCK_LINKEA_MORE2), then resumed in dry-run mode, never completed; the lfsck_namespace thread spun in lfsck_namespace_filter_linkea_entry() lfsck_namespace_double_scan_one() with soft lockups, and the unmount hung.
+
+The patch makes lfsck_namespace_shrink_linkea() drop the entry from the in-memory linkEA in dry-run mode too and return 1, as before LU-17010, before it takes the lock, so the double scan moves on and nothing is written. New test sanity-lfsck test_67 fails on unpatched master and passes with the fix; the whole sanity-lfsck passes with MDSCOUNT=2.
+
+--- Comment (gerrit, Wed, 16 Dec 2026 15:01:41 +0000) ---
+"Andrew Perepechko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72962
+
+Subject: LU-21638 lfsck: move past bad linkEA entries in dry-run mode
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: c4859a45d83ce4809bfa2880129710ecac343616

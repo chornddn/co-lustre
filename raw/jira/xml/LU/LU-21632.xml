@@ -1,0 +1,185 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21632] mgs: the IR notice takes an EX lock, so target mounts wait up to the BL AST timeout behind slow clients</title>
+                <link>https://jira.whamcloud.com/browse/LU-21632</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Problem"&gt;&lt;/a&gt;Problem&lt;/h3&gt;
+
+&lt;p&gt;When a target registers, the MGS IR notify thread revokes the IR lock. &lt;tt&gt;mgs_ir_notify()&lt;/tt&gt; calls &lt;tt&gt;mgs_revoke_lock(..., MGS_CFG_T_RECOVER)&lt;/tt&gt; (&lt;tt&gt;lustre/mgs/mgs_nids.c:717&lt;/tt&gt;). It enqueues a local EX lock on the IR resource &lt;tt&gt;&lt;span class="error"&gt;&amp;#91;fsname:0x2&amp;#93;&lt;/span&gt;&lt;/tt&gt; and waits until each CR holder cancels or is evicted. The client IR log and the MDT IR log share this resource (&lt;tt&gt;lustre/mgc/mgc_request.c:55-61&lt;/tt&gt;). A waiting EX blocks every new CR on a plain resource (&lt;tt&gt;lustre/ldlm/ldlm_plain.c:147&lt;/tt&gt;, &lt;tt&gt;:157&lt;/tt&gt;), so a mounting MDT sleeps in &lt;tt&gt;mgc_process_log()&lt;/tt&gt; until the revoke ends. One slow client thus holds every later MDT mount for the full BL AST timeout. In the field this time was about 166 s, longer than the 150 s IR window.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Evidence"&gt;&lt;/a&gt;Evidence&lt;/h3&gt;
+
+&lt;p&gt;One site, about 500 clients, 22 MDSs and about 870 server NIDs, restarted all servers. The clients stayed up. Full data in the first comment.&lt;/p&gt;
+
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;Storm&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;Fact&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;1&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;The MGS IR revoke ran for 166.08 s. It sent 542 BL ASTs and evicted 482 holders.&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;1&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;20 MDTs mounted after the revoke started. Their IR CR enqueues waited 141.8-165.5 s on the MGS.&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;1&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;The MDT that waited 163 s evicted 0 of 561 clients. Two MDTs that did not wait evicted 421 and 434 clients.&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;2&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;An MDT mount waited 165.2 s for &lt;tt&gt;testfs-mdtir&lt;/tt&gt;. The MGS evicted at least 24 IR holders.&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;1797066687.715251 ldlm_request.c:273 ldlm_completion_ast() client-side enqueue returned a blocked locksleeping ... res [0x736674736574:0x2:0x0]
+1797066850.769743 ldlm_lockd.c:2530 completion ast            (pid 9767)
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;The 166 s value fits &lt;tt&gt;ldlm_bl_timeout()&lt;/tt&gt; (1.5 x 100 s) plus one 16 s AST resend. This match is an inference. We did not confirm the &lt;tt&gt;obd_timeout&lt;/tt&gt; value at the site. &lt;a href="https://jira.whamcloud.com/browse/LU-12144" title="Lustre Stuck on Recovery" class="issue-link" data-issue-key="LU-12144"&gt;&lt;del&gt;LU-12144&lt;/del&gt;&lt;/a&gt; shows the same EX lock in a field log, with 2037 references.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Reproducer"&gt;&lt;/a&gt;Reproducer&lt;/h3&gt;
+
+&lt;p&gt;Nobody ran these steps on master for this ticket. Use a separate MGS, 2 MDTs, 2 OSTs and 2 clients.&lt;/p&gt;
+
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-java"&gt;client2# lctl set_param fail_loc=0x305   # OBD_FAIL_LDLM_BL_CALLBACK_NET, keep client2 idle
+oss#     restart OST0000                 # its mount READY starts an IR revoke
+mds2#    umount + mount MDT0001 within 3 s
+# measure the MDT0001 mount time; look &lt;span class="code-keyword"&gt;for&lt;/span&gt; a blocked mdtir enqueue in the debug log
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;Expected result on master: the MDT0001 mount takes at least &lt;tt&gt;ldlm_bl_timeout()&lt;/tt&gt; on the MGS. The MGS evicts client2 one time.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Proposedapproach%28untested%29"&gt;&lt;/a&gt;Proposed approach (untested)&lt;/h3&gt;
+
+&lt;p&gt;Nobody has built or run it. It is MGS only, with no wire change.&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;Part 1: no EX lock. A new LDLM helper sends BL ASTs to the granted IR locks through &lt;tt&gt;ldlm_run_ast_work(..., LDLM_WORK_REVOKE_AST)&lt;/tt&gt;, as &lt;tt&gt;ldlm_revoke_export_work()&lt;/tt&gt; does in &lt;a href="https://jira.whamcloud.com/browse/LU-21042" title="nodemap: lock revocation cancels locks on the server only, client keeps stale locks and dentries" class="issue-link" data-issue-key="LU-21042"&gt;&lt;del&gt;LU-21042&lt;/del&gt;&lt;/a&gt;. A new CR is granted at once.&lt;/li&gt;
+	&lt;li&gt;A slow holder gets the same AST resends and the same eviction as today. The notice rule stays the same.&lt;/li&gt;
+	&lt;li&gt;Part 2: an MDT mount READY waits up to 9 s for pending IR locks to drop below max(1, ceil(1% x N)). If they stay above it, the MGS does not set &lt;tt&gt;LDD_F_IR_CAPABLE&lt;/tt&gt; (&lt;tt&gt;lustre/mgs/mgs_nids.c:807-808&lt;/tt&gt;). The target then uses the full recovery window.&lt;/li&gt;
+	&lt;li&gt;The 9 s hold stays under the 10 s READY resend limit (&lt;tt&gt;MGC_TARGET_REG_LIMIT&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;mgs_ir_exfree=0&lt;/tt&gt; restores the EX revoke as the negative control.&lt;/li&gt;
+	&lt;li&gt;Main risk: today the IR wait protects late MDTs from evictions. Part 1 alone can start all MDT windows while clients cannot reconnect, and evictions can go up (inference). Part 1 and part 2 must land together, and not before the eviction-side fixes in the links.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Openquestions"&gt;&lt;/a&gt;Open questions&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;Threshold: 1% or a count of 1? With 1%, 1 to 10 slow holders give less protection than today.&lt;/li&gt;
+	&lt;li&gt;Workers: a round with a slow holder holds one worker for up to 166 s. How many workers does the MGS need?&lt;/li&gt;
+	&lt;li&gt;Fallback if the new LDLM helpers fail review: keep the EX lock and cancel it after 8 s. Nobody has checked that a cancel of a waiting local EX is safe.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Relatedtickets"&gt;&lt;/a&gt;Related tickets&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;Must land after &lt;a href="https://jira.whamcloud.com/browse/LU-21630" title="socklnd: a silent peer holds a connd thread for the full TCP connect, so connects to live peers wait" class="issue-link" data-issue-key="LU-21630"&gt;LU-21630&lt;/a&gt; (socklnd: a silent peer holds a connd thread).&lt;/li&gt;
+	&lt;li&gt;Must land after the MDS connect-path fix for &lt;a href="https://jira.whamcloud.com/browse/LU-21599" title="lnet: LNetPrimaryNID() blocks on outstanding discovery Push ACK" class="issue-link" data-issue-key="LU-21599"&gt;LU-21599&lt;/a&gt; (MDS connect handling waits for LNet discovery).&lt;/li&gt;
+	&lt;li&gt;Must land after &lt;a href="https://jira.whamcloud.com/browse/LU-21629" title="ldlm: recovery evicts known clients at soft expiry while they still connect" class="issue-link" data-issue-key="LU-21629"&gt;LU-21629&lt;/a&gt; (ldlm: recovery evicts known clients at soft expiry).&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-21599" title="lnet: LNetPrimaryNID() blocks on outstanding discovery Push ACK" class="issue-link" data-issue-key="LU-21599"&gt;LU-21599&lt;/a&gt; (Gerrit 72878, LNetPrimaryNID does not wait for the discovery push).&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-21042" title="nodemap: lock revocation cancels locks on the server only, client keeps stale locks and dentries" class="issue-link" data-issue-key="LU-21042"&gt;&lt;del&gt;LU-21042&lt;/del&gt;&lt;/a&gt; (master eaa3c3d122, revoke export locks with a blocking AST and no writer lock). Same LDLM pattern.&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-12144" title="Lustre Stuck on Recovery" class="issue-link" data-issue-key="LU-12144"&gt;&lt;del&gt;LU-12144&lt;/del&gt;&lt;/a&gt; (an IR EX lock on the MGS waited more than 300 s).&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-10674" title="MGS very unstable in 2.10.x" class="issue-link" data-issue-key="LU-10674"&gt;&lt;del&gt;LU-10674&lt;/del&gt;&lt;/a&gt; (an MGC CR lock waited behind the IR EX lock).&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-21358" title="Pingless clients are evicted when one client does not cancel the IR lock" class="issue-link" data-issue-key="LU-21358"&gt;LU-21358&lt;/a&gt; (Gerrit 71933, 71934, 71935, early IR log read in the MGC).&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-16564" title="Remove FL_CANCEL_ON_BLOCK" class="issue-link" data-issue-key="LU-16564"&gt;LU-16564&lt;/a&gt; (Gerrit 50028) and &lt;a href="https://jira.whamcloud.com/browse/LU-17493" title="restore LDLM cancel on blocking callback" class="issue-link" data-issue-key="LU-17493"&gt;LU-17493&lt;/a&gt; (Gerrit 59862), review history of cancel-on-block.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101540">LU-21632</key>
+            <summary>mgs: the IR notice takes an EX lock, so target mounts wait up to the BL AST timeout behind slow clients</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="hornc">Chris Horn</reporter>
+                        <labels>
+                    </labels>
+                <created>Wed, 16 Dec 2026 05:51:22 +0000</created>
+                <updated>Wed, 16 Dec 2026 05:52:12 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                <issuelinks>
+                            <issuelinktype id="10120">
+                    <name>Blocker</name>
+                                                                <inwardlinks description="is blocked by">
+                                        <issuelink>
+            <issuekey id="101506">LU-21599</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="101538">LU-21630</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="101537">LU-21629</issuekey>
+        </issuelink>
+                            </inwardlinks>
+                                    </issuelinktype>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="101082">LU-21358</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="55322">LU-12144</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="100190">LU-21042</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="50844">LU-10674</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="80489">LU-17493</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="74717">LU-16564</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i0761r:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

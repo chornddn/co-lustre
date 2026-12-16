@@ -1,0 +1,146 @@
+Key:        LU-21593
+Summary:    llite: failed striped write still stores data and grows the file
+Link:       https://jira.whamcloud.com/browse/LU-21593
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Hongchao Zhang
+Created:    Tue, 15 Dec 2026 10:47:08 +0000
+Updated:    Tue, 15 Dec 2026 14:17:33 +0000
+
+--- Description ---
+Summary
+
+A write() that fails with -EDQUOT on a file striped over more than one OST
+
+can still store data on the OSTs that had room, extend the file and leave a
+
+hole in front of it.  The caller is told that nothing was written: the write
+
+returns -1/EDQUOT and dd reports "0 bytes copied".  A file on a single OST is
+
+not affected, because its write is one RPC and either succeeds or fails as a
+
+whole.
+
+Affected: master and b2_16 (the code is the same in both).
+
+How it happens
+
+	LOV splits the write into one RPC per stripe chunk (lov_io_rw_iter_init()
+
+  advances one chunk at a time for a non-append IO) and parallel DIO submits
+
+  each chunk without waiting for the previous one (parallel_dio is on by
+
+  default).  All chunks of the write are in flight at the same time.
+
+	Each OST checks the quota of its own chunk when the RPC arrives, so the set
+
+  of chunks that succeed is not a prefix of the write.  Which OSTs win
+
+  depends on when their RPCs arrive and how much quota each one has left.
+
+	The chunks that succeeded are stored, and their stripe objects are longer
+
+  than before.  st_size is the largest size among the stripe objects
+
+  (lov_merge_lvb_kms() sets cat_size to the max), so the file grows to the end
+
+  of the last chunk that was stored and everything before it is a hole.
+
+  Readers get zeros there and no error.
+
+	The error path drops the byte count: ll_file_io_generic() sets result = 0
+
+  when cl_sync_io_wait_recycle() returns an error, so the syscall returns
+
+  EDQUOT with no hint that part of the data was stored.  io>ci_bytes counts
+
+  submitted bytes, not stored ones, so it cannot be used as a short count
+
+  either.
+
+Steps to reproduce
+
+4 MDTs, 8 OSTs, ldiskfs, client and server 2.16, uid 70100 not in any tenant
+
+range, quota enabled on the MDT and the OSTs:
+
+M=/mnt/lustre; D=$M/edq4; mkdir -p $D; chown qc1 $D
+head -c 4194304 /dev/urandom > /tmp/pat4m
+lfs setstripe -c 1 $D/s1_pwrite
+lfs setstripe -c -1 -S 64K $D/wide64k_pwrite
+u=$(lfs quota -q -u 70100 $M | awk '{gsub(/\*/,"",$2);print $2}')
+lfs setquota -u 70100 -B $((u+2048)) $M   # 2 MiB of room for a 4 MiB write
+su qc1 -c "dd if=/tmp/pat4m of=$D/wide64k_pwrite bs=4M count=1 oflag=direct conv=notrunc"
+lctl set_param -n ldlm.namespaces.*osc*.lru_size=clear
+echo 3 > /proc/sys/vm/drop_caches
+stat -c %s $D/wide64k_pwrite
+
+Expected behaviour
+
+The write fails with -EDQUOT and the file is unchanged.  If part of the data
+
+was stored, the write returns a short byte count and st_size matches it.
+
+Actual behaviour
+
+dd: error writing 'wide64k_pwrite': Disk quota exceeded
+0+0 records out
+0 bytes copied
+size after: 3801088
+
+3801088 is 58 x 64K chunks, and the 64K chunk map is
+
+DD000000DD000000DD000000DD000000DD000000DD000000DD000000DD: the two OSTs that
+
+had quota stored their chunk in every 512K round, the other six are holes:
+
+data=16 zero=42 other=0
+
+The same happens with 8 x 1M stripes (size grows to 1048576), with O_DIRECT
+
+append (196608) and with buffered append.  The -c 1 control file stays at size
+
+0 in every run.  Project quota behaves the same way.
+
+Impact
+
+	Every reader, on any client, sees the larger file and reads zeros where the
+
+  hole is, with no error.
+
+	After the error the application frees space and repeats the append.  The
+
+  retry goes after the data left by the failed write and returns success, so a
+
+  duplicated or partial record stays in the file: a 139264-byte prefix plus
+
+  one 4 MiB record is 4456448 bytes instead of 4333568.
+
+	An application that resumes from st_size after the error carries the hole
+
+  forward.
+
+The stored part of the failed write is also charged to the quota of the user,
+
+which is consistent with what reached the disks, not an extra problem.
+
+Fix
+
+The OSTs cannot take back what they stored, so the fix is on the client: when
+
+an extending write fails and the file grew, truncate the file back to the size
+
+it had before the write, and still return -EDQUOT.  Data stored below the old
+
+EOF is not taken back; that needs the quota of every stripe reserved before any
+
+data is sent, which is a separate and much larger change.
+
+A subtest for sanity-quota goes with the fix.  Two OSTs are enough to
+
+reproduce: the failed write only needs to fill one of them.

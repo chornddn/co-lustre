@@ -1,0 +1,321 @@
+Key:        LU-21589
+Summary:    TCU - DATA LOSS: Deleted files from live namespace directory bypass Trash Can and are permanently removed on filename collision when name length >= 239 bytes
+Link:       https://jira.whamcloud.com/browse/LU-21589
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Xiyang Wang
+Reporter:   Xiyang Wang
+Created:    Tue, 15 Dec 2026 04:52:05 +0000
+Updated:    Wed, 16 Dec 2026 08:27:50 +0000
+
+--- Description ---
+Summary
+
+When a filename length is 239 bytes or more (within a 255-byte NAME_MAX limit) and if a name collision occurs in .Trash, TCU cannot append a timestamp suffix without exceeding NAME_MAX. Instead of failing or preserving the file safely, TCU permanently deletes the file without Trash preservation while rm exits with 0 and shows no client warning. Its a DATA LOSS situation with no error/warning to the user despite TCU is enabled.
+
+Expected Behavior
+
+	Full NAME_MAX support: Support any valid filename length up to NAME_MAX (255 bytes) without a lower 239-byte collision limit.
+
+	Safe collision handling: Generate a unique .Trash entry while preserving the original filename, or if no safe name can be formed, we must fail with an explicit error, log the reason, and leave the file untouched in the live namespace.
+
+	No silent bypass: Never permanently delete a file without Trash preservation while reporting success.
+
+Under no circumstances should TCU silently delete a file without Trash Can preservation while returning UNLINK operation as success.
+
+ 
+
+Impact
+
+Data loss: Breaks TCU's core retention guarantee—rm succeeds (rc=0) with no warning while the file is permanently deleted instead of saved in .Trash.
+
+Steps to Reproduce
+
+	Enable TCU:
+
+lctl get_param mdd.*.trash_can_enable
+
+Verify that TCU is enabled on all MDTs.
+
+	Create a directory:
+
+mkdir -p /lustre/x2es5051/client/tcu_collision_239
+
+	Verify the filesystem filename limit:
+
+getconf NAME_MAX /lustre/x2es5051/client/tcu_collision_239
+
+Expected: 255
+
+	Generate a filename containing exactly 239 characters:
+
+NAME=$(printf '%0239d' 0 | tr '0' 'c')
+
+F=/lustre/x2es5051/client/tcu_collision_239/$NAME
+
+	Create the first file:
+
+echo "FIRST_FILE_CONTENT" > "$F"
+
+	Delete the first file:
+
+rm "$F"
+
+Expected: First file is preserved in .Trash.
+
+	Wait for timestamp separation:
+
+sleep 2
+
+	Recreate the same filename with different content:
+
+echo "SECOND_FILE_CONTENT" > "$F"
+
+	Delete the second file:
+
+rm "$F"
+
+Actual: rm returns success (exit code 0).
+
+	Inspect the Trash directory:
+
+ls -lai /lustre/x2es5051/client/tcu_collision_239/.Trash
+
+Actual: Only one entry exists instead of two.
+
+	Repeat the same test with filename lengths of 238 and 240 bytes to compare behavior.
+
+ 
+
+Actual Results
+
+	First deletion succeeds and the file is preserved in .Trash.
+
+	Second file is successfully recreated with the same filename.
+
+	Second deletion returns exit code 0.
+
+	TCU fails to generate a unique Trash entry name because the timestamp suffix exceeds NAME_MAX.
+
+	Only one entry remains in .Trash.
+
+	MDT logs indicate that the second file was deleted without Trash Can preservation.
+
+ 
+
+TEST RUN OUTPUT 
+
+ 
+
+ 
+
+{{[root@swift-126 ~]# MNT=/lustre/x2es5051/client
+
+[root@swift-126 ~]# D="$MNT/tcu_collision_240_manual"
+
+[root@swift-126 ~]# mkdir -p "$D"
+
+[root@swift-126 ~]#
+
+[root@swift-126 ~]# NAME=$(printf '%0240d' 0 | tr '0' 'c')
+
+[root@swift-126 ~]# F="$D/$NAME"
+
+[root@swift-126 ~]#
+
+[root@swift-126 ~]# echo "Filename length: ${#NAME}"
+
+Filename length: 240
+
+[root@swift-126 ~]# getconf NAME_MAX "$D"
+
+255
+
+[root@swift-126 ~]# echo "FIRST_FILE_CONTENT" > "$F"
+
+[root@swift-126 ~]#
+
+[root@swift-126 ~]# md5sum "$F"
+
+e3e70faa3a48e986a967218174c05ed9  /lustre/x2es5051/client/tcu_collision_240_manual/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+
+[root@swift-126 ~]#
+
+[root@swift-126 ~]# rm "$F"
+
+rm: remove regular file '/lustre/x2es5051/client/tcu_collision_240_manual/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'? y
+
+[root@swift-126 ~]#
+
+[root@swift-126 ~]# ls -la "$D/.Trash"
+
+total 12
+
+drwxr-xr-x. 2 root root 4096 Dec 11 07:40 .
+
+drwxr-xr-x. 2 root root 4096 Dec 11 07:40 ..
+
+rw-rr-. 1 root root   19 Dec 11 07:40 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+
+[root@swift-126 ~]# echo "SECOND_FILE_CONTENT" > "$F"
+
+[root@swift-126 ~]#
+
+[root@swift-126 ~]# md5sum "$F"
+
+08a670dc0ebde5c00023ea6d9722adc8  /lustre/x2es5051/client/tcu_collision_240_manual/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+
+[root@swift-126 ~]#
+
+[root@swift-126 ~]# rm "$F"
+
+rm: remove regular file '/lustre/x2es5051/client/tcu_collision_240_manual/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'? y
+
+[root@swift-126 ~]# ls -lai "$D/.Trash"
+
+total 12
+
+180144035879459536 drwxr-xr-x. 2 root root 4096 Dec 11 07:40 .
+
+180144036047247568 drwxr-xr-x. 2 root root 4096 Dec 11 07:42 ..
+
+180144036047247569 rw-rr-. 1 root root   19 Dec 11 07:40 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+
+[root@swift-126 ~]#
+
+[root@swift-126 ~]# find "$D/.Trash" -maxdepth 1 -type f -ls
+
+180144036047247569      4 rw-rr-   1  root     root           19 Dec 11 07:40 /lustre/x2es5051/client/tcu_collision_240_manual/.Trash/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+
+[root@swift-126 ~]# ls -lrt $D
+
+total 0}}
+
+ 
+
+ 
+
+Performed Boundary Test and here is the matrix
+
+Boundary Test Results
+
+Filesystem NAME_MAX = 255 bytes.
+
+ 
+
+ 
+
+Original filename length
+First delete RC
+Second delete RC
+Trash entries
+Result
+
+225
+0
+0
+2
+PASS
+
+230
+0
+0
+2
+PASS
+
+235
+0
+0
+2
+PASS
+
+236
+0
+0
+2
+PASS
+
+237
+0
+0
+2
+PASS
+
+238
+0
+0
+2
+PASS
+
+239
+0
+0
+1
+FAIL
+
+240
+0
+0
+1
+FAIL
+
+ 
+
+ 
+
+ 
+
+MDT Server Log Evidence
+
+ 
+
+ 
+
+ 
+
+{{[Fri Dec 11 12:42:49 2026] Lustre: 113247:0:(mdd_trash.c:1822:mdd_trash_name_check()) x2es5051-MDD0001: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' (240) deleted without Trash Can, name exists in [0x280000bd3:0x1ad0:0x0] and is too long to append timestamp: rc = -36
+
+[Fri Dec 11 12:58:46 2026] Lustre: 41841:0:(mdd_trash.c:1822:mdd_trash_name_check()) x2es5051-MDD0001: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' (240) deleted without Trash Can, name exists in [0x280000bd3:0x1ad4:0x0] and is too long to append timestamp: rc = -36}}
+
+ 
+
+ 
+
+TEST Environment
+ 
+
+ 
+
+Component
+Details
+
+Client node
+swift-126
+
+server nodes
+10.36.82. [ 181, 182,183 & 184 ]
+
+Lustre mount
+/lustre/x2es5051/client
+
+Filesystem
+x2es5051
+
+MDT count
+4
+
+TCU configuration
+Enabled on all four MDTs
+
+Client OS
+Rocky Linux release 8.10
+
+Kernel version
+Server : 6.12.0-124.56.1.el10_1_lustre.ddn1.x86_64
+
+Client: 4.18.0-553.56.1.el8_10.x86_64
+
+Lustre / EXA version
+2.16.0_ddn64_beta4 / EXAScaler SFA Rocky 7.0.0-2026121004

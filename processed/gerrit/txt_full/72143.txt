@@ -1,5 +1,5 @@
 Change:     72143
-Subject:    LU-12669 ptlrpc: have LNet time out a silent server
+Subject:    LU-12669 ptlrpc: give up one RPC to a silent server
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72143
 Change-Id:  I5ac4d91ba8d34e1087813fddd2b5eba230aed882
 Project:    fs/lustre-release
@@ -7,103 +7,89 @@ Branch:     master
 Status:     NEW
 Owner:      Maximilian Dilger
 Created:    2026-12-05 20:18:40.000000000
-Updated:    2026-12-14 03:47:12.000000000
-Patch Set:  4
-Insertions: +1696
-Deletions:  -22
-Comments:   51 (14 unresolved)
+Updated:    2026-12-16 13:05:46.000000000
+Patch Set:  5
+Insertions: +948
+Deletions:  -78
+Comments:   64 (23 unresolved)
 
 --- Labels ---
-  Code-Review: Serguei Smirnov: -1; patrick bot: -1
+  Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: Maloo: -1; jenkins: +1
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Andreas Dilger, Gerrit AI review for Lustre
   REVIEWER: Chris Horn, Serguei Smirnov, Timothy Day, patrick bot
 
 --- Commit Message ---
-LU-12669 ptlrpc: have LNet time out a silent server
+LU-12669 ptlrpc: give up one RPC to a silent server
 
-When an OSS dies, a read whose bulk was half received holds its
-reader until LNet closes the socket: sock_timeout (50 s) or TCP
-keepalive.  A read abandoned at its soft deadline also leaves the
-import connected, and requests with no soft deadline, such as lock
-enqueues, wait out their RPC timeout, 16 s or more, even after the
-import is failed.
+When an OSS dies, a no-delay lock enqueue of an EC read, or a
+read with no soft deadline, waits out its RPC timeout: 16 s or
+more, 150 s seen for a bulk read, also after the import was
+disconnected.  A reply or bulk the client is part way through
+receiving holds its request until the LND closes the connection
+(50 s), even once it timed out.  The reader could have rebuilt
+the stripe from parity all that time.
 
-Add LNetPeerTimeout(), which closes each connection with a peer
-that has a message received in part, or data not acknowledged,
-and has heard nothing from that peer for the given seconds, and
-fails messages that waited that long for a connection.  While
-waits on other peers of the same net stall too, it times out none,
-as that is likelier the node's own NIC or host.  If none has
-stalled that long yet, the LND keeps checking every second until
-one could have, and reports back; LNetPeerTimeoutCancel() ends
-that early.  Only ksocklnd implements this, so it acts only for a
-server on a socklnd net the node is attached to: other LNDs
-return -EOPNOTSUPP, a routed server -ENETUNREACH.
+Do not time out the connection to notice it: a reset inside the
+TCP backoff also hits every other request on it.  Give up the one
+request instead, and leave the connection and the import alone:
 
-ptlrpc asks when a read is abandoned at its soft deadline, and
-once a second while LNet still holds its buffers, when an OST
-request has waited peer_stall_timeout for its reply, and when an
-import is lost.  If LNet timed out the server, the import fails
-and the OST requests still waiting for a reply expire at once.
-Only OSC imports ask while a request waits.  The watch holds an
-import reference and is ended when the import is invalidated, so
-it cannot keep an OSC device past its unmount.
-peer_stall_timeout sets the silence, 2 s by default, 0 to disable.
-A slow server, or a lock held by another client, still sends and
-acknowledges, so it keeps its connections.
+- lnet: LNetMDUnlinkAbort() unlinks a MD and has the LND give up
+  a message it is part way through receiving into it (new LND op
+  lnd_abort_recv).  ksocklnd finalizes it with -ECANCELED, skips
+  the rest of its payload and keeps the connection; other LNDs
+  behave as before.  ptlrpc unlinks the reply and the bulk of a
+  request that timed out this way.
 
-Also fix two cases that still kept I/O waiting after the server
-was timed out or lost:
+- osc: a no-delay lock enqueue of an EC read that parity can
+  stand in for gets a soft deadline, from the latency of small
+  reads on that OST (slow_read_pct, slow_read_min_ms), as do the
+  glimpse of such a read and the enqueues of a reconstruction.
+  An enqueue is granted without disk I/O, so unlike a read this
+  also holds on a loaded OST.
 
-- Bulk resend, on the server.  A client that reconnects while an
-  OST_READ or OST_WRITE is in target_bulk_io() resends it at once.
-  The server dropped the resend as a duplicate of the request in
-  progress, but that request sees the reconnect, aborts its bulk
-  and sends no reply, so the client waited a whole RPC timeout
-  before it resent again.  Mark a request while it is in
-  target_bulk_io(), and do not count a marked request of an older
-  connection as the resend's request in progress.  The mark is
-  dropped under exp_rpc_lock only if no reconnect was seen, so a
-  request that goes on to commit and reply still makes its resend
-  a duplicate.  A reconnect before the request reaches
-  target_bulk_io() is not covered.
+- osc: an OST that leaves such an enqueue unanswered is marked
+  silent (IMPF_SILENT).  EC reads take it for unreachable and
+  rebuild from parity, no-delay requests are not sent to it, and
+  those already waiting on it are abandoned as at a soft deadline
+  (ptlrpc_abandon_nodelay()), also when the import disconnects.
+  A ping with the usual RPC timeout follows: any reply ends the
+  mark, else the ping times out and disconnects the import.
 
-- EC reads.  lov_ec_io_route() sent a read down the wait path,
-  which clears ci_ndelay, in two cases where parity could rebuild
-  the stripe, so the read waited until the OSS came back: a stripe
-  that was only slow-marked on an OST that was in fact dead, and a
-  dead stripe whose parity OSTs were slow-marked.  Return
-  LOV_EC_WAIT_SLOW for the first and keep the read no-delay with
-  no soft deadline, so a dead OST fails it at its hard timeout and
-  the restart rebuilds the stripe.  Decide a dead stripe with the
-  parity on reachable OSTs, here and in CIT_EC_RD.
+- osc: a no-delay read with no soft deadline, as to a loaded
+  OST, and a read abandoned at its soft deadline do not tell a
+  loaded OST from a dead one.  While such a read waits, and after
+  one is abandoned, a ping with the enqueue's soft deadline finds
+  out, unless the OST answered something that second.
 
-CosmoFlow on EC 4+2, 3 clients, one OSS powered off mid-epoch: all
-clients back at full rate after 2.8 to 3.7 s in three runs, against
-51.1 s with peer_stall_timeout=0.  An OSS that stops sending part
-way through an abandoned read is timed out 1.8 to 2.9 s after it
-went silent, against 37.6 s.  A client that stops receiving for
-3 s times out no server.  A live OSS cut off for 1.5 to 5 s, which
-is timed out and reconnects, costs a plain-file read 2.1 to 8.8 s;
-without the bulk resend fix it cost 19 to 67 s.
+- osc: only one server at a time is held silent or disconnected.
+  When a second one stops answering it is more likely the
+  client's own network, and an EC read told that two servers are
+  gone waits for all its stripes, on a dead one until it is back.
 
-Add recovery-small test_164a to test_164e for the LNet timeout
-(silent OSS, OSS silent part way through an abandoned read, busy
-OSS kept, client that cannot receive, no import kept past an
-unmount), test_165a and test_165b for the resend of a bulk read
-and write, and sanity-ec test_54ja and test_54jb for the two EC
-cases.
+With the change before this one, on 3 clients and 8 OSSes over
+TCP, CosmoFlow reading EC 4+2 files with one OSS powered off
+mid-epoch: no client stops for a second in 7 of 7 runs (61 s
+without the patch, 3 s with the connection timeout of the earlier
+patch sets).  With OSTs reported as rotational, the 2 s default of
+slow_read_min_ms applies and the clients stop for about 4 s.
+
+With the path to one OSS cut for 2.5 s and 5 s under lfs find, a
+plain read, an EC read and a direct write: no error.  The EC read
+stops for 0.3 to 1 s, or for the whole cut if the plain reads fill
+max_rpcs_in_flight of that OSC: reads still queued in the OSC are
+not abandoned.
+
+Add recovery-small test_164a: an EC read does not wait for the
+lock of a stripe on an OSS that went silent, and test_164b: one
+whose bulk an OSS stops sending part way through is rebuilt from
+parity, and the client keeps its connection to that OSS.
 
 Test-Parameters: osscount=2 ostcount=4 testlist=recovery-small env=ONLY=164,ONLY_REPEAT=5
-Test-Parameters: testlist=recovery-small env=ONLY=165,ONLY_REPEAT=20
-Test-Parameters: ostcount=8 testlist=sanity-ec env=ONLY="54ja 54jb",ONLY_REPEAT=5
 Test-Parameters: ostcount=8 testlist=sanity-ec
-Fixes: da6a28fc59a7 ("LU-793 ptlrpc: allow client to reconnect with RPC in progress")
-Fixes: b910f1fbd870 ("LU-12669 lov: slow and dead OST detection for degraded reads")
 Assisted-by: ClaudeCode:claude-opus-5.5 llm_code_and_review_tools
 Assisted-by: ClaudeCode:claude-fable-5.2 llm_code_and_review_tools
 Signed-off-by: Maximilian Dilger <mdilger@whamcloud.com>
@@ -803,3 +789,162 @@ Failed optional test review-ldiskfs-ubuntu on RHEL 8.10 / x86_64, Ubuntu 26.04 /
 Patch Set 4:
 
 Failed optional test review-dne-part-9 on RHEL 10.2 / x86_64 uploaded by Trevis Autotest from trevis-155vm275: https://testing.whamcloud.com/test_sessions/e00ad33f-9d98-43d1-9351-0de962a108ac ran 11 tests.  1 tests failed: racer.
+
+--- Message (Maximilian Dilger, 2026-12-14 22:02:06.000000000) ---
+Patch Set 4:
+
+(1 comment)
+
+--- Message (Maximilian Dilger, 2026-12-16 10:20:19.000000000) ---
+Uploaded patch set 5.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Maximilian Dilger, 2026-12-16 10:20:32.000000000) ---
+Patch Set 5:
+
+(1 comment)
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-16 10:24:18.000000000) ---
+Patch Set 5:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-16 10:24:42.000000000) ---
+Patch Set 5:
+
+(2 comments)
+
+2 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (Andreas Dilger, 2026-12-16 11:52:48.000000000) ---
+Patch Set 5:
+
+(9 comments)
+
+--- Message (jenkins, 2026-12-16 13:05:02.000000000) ---
+Patch Set 5: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140014/ : SUCCESS
+
+--- Message (Maloo, 2026-12-16 13:05:46.000000000) ---
+Patch Set 5:
+
+#### The following sessions will be run for Build 140014 (patch #5):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.7-x86_64/el9.7-x86_64/zfs/zfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140014&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140014#redirect

@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Miro Nikolov
 Reporter:   Miro Nikolov
 Created:    Fri, 6 Nov 2026 18:36:37 +0000
-Updated:    Mon, 14 Dec 2026 19:00:42 +0000
+Updated:    Wed, 16 Dec 2026 01:38:40 +0000
 Links:      Related: is related to  LU-20359; Related: is related to LU-19199
 
 --- Description ---
@@ -82,6 +82,59 @@ Benchmark Results (3,000 Clients x 11 DNE MDTs, 10 Dead Clients)
  420.93 ms 
  15.94 ms 
  26.4x
+
+--- Comment (JIRAUSER19596, Wed, 16 Dec 2026 01:38:40 +0000) ---
+Yes will do, thank you!
+
+--- Comment (adilger, Tue, 15 Dec 2026 23:17:55 +0000) ---
+Hi mironikolov, I don't see your account in Gerrit to add you as a reviewer on the 72724 patch that adds the on-disk format for maint_data.  You can create a new Gerrit account on your own, but you need to email info@whamcloud.com to allow pushing patches (which I'm assuming you will want to also do for this ticket).
+
+--- Comment (adilger, Tue, 15 Dec 2026 00:46:31 +0000) ---
+mironikolov, sorry for the long delay in getting back to you on this. I was fully occupied with the 2.18 release and this slipped off my plate.
+
+The on-disk format we use to keep client NIDs for maintenance mode (LU-20359) is in https://review.whamcloud.com/72724 ("LU-20359 idl: define maint_data on-disk format"). It defines the maint_data file, whose OID (MAINT_DATA_OID = 4127) and OBD_INCOMPAT_MAINT flag are already reserved in master by https://review.whamcloud.com/68759 ("LU-20359 idl: reserve certified maintenance constants"). Please use this file for the client NIDs in your patch rather than adding a separate client_nids object, so that the two features share one file. Note that the OID 4126 proposed here is already used by FAILURE_DOMAIN_OID in master.
+
+Format
+
+#define LR_MAINT_MAGIC		0x4D41494E /* "MAIN" */
+
+struct lr_maint_data_header {
+	__u32 lmh_magic;	/* LR_MAINT_MAGIC */
+	__u32 lmh_client_count;	/* number of lr_maint_client records */
+	__u32 lmh_client_size;	/* sizeof(struct lr_maint_client) */
+	__u32 lmh_header_size;	/* sizeof(struct lr_maint_data_header) */
+	__u32 lmh_padding[12];
+};
+
+enum lr_maint_client_flags {
+	LR_MAINT_HINT_CAPABLE	= 0x00000001, /* decodes LDLM_MAINT_HINT */
+	LR_MAINT_PEER		= 0x00000002, /* server peer (OSP) */
+	LR_MAINT_CERTIFIED	= 0x00000004, /* clean at maintenance quiesce */
+};
+
+struct lr_maint_client {
+	struct obd_uuid	lmc_uuid;	/* copy of lcd_uuid for this slot */
+	__u32		lmc_flags;	/* enum lr_maint_client_flags */
+	struct lnet_nid	lmc_nid;	/* client NID, LNet wire format */
+};
+
+Both structs are 64 bytes (lmc_uuid at offset 0, lmc_flags at 40, lmc_nid at 44). Record N, at lmh_header_size + N * lmh_client_size, belongs to last_rcvd client slot N (ted_lr_idx). An empty lmc_uuid marks an unused slot. Header fields and lmc_flags are little-endian. lmc_nid is kept in struct lnet_nid wire format, so it holds IPv6 and other large NIDs. Both struct sizes are stored in the header so either struct can grow; readers should step through records at the on-disk size. New fields are added at the end of each struct, with lmh_client_size giving the record size.
+
+How the two modes share the file
+
+Normal operation (what this ticket needs). The file is an opportunistic cache used to contact clients after an unplanned restart:
+
+	Update a client's record when it connects, disconnects or changes NID. This does not need to be a sync write, or to be in the same transaction as last_rcvd: clients already update last_rcvd lazily on connect.
+
+	A record is valid only while its lmc_uuid matches lcd_uuid of the same last_rcvd slot. A stale or missing record only means a client is not notified and falls back to the normal recovery timeout, so no stronger consistency is needed.
+
+	Before using lmc_nid, check that NID_BYTES(&lmc_nid) , since LNet trusts nid_size as a length. Treat any bad header or record as "no NID", never as a mount error.
+
+Maintenance mode (LU-20359). Before a planned restart, the target quiesces its clients and marks the clients that confirmed they are clean with LR_MAINT_CERTIFIED, then sets OBD_INCOMPAT_MAINT in last_rcvd. LR_MAINT_CERTIFIED is honoured only while that flag is set, and the flag is cleared when recovery completes. This is the extra gate between the two modes: normal operation never sets the incompat flag, so its lazily updated records can never be taken as a certified set.
+
+The LU-20359 code currently writes the whole file in one pass at the quiesce: all records first, then the header last in a sync transaction. Writing the header last is only a safeguard against using a partly written file, not something the format requires. That code could be changed to work with a file that is always present. The one requirement is that before setting OBD_INCOMPAT_MAINT in last_rcvd (or in the same transaction), the maintenance code must synchronously overwrite or zero any stale records in the file, so that no out-of-date record or LR_MAINT_CERTIFIED flag is honoured after the restart. When LU-20359 lands next to the lazily updated cache, its code will need to do that.
+
+At recovery, our code sends a one-way LDLM_MAINT_HINT RPC to each certified client that has not reconnected yet, at its saved NID, so that it reconnects immediately instead of waiting for its import to retry. The probes in this ticket would use the saved NIDs in the same way.
 
 --- Comment (JIRAUSER19596, Mon, 14 Dec 2026 19:00:42 +0000) ---
 adilger could you please point me to the patch that you mentioned. I want to integrate it in my changes.

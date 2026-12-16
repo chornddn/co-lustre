@@ -1,0 +1,63 @@
+Key:        LU-21587
+Summary:    mdc: reopen committed files from a compact open record
+Link:       https://jira.whamcloud.com/browse/LU-21587
+Type:       Improvement
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Andreas Dilger
+Created:    Tue, 15 Dec 2026 00:58:18 +0000
+Updated:    Tue, 15 Dec 2026 06:45:24 +0000
+Links:      Related: is related to  LU-20993; Related: is related to  LU-3290; Related: is related to  LU-9514; Related: is related to  LU-5703; Related: is related to  LU-21520; Related: is related to  LU-15250; Related: is related to  LU-16741; Related: is related to  LU-20869
+
+--- Description ---
+For every open file, the client keeps the original MDS_OPEN request on the import replay list until the file is closed, even long after the open has committed on the MDT. That request is replayed as-is if the MDT restarts.
+
+This costs about 1.86KB of client memory per open file: the 832-byte struct ptlrpc_request plus a 1024-byte request buffer (the 648-760 byte message rounded up by null_alloc_reqbuf()). The reply buffer is already freed early (LU-9514). That is the largest single item in the ~9.7KB the client uses per open file. With 100000 files open (sanity test_51f since LU-20869), the saved opens alone are about 186MB, and 3GB test VMs ran out of memory during 2.18 smoke testing.
+
+Keeping exact copies of old RPCs for hours, days or weeks also means the RPC format at replay time is the one from when the file was opened. That complicates upgrades, and it keeps committed opens on the replay list, where they slow down ptlrpc_free_committed() (LU-16741).
+
+Proposal
+
+Once an open has committed, drop the saved request and keep only a compact record of the open in the file handle: FID, open flags, open handle cookie, lease and layout version, about 100 bytes. During recovery, generate a new open-by-FID RPC from that record, in the current RPC format, instead of replaying the saved one. Uncommitted opens still replay the saved request as today.
+
+This was part of the "Simplified Interoperability" design (https://wiki.lustre.org/Simplified_Interoperability#MDS_OPEN_request_replay) described in LU-5703. The same handle-based reopen is needed by:
+
+	LU-5703 (quiesce client mountpoints): clients detach from their open files before a server restart and reopen them afterwards.
+
+	LU-3290 (disallow RPCs with old client XIDs) and LU-15250 (RPC replay signature): no years-old RPC is ever resent.
+
+	LU-20993: a failed open replay, or one without md_open_data, can be dropped instead of being replayed again at every MDT restart.
+
+Transno and XID of the reconstructed open
+
+Transno: keep the original open transno in the compact record (8 bytes) and send it in the reconstructed request with MSG_REPLAY.
+
+	Server: a committed open has a transno at or below the MDT's obd_last_committed, and obd_next_recovery_transno starts at obd_last_committed + 1. So target_queue_recovery_request() handles it immediately and never puts it in the transno-ordered obd_req_replay_queue. Committed opens are not ordered against each other on the server today.
+
+	Client: the only ordering needed is the existing one in ptlrpc_replay_next(). All of imp_committed_list is sent before the uncommitted imp_replay_list, so every committed open is reopened before any uncommitted unlink, close or lock replay. Keeping the original transno leaves the rq_transno order of that list, the imp_last_replay_transno cursor and IMPF_RESEND_REPLAY handling unchanged, as well as the pipelined committed-open replay proposed in LU-21144.
+
+	tgt_last_rcvd_update() takes the transno from the request and only raises lut_last_transno if it is higher, and mdt_empty_transno() writes the reply data under it, so the reopen changes no transno state on the server.
+
+	Do not send transno 0: the request would then get ++lut_last_transno during recovery, which can collide with an uncommitted transno that another client has yet to replay.
+
+XID: assign a new XID with ptlrpc_next_xid() when the request is built, so no old XID is ever sent (LU-3290).
+
+	The new XID is above the export's exp_last_xid, so process_req_last_xid() accepts it without the MSG_REPLAY exemption.
+
+	req_can_reconstruct() finds no saved reply for it, so it is handled as a new replay.
+
+	If it is resent after a reconnect, it keeps that new XID like any other request. A reopen is idempotent anyway: the MDT finds the existing open by its open handle cookie.
+
+MDT side: the replay path already tries mdt_open_by_fid() first, so a reconstructed open-by-FID with MSG_REPLAY, the original transno, the old open handle cookie and the original open flags needs no new server code.
+
+	Drop MDS_OPEN_CREAT from the reconstructed request. A committed create never needs to be redone, and leaving it out avoids recreating unlinked files (LU-20993).
+
+	-ENOENT then fails the reopen of that one file. The client drops it instead of retrying it, losing that one open as an eviction would, rather than aborting replay for the whole client.
+
+Possible interim steps:
+
+	Trim the saved request buffer to the real message size once the request is sent, saving 264-376 bytes per open file.
+
+	Under memory pressure, ask the MDT to commit opens sooner (like OBD_BRW_SOFT_SYNC for writes), so mdc_commit_open() can free the saved requests.

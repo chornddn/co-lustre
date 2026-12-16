@@ -1,0 +1,98 @@
+Key:        LU-21600
+Summary:    LQA: osd-zfs 4-byte index keys are padded with junk, LQA ranges lost on restart
+Link:       https://jira.whamcloud.com/browse/LU-21600
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Justin Miller
+Created:    Tue, 15 Dec 2026 15:47:53 +0000
+Updated:    Tue, 15 Dec 2026 15:53:29 +0000
+Attachments: environment.txt, probe-zfs-key.sh, readd-remove-zfs.log, reproduce-ldiskfs-3x.log, reproduce-zfs-3x.log, t07-failover-zfs.log, t07b-inflight-zfs.log
+
+--- Description ---
+After MDT0000 restarts on ZFS, some or all of an LQA's ranges can be missing. The LQA and its limits are still listed, but IDs in the missing ranges are no longer counted or limited. Only observed this on ZFS, ldiskfs did not have the same issue.
+
+Environment
+
+	Lustre master d3c4863212 (2.17.63_105), unpatched
+
+	Rocky 9, kernel 5.14.0-611.55.1.el9_7_lustre, e2fsprogs 1.47.4-wc2
+
+	2 MDTs on one active MDS, 4 OSTs on one active OSS, each with a passive failover partner
+
+	ltvm 0.5.644+9931b08
+
+Steps to reproduce
+
+With project quota enforcement on and ZFS targets:
+
+	Create LQA one with ranges 100000-100999 and 101000-101999 and a 300M project hard limit.
+
+	Give projects 100001 and 101001 their own 2G limits (an ID with no limit of its own is never counted, LU-21421).
+
+	Check that each project is stopped at 300M, deleting the data in between.
+
+	Unmount and mount MDT0000.
+
+	Run lctl lqa list --fsname FSNAME --name one, then repeat step 3.
+
+Expected
+
+Both ranges are listed after the restart and both projects are stopped at 300M. The comment on qmt_lqa_init_from_disk() (lustre/quota/qmt_lqa.c:960) describes the ranges as on-disk state loaded at startup, and sanity-quota 97d, "LQA disk persistence", is meant to check that they survive an MDS restart.
+
+Each attempt was on a freshly formatted file system. Before the restart, every project stopped at 299M of 300M.
+
+After the restart
+Attempt 1
+Attempt 2
+Attempt 3
+
+Ranges listed
+first only
+none
+first only
+
+100001 writes 500M (first range)
+stopped at 299M
+500M written
+stopped at 299M
+
+101001 writes 500M (second range)
+500M written
+500M written
+500M written
+
+200001, own 300M limit, no LQA (control)
+stopped at 299M
+stopped at 299M
+stopped at 299M
+
+The MDS logs:
+
+qmt_lqa_load_ranges_from_disk()) lustre-QMT0000: Failed to get record from IAM iterator: rc = -2
+qmt_device_prepare()) lustre-QMT0000: Failed to initialize LQA ranges from disk: rc = -2
+
+ 
+
+ 
+
+Why the existing tests pass
+
+sanity-quota 97d passes on ZFS. After the restart it counts the lines of lqa list output, and the name: line is always there, so it would pass with ranges: []. It also uses one range per LQA. 97c checks limits and grace times after a restart, not ranges. 97i is ldiskfs only.
+
+--- Comment (JIRAUSER23201, Tue, 15 Dec 2026 15:53:29 +0000) ---
+It's possible this is the root cause:
+
+ZFS index keys are 8 bytes here and an LQA range key is 4 (qmt_lqa.c:30). osd_prepare_key_uint64() (lustre/osd-zfs/osd_index.c) should zero the other 4:
+
+static int osd_prepare_key_uint64(struct osd_object *o, __u64 *dst, ...)
+    if (unlikely(size > o->oo_keysize))
+        memset(dst + o->oo_keysize, 0, size - o->oo_keysize);
+    memcpy(dst, (const char *)src, o->oo_keysize);
+
+dst is a __u64 *, so dst + 4 is 32 bytes into the buffer, not 4. The padding keeps whatever the per-thread buffer oti_key64 held before. Raw keys read from the pool with zdb show it (reproduce-zfs-3x.log):
+
+key=0xffff8ed2000186a0  low32=100000  high32=0xffff8ed2
+key=0x0000000000018a88  low32=101000  high32=0x00000000

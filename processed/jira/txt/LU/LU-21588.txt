@@ -1,0 +1,43 @@
+Key:        LU-21588
+Summary:    FLR and EC reads fail with ENOTCONN right after an OST stops
+Link:       https://jira.whamcloud.com/browse/LU-21588
+Type:       Bug
+Priority:   Blocker
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Patrick Farrell
+Created:    Tue, 15 Dec 2026 03:15:44 +0000
+Updated:    Tue, 15 Dec 2026 21:16:02 +0000
+Links:      Related: is related to LU-21621
+
+--- Description ---
+A read of a mirrored (FLR) file fails with ENOTCONN ("Transport endpoint is not connected") when its chosen mirror is on an OST that was just stopped, instead of reading another mirror. This lasts while the client's import to that OST is still FULL, until the client notices the OST is gone. A clean OST stop, such as the first half of a manual failover or an OST restart, opens that window.
+
+Reads of FLR files take their extent locks with LDLM_FL_NDELAY so that a failed enqueue moves the read to the next mirror. osc_lock_upcall() turns any error of such an enqueue into -EAGAIN, and cl_io_loop() restarts the read on another mirror when it sees -EAGAIN. A read lock is normally enqueued synchronously, though, and when ldlm_cli_enqueue() fails there osc_enqueue_base() returns without running the upcall, so osc_lock_enqueue() passes the raw -ENOTCONN up and the read fails.
+
+The same applies to erasure coded (RO-EC) files, whose layout has a parity mirror and so takes the same no-delay path. A buffered or mmap read falls back to rebuilding the data from parity (CIT_EC_RD) only after the no-delay read has returned -EAGAIN and tried the mirrors, so in this window it fails with ENOTCONN instead of reconstructing. Direct I/O reads of EC files are not affected, because llite switches a failed DIO read to CIT_EC_RD on any error. The EC case is from reading the code; it has not been reproduced.
+
+sanity-flr and sanity-ec do not see this because their tests wait for the import to leave FULL after stopping an OST before reading.
+
+Reproduction: a file with two mirrors, mirror 0 on OST0000,OST0001 and mirror 1 on OST0002,OST0003, 1 MiB stripes. Stop OST0001 and OST0002, so each 1 MiB chunk is readable from one mirror only, and read 2 MiB at once while both imports are still FULL. On master, 10 of 10 reads failed with ENOTCONN; the debug log shows the enqueue to OST0002 failing with -107 and the read returning with no restart.
+
+Fix: map an enqueue error of a no-delay lock to -EAGAIN in osc_lock_enqueue(), as the upcall does for an asynchronous one. With it the same reproduction read the correct data 10 of 10 times, and sanity-flr passed.
+
+LU-21020 is a different case: a read that gives up after trying every mirror while the imports are already down.
+
+--- Comment (paf0186, Tue, 15 Dec 2026 03:20:04 +0000) ---
+Fix: https://review.whamcloud.com/c/fs/lustre-release/+/72725. It maps the error to -EAGAIN only for negative results other than -ENOLCK, since -ENOLCK means a group lock is not held and no mirror helps with that.
+
+--- Comment (gerrit, Tue, 15 Dec 2026 03:19:59 +0000) ---
+"Patrick Farrell " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72725
+
+Subject: LU-21588 osc: let a failed sync no-delay enqueue try a mirror
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 3ef6095b8009ba9a83141bfa78ed6415486203a3

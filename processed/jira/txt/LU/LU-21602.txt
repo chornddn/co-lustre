@@ -1,0 +1,117 @@
+Key:        LU-21602
+Summary:    2.18 p2pdma release fixes
+Link:       https://jira.whamcloud.com/browse/LU-21602
+Type:       Bug
+Priority:   Blocker
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Patrick Farrell
+Created:    Tue, 15 Dec 2026 16:22:52 +0000
+Updated:    Tue, 15 Dec 2026 18:47:53 +0000
+Links:      Related: is related to  LU-21039; Related: is related to  LU-19848; Related: is related to  LU-20438
+
+--- Description ---
+Release testing of PCI P2PDMA direct I/O (LU-19848, LU-20438) found the following problems in its basic configuration, which should be fixed for 2.18.
+
+1. llite: add a switch to turn P2P DMA I/O off.
+
+P2P direct I/O is used whenever the build, kernel and network allow it, with no way to turn it off. llite.*.p2pdma (default 1) turns it off per mount: aligned direct I/O from P2P memory then fails with EREMOTEIO, and other I/O is unaffected.
+
+2. lnet: find P2P DMA memory's provider by address.
+
+LNet reads the kernel's private struct pci_p2pdma_pagemap with the pre 6.7 layout on RHEL 9, but RHEL 9.5 backported the 6.7 one (upstream 4a7ce8334965), so a RHEL 9.5 or later client panics in pci_p2pdma_distance_many() on its first P2P I/O. The fix finds the provider by looking for the P2P capable PCI device whose BAR holds the page.
+
+3. o2iblnd: check P2P DMA mappings.
+
+RHEL 9.8 and 10.2 lack upstream 560000d619ef, so when the P2P memory and the HCA meet at the host bridge (a normal layout on AMD), the kernel maps a scatterlist entry without setting its DMA address and returns success. o2iblnd reuses each tx's scatterlist, so the HCA is given the address of a page that tx mapped earlier, which the kernel has since reused. On a Rocky 10.2 client this wrote client kernel memory into the file on a 4 KiB P2P write, and on P2P reads wrote the file's data over client kernel memory and crashed the client. RHEL 9.8 also lacks d0d08f4bd7f6 and leaves the length of every bus address entry unset, so P2P I/O does not work there at all. The fix checks every mapped entry and fails the bulk with EREMOTEIO if one is not set, and fills in the missing length, so RHEL 9.8 works.
+
+4. o2iblnd: report P2P DMA bulk mapping failures.
+
+When the client cannot map P2P memory for a bulk (for example the kernel refuses P2P between that memory and the HCA), it never answers the server's GET. The server times out, ptlrpc treats it as a network error and resends, and it fails the same way: every 75 s, forever, unkillable, and each resend drops the OST connection for every user of the mount. The fix NAKs the GET and fails an RDMA only bulk with EREMOTEIO instead of resending. This is also LU-21039.
+
+5. ptlrpc: accept a write reply from an earlier send.
+
+This bug predates P2P DMA, but P2P DMA makes it much more likely. When the server takes longer than the client's RPC timeout to process a bulk write, the client resends it, and the server answers the resend with the first send's reply. The client waits for the resend's bulk, which is never fetched, then turns the successful reply into EIO and redoes the write; with a server that stays slow, the application gets EIO although the data was written. Writes small enough for short I/O are not affected, and P2P writes cannot use short I/O, so they hit it at any size. sanityn 201 shows it with ordinary memory.
+
+Each is its own change, except 5, which goes on top of 4 (they change the same lines of events.c). 3 works without 4, but then a bad mapping turns into the resend loop in 4 instead of a quick EREMOTEIO, so 4 should land first or with it.
+
+All five were built and tested together on master. sanity, sanityn and sanity-lnet show no regression on Rocky 10.3 and 9.8 clients, P2P I/O works against a 2.15.8 server, and on a Rocky 10.2 client through the host bridge every P2P I/O fails at once with EREMOTEIO.
+
+--- Comment (gerrit, Tue, 15 Dec 2026 18:47:53 +0000) ---
+"Patrick Farrell " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72888
+
+Subject: LU-21602 tests: test P2P DMA direct I/O
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 995cff558a978e4f786e7cfae20ef35afef24e77
+
+--- Comment (gerrit, Tue, 15 Dec 2026 16:36:07 +0000) ---
+"Patrick Farrell " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72883
+
+Subject: LU-21602 ptlrpc: accept a write reply from an earlier send
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: c3fda9ad1e5208841444152f973b671234607182
+
+--- Comment (gerrit, Tue, 15 Dec 2026 16:36:06 +0000) ---
+"Patrick Farrell " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72882
+
+Subject: LU-21602 o2iblnd: report P2P DMA bulk mapping failures
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: a7bb3d957116a6b7e3dbcc650d5052bbc3874fb6
+
+--- Comment (gerrit, Tue, 15 Dec 2026 16:36:04 +0000) ---
+"Patrick Farrell " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72881
+
+Subject: LU-21602 o2iblnd: check P2P DMA mappings
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 6decf858022ecdf1da86af48b8b7fa175b17cabc
+
+--- Comment (gerrit, Tue, 15 Dec 2026 16:36:01 +0000) ---
+"Patrick Farrell " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72880
+
+Subject: LU-21602 lnet: find P2P DMA memory's provider by address
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: b419a308b1aac35cdd75e54016cd5c9e53551f47
+
+--- Comment (gerrit, Tue, 15 Dec 2026 16:35:58 +0000) ---
+"Patrick Farrell " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72879
+
+Subject: LU-21602 llite: add a switch to turn P2P DMA I/O off
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: e8d8fe81ec6492f668af7cc57defad2db447ffe8

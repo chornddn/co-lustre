@@ -1,0 +1,96 @@
+Key:        LU-21632
+Summary:    mgs: the IR notice takes an EX lock, so target mounts wait up to the BL AST timeout behind slow clients
+Link:       https://jira.whamcloud.com/browse/LU-21632
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Chris Horn
+Created:    Wed, 16 Dec 2026 05:51:22 +0000
+Updated:    Wed, 16 Dec 2026 05:52:12 +0000
+Links:      Blocker: is blocked by LU-21599; Blocker: is blocked by LU-21630; Blocker: is blocked by LU-21629; Related: is related to  LU-21358; Related: is related to  LU-12144; Related: is related to  LU-21042; Related: is related to  LU-10674; Related: is related to  LU-17493; Related: is related to  LU-16564
+
+--- Description ---
+Problem
+
+When a target registers, the MGS IR notify thread revokes the IR lock. mgs_ir_notify() calls mgs_revoke_lock(..., MGS_CFG_T_RECOVER) (lustre/mgs/mgs_nids.c:717). It enqueues a local EX lock on the IR resource [fsname:0x2] and waits until each CR holder cancels or is evicted. The client IR log and the MDT IR log share this resource (lustre/mgc/mgc_request.c:55-61). A waiting EX blocks every new CR on a plain resource (lustre/ldlm/ldlm_plain.c:147, :157), so a mounting MDT sleeps in mgc_process_log() until the revoke ends. One slow client thus holds every later MDT mount for the full BL AST timeout. In the field this time was about 166 s, longer than the 150 s IR window.
+
+Evidence
+
+One site, about 500 clients, 22 MDSs and about 870 server NIDs, restarted all servers. The clients stayed up. Full data in the first comment.
+
+Storm
+Fact
+
+1
+The MGS IR revoke ran for 166.08 s. It sent 542 BL ASTs and evicted 482 holders.
+
+1
+20 MDTs mounted after the revoke started. Their IR CR enqueues waited 141.8-165.5 s on the MGS.
+
+1
+The MDT that waited 163 s evicted 0 of 561 clients. Two MDTs that did not wait evicted 421 and 434 clients.
+
+2
+An MDT mount waited 165.2 s for testfs-mdtir. The MGS evicted at least 24 IR holders.
+
+1797066687.715251 ldlm_request.c:273 ldlm_completion_ast() client-side enqueue returned a blocked locksleeping ... res [0x736674736574:0x2:0x0]
+1797066850.769743 ldlm_lockd.c:2530 completion ast            (pid 9767)
+
+The 166 s value fits ldlm_bl_timeout() (1.5 x 100 s) plus one 16 s AST resend. This match is an inference. We did not confirm the obd_timeout value at the site. LU-12144 shows the same EX lock in a field log, with 2037 references.
+
+Reproducer
+
+Nobody ran these steps on master for this ticket. Use a separate MGS, 2 MDTs, 2 OSTs and 2 clients.
+
+client2# lctl set_param fail_loc=0x305   # OBD_FAIL_LDLM_BL_CALLBACK_NET, keep client2 idle
+oss#     restart OST0000                 # its mount READY starts an IR revoke
+mds2#    umount + mount MDT0001 within 3 s
+# measure the MDT0001 mount time; look for a blocked mdtir enqueue in the debug log
+
+Expected result on master: the MDT0001 mount takes at least ldlm_bl_timeout() on the MGS. The MGS evicts client2 one time.
+
+Proposed approach (untested)
+
+Nobody has built or run it. It is MGS only, with no wire change.
+
+	Part 1: no EX lock. A new LDLM helper sends BL ASTs to the granted IR locks through ldlm_run_ast_work(..., LDLM_WORK_REVOKE_AST), as ldlm_revoke_export_work() does in LU-21042. A new CR is granted at once.
+
+	A slow holder gets the same AST resends and the same eviction as today. The notice rule stays the same.
+
+	Part 2: an MDT mount READY waits up to 9 s for pending IR locks to drop below max(1, ceil(1% x N)). If they stay above it, the MGS does not set LDD_F_IR_CAPABLE (lustre/mgs/mgs_nids.c:807-808). The target then uses the full recovery window.
+
+	The 9 s hold stays under the 10 s READY resend limit (MGC_TARGET_REG_LIMIT).
+
+	mgs_ir_exfree=0 restores the EX revoke as the negative control.
+
+	Main risk: today the IR wait protects late MDTs from evictions. Part 1 alone can start all MDT windows while clients cannot reconnect, and evictions can go up (inference). Part 1 and part 2 must land together, and not before the eviction-side fixes in the links.
+
+Open questions
+
+	Threshold: 1% or a count of 1? With 1%, 1 to 10 slow holders give less protection than today.
+
+	Workers: a round with a slow holder holds one worker for up to 166 s. How many workers does the MGS need?
+
+	Fallback if the new LDLM helpers fail review: keep the EX lock and cancel it after 8 s. Nobody has checked that a cancel of a waiting local EX is safe.
+
+Related tickets
+
+	Must land after LU-21630 (socklnd: a silent peer holds a connd thread).
+
+	Must land after the MDS connect-path fix for LU-21599 (MDS connect handling waits for LNet discovery).
+
+	Must land after LU-21629 (ldlm: recovery evicts known clients at soft expiry).
+
+	Related to LU-21599 (Gerrit 72878, LNetPrimaryNID does not wait for the discovery push).
+
+	Related to LU-21042 (master eaa3c3d122, revoke export locks with a blocking AST and no writer lock). Same LDLM pattern.
+
+	Related to LU-12144 (an IR EX lock on the MGS waited more than 300 s).
+
+	Related to LU-10674 (an MGC CR lock waited behind the IR EX lock).
+
+	Related to LU-21358 (Gerrit 71933, 71934, 71935, early IR log read in the MGC).
+
+	Related to LU-16564 (Gerrit 50028) and LU-17493 (Gerrit 59862), review history of cancel-on-block.

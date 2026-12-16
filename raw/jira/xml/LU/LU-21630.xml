@@ -1,0 +1,177 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21630] socklnd: a silent peer holds a connd thread for the full TCP connect, so connects to live peers wait</title>
+                <link>https://jira.whamcloud.com/browse/LU-21630</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Problem"&gt;&lt;/a&gt;Problem&lt;/h3&gt;
+
+&lt;p&gt;A socklnd connd thread calls a blocking TCP connect with no time bound (&lt;tt&gt;lnet/lnet/lib-socket.c:426&lt;/tt&gt;). A silent peer address holds the thread for the full SYN retry time. That time is about 127 s on RHEL 8 and about 131 s on RHEL 10. All outgoing connects share one FIFO queue, &lt;tt&gt;ksnd_connd_routes&lt;/tt&gt;. With the default &lt;tt&gt;nconnds_max=64&lt;/tt&gt;, at most 63 connects run at the same time (&lt;tt&gt;socklnd_cb.c:2222-2224&lt;/tt&gt;). When many peer NIDs are silent, a connect to a live peer waits in the queue behind them. Also, a refused connect doubles the retry interval up to &lt;tt&gt;max_reconnectms&lt;/tt&gt; (60 s), although a refusal proves that the host is up (&lt;tt&gt;socklnd_cb.c:2003-2021&lt;/tt&gt;).&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Evidence"&gt;&lt;/a&gt;Evidence&lt;/h3&gt;
+
+&lt;p&gt;About 509 clients on tcp, each with two NIs, stayed mounted while all servers restarted. The MDS nodes started before the OSS nodes. Each client thus had about 1,744 silent NI-to-NID pairs during MDT recovery. One client and one MDS in one run:&lt;/p&gt;
+
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;Fact&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;Value&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;Client conn to the MDS after LNet started on the MDS&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;209.9 s (48.8 s backoff, 161.2 s connd queue wait)&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;MDT recovery window closed after LNet started on the MDS&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;162.2 s, so the client conn came 47.7 s late&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;Client "No usable routes" lines for the MDS NID&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;140 in 148 s&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;Restarted MDS "Error -110 connecting" lines&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;63 within 1.1 ms, then no outgoing conn for 168.0 s&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;(lib-socket.c:lnet_sock_connect()) Error -110 connecting 1023 -&amp;gt; &amp;lt;OSS-IP-1&amp;gt;:988
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;A server-only change cannot remove the client delay, because the full queue is on the node that dials. Full data in the first comment.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Reproducer"&gt;&lt;/a&gt;Reproducer&lt;/h3&gt;
+
+&lt;p&gt;Not yet written. Proposed steps on test VMs:&lt;/p&gt;
+&lt;ol&gt;
+	&lt;li&gt;Make N peer addresses silent with a sink interface and fixed neighbour entries.&lt;/li&gt;
+	&lt;li&gt;On a node with two NIs, ping the N silent NIDs in the background. Use N = 9, 90 and 189.&lt;/li&gt;
+	&lt;li&gt;Time a ping to a live NID that needs a new conn.&lt;/li&gt;
+	&lt;li&gt;For the backoff case, stop LNet on node B for 60 s with the host up. Then start LNet and time the first good ping from node A.&lt;/li&gt;
+	&lt;li&gt;Run the stock module as the negative control.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;Expected result on the stock module, from the code: the live ping waits when N is 63 or more.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Proposedapproach%28untested%29"&gt;&lt;/a&gt;Proposed approach (untested)&lt;/h3&gt;
+
+&lt;p&gt;Not built and not run. Each of the three changes can land alone.&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;connd lost wakeup.&lt;/b&gt; &lt;tt&gt;ksocknal_connd()&lt;/tt&gt; drops &lt;tt&gt;ksnd_connd_lock&lt;/tt&gt; before it joins &lt;tt&gt;ksnd_connd_waitq&lt;/tt&gt; (&lt;tt&gt;socklnd_cb.c:2240-2242&lt;/tt&gt;). Join the queue before the unlock. This gap is from a source reading only.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Short retry after a refusal.&lt;/b&gt; After &lt;tt&gt;-ECONNREFUSED&lt;/tt&gt;, cap the interval at 4 s for 300 s, with equal jitter. Both values are &lt;tt&gt;#define&lt;/tt&gt; values.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;Non-blocking TCP connect.&lt;/b&gt; connd calls &lt;tt&gt;kernel_connect()&lt;/tt&gt; with &lt;tt&gt;O_NONBLOCK&lt;/tt&gt;. A poll pass reads the socket state each 100 ms in process context. The attempt deadline is the SYN start plus &lt;tt&gt;ksocknal_timeout()&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;No wire change, no feature bit and no new module option.&lt;/li&gt;
+	&lt;li&gt;A replay of the client log gives a conn about 5 to 8 s after LNet starts on the MDS. This value is an inference, not a result.&lt;/li&gt;
+	&lt;li&gt;Main risk: a silent connect now stays open longer. A tx that waits on it holds an NI tx credit until its deadline, so &lt;a href="https://jira.whamcloud.com/browse/LU-21058" title="Client reconnect stuck behind peer tx credits during server recovery" class="issue-link" data-issue-key="LU-21058"&gt;&lt;del&gt;LU-21058&lt;/del&gt;&lt;/a&gt; becomes more important. &lt;a href="https://jira.whamcloud.com/browse/LU-21339" title="socklnd: a failed connect on one local NI closes the conns of the other local NIs" class="issue-link" data-issue-key="LU-21339"&gt;LU-21339&lt;/a&gt; must land first.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Openquestions"&gt;&lt;/a&gt;Open questions&lt;/h3&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;What is the right order with Gerrit 66738 (&lt;a href="https://jira.whamcloud.com/browse/LU-20412" title="Move lib-socket and acceptor code to ksocklnd" class="issue-link" data-issue-key="LU-20412"&gt;LU-20412&lt;/a&gt;)? Can the non-blocking change replace Gerrit 70391?&lt;/li&gt;
+	&lt;li&gt;What does the poll pass cost at scale? A client with 17,440 silent entries reads 17,440 socket states each 100 ms under &lt;tt&gt;ksnd_connd_lock&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;Does the 300 s refused window answer the concern of Gerrit 70266?&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;h3&gt;&lt;a name="Relatedtickets"&gt;&lt;/a&gt;Related tickets&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-20412" title="Move lib-socket and acceptor code to ksocklnd" class="issue-link" data-issue-key="LU-20412"&gt;LU-20412&lt;/a&gt; (Gerrit 66738, moves lib-socket.c and acceptor.c into ksocklnd). The two changes edit the same functions. Agree the order before a push.&lt;/li&gt;
+	&lt;li&gt;Depends on &lt;a href="https://jira.whamcloud.com/browse/LU-21339" title="socklnd: a failed connect on one local NI closes the conns of the other local NIs" class="issue-link" data-issue-key="LU-21339"&gt;LU-21339&lt;/a&gt; (Gerrit 71493, keep the conns of other local NIs when a connect fails).&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-21058" title="Client reconnect stuck behind peer tx credits during server recovery" class="issue-link" data-issue-key="LU-21058"&gt;&lt;del&gt;LU-21058&lt;/del&gt;&lt;/a&gt; (Gerrit 70136, connect RPCs take no tx credits).&lt;/li&gt;
+	&lt;li&gt;Related to &lt;a href="https://jira.whamcloud.com/browse/LU-8" title="Use non-blocking connect in ksocklnd" class="issue-link" data-issue-key="LU-8"&gt;&lt;del&gt;LU-8&lt;/del&gt;&lt;/a&gt; (2010 request for a non-blocking connect in ksocklnd) and &lt;a href="https://jira.whamcloud.com/browse/LU-21218" title="ksocklnd: stuck outgoing connect locks the peer out" class="issue-link" data-issue-key="LU-21218"&gt;&lt;del&gt;LU-21218&lt;/del&gt;&lt;/a&gt; (Gerrit 70883).&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101538">LU-21630</key>
+            <summary>socklnd: a silent peer holds a connd thread for the full TCP connect, so connects to live peers wait</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="hornc">Chris Horn</reporter>
+                        <labels>
+                    </labels>
+                <created>Wed, 16 Dec 2026 05:51:05 +0000</created>
+                <updated>Wed, 16 Dec 2026 05:52:09 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                <issuelinks>
+                            <issuelinktype id="10120">
+                    <name>Blocker</name>
+                                            <outwardlinks description="is blocking">
+                                        <issuelink>
+            <issuekey id="101540">LU-21632</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                                <inwardlinks description="is blocked by">
+                                        <issuelink>
+            <issuekey id="100993">LU-21339</issuekey>
+        </issuelink>
+                            </inwardlinks>
+                                    </issuelinktype>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="10081">LU-8</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="100455">LU-21218</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="100211">LU-21058</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="98135">LU-20412</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                                <inwardlinks description="is related to">
+                                        <issuelink>
+            <issuekey id="101536">LU-21628</issuekey>
+        </issuelink>
+                            </inwardlinks>
+                                    </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i0761b:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>
