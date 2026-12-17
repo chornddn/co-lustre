@@ -8,9 +8,10 @@ Resolution: Unresolved
 Assignee:   WC Triage
 Reporter:   Andreas Dilger
 Created:    Wed, 24 Apr 2024 20:52:35 +0000
-Updated:    Thu, 20 Mar 2025 22:15:26 +0000
+Updated:    Thu, 17 Dec 2026 00:33:10 +0000
 Labels:     medium, performance
-Links:      Related: is related to LU-18843; Related: is related to LU-18844
+Links:      Related: is related to LU-18844; Related: is related to LU-18843
+Attachments: pdirops-next-patches.tar.gz
 
 --- Description ---
 The lack of parallel operations in a single directory from one client is becoming a limiting factor in some workloads, as the number of CPU cores on clients are growing into the hundreds (e.g. DGX H100 have 256 cores today).  The IO500 mdtest-hard-write test exercises exactly this code (multiple threads updating a single shared directory), both on a single client as well as multiple clients.  This benchmark is sometimes run with multiple mountpoints on a single client in order to work around the kernel VFS locking limitations, however this impacts any multi-threaded workload that is operating in a single directory.  It would be best (both for the benchmark and real applications) to fix the VFS locking properly in the kernel.
@@ -20,6 +21,133 @@ There was an RFC patch from neilb a couple of years ago (VFS: support parallel u
 The MDS and ldiskfs can already handle parallel locking on a single directory from multiple different clients, but the kernel VFS directory locking does not currently allow more than one thread to be modifying the directory contents in any way (create, unlink, rename).  This change should provide fairly substantial speedups to multi-threaded workloads on a single directory (up to the concurrency limit of the threads on the client and MDS, which could potentially be up to 100x faster).
 
 It would be very useful to update Neil's patch for the latest kernels and then make the (hopefully minor) changes to the lustre/llite code under "#ifdef DCACHE_PAR_UPDATE" that would be needed to work with a kernel with this change, whether that is from patching the client kernel (which we haven't done in a long time) or because the patch is landed upstream.
+
+--- Comment (sihara, Thu, 17 Dec 2026 00:32:17 +0000) ---
+Here are experimental test results of parallel directory operations from one client.
+
+The kernel is NeilBrown's in-progress per-dentry directory locking VFS work plus a small test patch that lets a filesystem take the parent i_rwsem shared.
+
+Configuration
+
+	Baseline: Linux 7.3 (vanilla), Lustre master client
+
+	Patched kernel: NeilBrown's pdirops-next branch, commit d92c3d7e9857 (7.3-rc1)
+	
+		https://github.com/neilbrown/linux/tree/pdirops-next
+
+		plus the attached patches
+
+	
+	
+
+	1 client: 2 x Intel Xeon Gold 6438Y+ (64 cores, 128 threads), 480GB RAM, Rocky Linux 10.1, VM with passthrough HCAs
+
+	Network: o2iblnd, 2 x 200Gbps InfiniBand (ConnectX-7, NDR200)
+
+	Servers: 4 VMs, 24 vCPUs and 1 MDT each, 1 CPT (libcfs cpu_npartitions=1)
+
+	Tuning: max_mod_rpcs_in_flight=64 (client and MDT), client max_rpcs_in_flight=128
+
+	Patched Lustre: master + a few changes needed for Lustre to work with this kernel:
+	
+		https://review.whamcloud.com/72971
+
+		https://review.whamcloud.com/72972 (WIP)
+
+		https://review.whamcloud.com/72973 (WIP)
+
+	
+	
+
+File create and remove, directory striped over 4 MDTs
+
+# mkdir ; lfs setdirstripe -D -c -1 
+# mdtest -F -C -r [-u] -n 10000 -i 3
+# ops/sec, mean (stddev) of 3 iterations
+
+phase    layout  procs   baseline 7.3         patched              ratio
+create   shared      1        3401 (    58)        3402 (    22)     1.0
+create   shared     16        4891 (    19)       47616 (  2352)     9.7
+create   shared     32        4828 (    28)       77459 (  5323)    16.0
+create   shared     64        4798 (    36)       89274 (   452)    18.6
+
+create   unique      1        3439 (    24)        3430 (    16)     1.0
+create   unique     16       51738 (  1208)       51826 (   482)     1.0
+create   unique     32       81185 (  2639)       76071 (  3076)     0.9
+create   unique     64      101709 (  5803)       92385 (  2982)     0.9
+
+remove   shared      1        6446 (    43)        6382 (    30)     1.0
+remove   shared     16        5956 (    52)       79525 ( 11233)    13.4
+remove   shared     32        5842 (    21)      125439 (  2288)    21.5
+remove   shared     64        5748 (    17)      215829 ( 13302)    37.5
+
+remove   unique      1        6448 (    74)        6416 (    45)     1.0
+remove   unique     16       95920 (   299)       96489 (  1534)     1.0
+remove   unique     32      129157 (  4588)      132557 (  2719)     1.0
+remove   unique     64      228546 (  3915)      225186 (  2477)     1.0
+
+shared = all processes in one directory, unique (-u) = one per process.
+
+	Baseline, shared: stays at about 5K creates/s and 6K removes/s from 16 to 64 processes.
+
+	Patched, shared: scales to 89K creates/s and 216K removes/s at 64 processes, close to unique.
+
+	Single process: no change. Unique directories: no gain, as expected.
+
+The patches seem to work as expected, and the initial results are very attractive.
+
+In one shared directory at 64 processes, file create is now ~19x and remove ~38x faster than today.
+
+Kernel changes
+
+Some kernel changes are also needed on top of the pdirops-next branch.
+
+The patch series is attached (pdirops-next-patches.tar.gz):
+
+	0001-0006: small fixes needed to build and boot the branch
+
+	0007: test patch that lets a filesystem take the parent i_rwsem shared
+
+I will feed these changes back to NeilBrown if they make sense.
+
+--- Comment (gerrit, Wed, 16 Dec 2026 23:34:58 +0000) ---
+"Shuichi Ihara " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72973
+
+Subject: LU-17776 llite: opt in to parallel directory operations
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: f282cfb6dec701cfbe618397a425a9e608c7c35d
+
+--- Comment (gerrit, Wed, 16 Dec 2026 23:34:57 +0000) ---
+"Shuichi Ihara " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72972
+
+Subject: LU-17776 llite: support per-dentry directory locking VFS
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 474a214619d063479442137eab86a3158f545d94
+
+--- Comment (gerrit, Wed, 16 Dec 2026 23:33:51 +0000) ---
+"Shuichi Ihara " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72971
+
+Subject: LU-17776 llite: use VFS dcache lookup helpers
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 234b3b25a30b1945ff4d1a2a5ef87d2a30060e3a
 
 --- Comment (adilger, Thu, 20 Mar 2025 21:50:28 +0000) ---
 Status update: a more recent patch series by neilb was submitted to the linux-fsdevel mailing list:
