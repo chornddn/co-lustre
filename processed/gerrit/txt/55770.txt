@@ -7,15 +7,16 @@ Branch:     master
 Status:     NEW
 Owner:      Qian Yingjin
 Created:    2024-07-17 03:53:37.000000000
-Updated:    2026-10-21 18:45:15.000000000
-Patch Set:  13
-Insertions: +1032
-Deletions:  -128
-Comments:   216 (23 unresolved)
+Updated:    2026-12-17 04:24:43.000000000
+Patch Set:  14
+Insertions: +1086
+Deletions:  -141
+Comments:   242 (23 unresolved)
 
 --- Labels ---
-  Code-Review: wc-checkpatch: -1
-  Verified: jenkins: +1; Maloo: -1
+  Code-Review: (no votes)
+  Patch-Lock: (no votes)
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Sohei Koyama, Janitor Bot, Xinxia Qu, Lustre RISC-V Builder, Gerrit AI review for Lustre
@@ -24,33 +25,62 @@ Comments:   216 (23 unresolved)
 --- Commit Message ---
 LU-16897 ptlrpc: network layer sparse read optimization
 
-This patch adds support for sparse file read in Lustre. It is a
-solution mainly in PtlRPC and LNET layer.
-To avoid increasing the message size of the other LNET messages,
-it extends LNET header with variable size to store the hole
-bitmap information. This just needs the detailed KLNDs do some
-small changes.
+A bulk read of a sparse file sent every hole page from the server
+to the client as a page of zeros.
 
-It adds a new message type LNET_MSG_SPUT which is similar to
-LNET_MSG_PUT message but with a IOV page hole bitmap (32 bytes,
-256 bits) which is stored in the extended LNET header.
+Add the Network layer Sparse Read Optimization (NSRO).  The server
+does not send the hole pages of a read.  It sends a bitmap of the
+hole pages in the LNet header instead, and the client zeroes these
+pages by itself.
 
-When OFD target reports the read containing hole pages for bulk
-I/O, the server will remap the KIOV page to filter out the hole
-pages. And then the server send a LNET_MSG_SPUT message to the
-server which contains the page hole bitmap information.
+LNet:
+- Add the message type LNET_MSG_SPUT.  It is a PUT with an
+  extended header, struct lnet_hdr_ext, after the LNet header.
+  The extension holds struct kiov_hole_bitmap, which has one bit
+  for each of the LNET_MAX_IOV (256) pages of an MD.  The size of
+  the other LNet messages does not change.
+- On the sender, the MD is built without the hole pages in its
+  KIOV.  On the receiver, lnet_parse_sput() zeroes the hole pages
+  and removes them from the KIOV of the matched MD.  The LND then
+  transfers only the data pages.
+- Carry the extended header in the lo, socklnd and o2iblnd LNDs.
+  socklnd uses the new message type KSOCK_MSG_LNETEXT.  Other
+  LNDs do not support SPUT.
+- Count the SPUT messages in the LNet statistics.  Accept "sput"
+  as a message type of the LNet fault rules.
 
-Once a client receives a SPUT message, it first zeros out the
-corresponding hole pages and then filters out hole pages and
-re-maps the previous prepared KIOV. And then receive the data
-(via RDMA) if any.
+PtlRPC and target:
+- Negotiate the feature between the client and the OST with
+  OBD_CONNECT2_SPARSE.
+- Add a struct hole_stat argument to obd_preprw(), dt_read_prep()
+  and dbo_read_prep().  osd-ldiskfs counts the hole pages of a
+  read in it.  osd-zfs and osd-wbcfs do not report the holes, so
+  their reads are sent as before.
+- tgt_brw_read() prepares a hole bitmap for each MD of the bulk
+  with ptlrpc_prep_bulk_hole_bitmap() and marks the hole pages
+  through the new add_sparse_kiov_frag() bulk operation.
+- Add the target tunables nsro_enable and nsro_hole_kb, with man
+  pages.  NSRO is disabled by default.  When it is enabled, a
+  read uses it only if the read has at least nsro_hole_kb
+  (default 64) KiB of hole pages.
 
-TODO:
-1. disable the sparse file read for rdma-only (GPU) data.
-2. special handle for a heterogeneous cluster that the PAGE_SIZE
-   between the client and the server are different (in the current
-   case, the client will just fallback to the normal read if the
-   PAGE SIZEs between client and server are different).
+NSRO is not used in the following cases.  The server then sends
+the read as before, with the hole pages zeroed:
+- A short I/O read.
+- A read into RDMA-only (GPU) pages, which the client marks with
+  OBD_BRW_RDMA_ONLY.  The client can not zero the hole pages in
+  such memory by CPU.  LNet also drops a SPUT message that
+  matches a P2PDMA MD.
+- The client and the server have a different PAGE_SIZE.
+
+A different PAGE_SIZE on the client and the server is not
+supported at present.  Each bit of the hole bitmap stands for
+one page of the sender, and the receiver applies the bitmap to
+its own pages, so both must use the same page size.
+tgt_read_nsro_enabled() compares the page size that the client
+reported at connect time with the page size of the server.
+
+Add sanity test_880a and test_880b.
 
 Signed-off-by: Qian Yingjin <qian@ddn.com>
 Change-Id: I9c3b4c74fd8762a8040741e77f11efd031e6145a
@@ -485,3 +515,30 @@ Patch Set 13: Code-Review-1
 
 This change cannot be cherry-picked to master.
 Please rebase the change locally and upload the rebased commit for review.
+
+--- Message (Qian Yingjin, 2026-12-17 02:34:57.000000000) ---
+Uploaded patch set 14.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-17 02:38:03.000000000) ---
+Patch Set 14:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-17 02:38:31.000000000) ---
+Patch Set 14:
+
+(26 comments)
+
+27 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-17 04:24:05.000000000) ---
+Patch Set 14: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140150/ : SUCCESS

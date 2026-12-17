@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Jinshan Xiong
 Reporter:   Jinshan Xiong
 Created:    Tue, 1 Dec 2026 19:03:22 +0000
-Updated:    Mon, 14 Dec 2026 19:24:54 +0000
+Updated:    Thu, 17 Dec 2026 06:30:28 +0000
 Labels:     o2iblnd
 
 --- Description ---
@@ -113,6 +113,137 @@ Open questions
 A patch implementing the above for ko2iblnd, with a design note under
 
 Documentation/, will be pushed to Gerrit against this ticket.
+
+--- Comment (JIRAUSER19463, Thu, 17 Dec 2026 06:30:28 +0000) ---
+Summary of local verification for the pushed LU-21382 patches (based on v2_17_90 / bf782e1fb7):
+
+	Stack (lu21382-series): 72983 (PS1), 72976 (PS2), 71927 (PS7)
+
+	Standalone: 72977 (PS2)
+
+All 4 patches were verified together on the exact combined diff (byte-identical to the pushed patchsets) and pass clean module builds (0 warnings/errors), checkpatch.pl (0 errors, 0 warnings), and kernel-doc on LNetRouteP2PCapable().
+
+Test Environments
+
+	RoCEv2 hardware (3 nodes): 1 MGS/MDS + 1 OSS (2 OSTs) + 1 client, Rocky Linux 10.1 (6.12.0-124.56.1.el10_1.x86_64), Intel idpf/irdma RoCEv2 NICs. Live HCA removal/re-attach performed via auxiliary-bus unbind/bind.
+
+	Virtual QEMU cluster (ltvm, 5 nodes): 1 MGS/MDS + 2 OSSes (8 OSTs) + 2 clients, Rocky Linux 10.1 (6.12.0-124.56.1.el10_1_lustre), virtual shmrdma RDMA devices. Live removal/re-attach performed via virtio shmrdma unbind/bind.
+
+1. Live OSS HCA Unbind/Rebind Under Heavy I/O (71927 + 72976 + 72983)
+Workload: 5-minute time-based fio (direct=1, libaio, iodepth=16, max_rpcs_in_flight=32, 16 jobs, 64 GiB pre-filled working set) with 3 live OSS HCA unbind/rebind cycles per run (10 s, 15 s, 10 s away).
+
+Baseline before fix (RoCEv2, 3 cycles of 6/11/17 s): 9-54 bulk sends failed with status=-100 and stalled for the full 100 s bulk_timeout, dropping average throughput from ~8.1 GiB/s to 1.39 GiB/s (o2ib-only) and 0.88 GiB/s (Multi-Rail). On the virtual cluster, ~30 OST threads stalled for 100.37 s.
+
+After fix on final patches (RoCEv2, 4,079 GiB timed I/O total, 0 I/O errors, 0 kernel warnings/errors):
+
+Mode
+Timed I/O (R + W)
+Avg BW
+Drain (0 busy)
+Unbind / Bind / Active
+Zero-BW Stalls
+Client tcp Sends (pre -> end)
+Failed Bulks (status=-100)
+
+o2ib-only
+2,016 GiB (1,023 + 993)
+6,789 MiB/s
+32 / 21 / 22 ms
+186 / 178 / 167 ms / 4 ms / 9-10 ms
+10 / 25 / 13 s
+243 -> 281 (+38, MGS/MDS traffic)
+337 (0 timeouts)
+
+Multi-Rail (o2ib+tcp, UDSP)
+2,063 GiB (1,051 + 1,012)
+7,018 MiB/s
+22 / 21 / 21 ms
+176 / 172 / 174 ms / 4 ms / 9 ms
+15 / 15 / 10 s
+249 -> 286 (+37, no bulk fallback)
+211 (0 timeouts)
+
+	The OSS o2ib NI stayed status: down mid-outage (t+4 s) in all 6/6 cycles, confirming draining completions do not flip a fatal NI back to up.
+
+	Every status=-100 bulk send aborted immediately (sub-millisecond, e.g. 0.46 ms) with 0 100 s bulk_timeout stalls. Note: worst-case single-op fio completion latency reached 101.8 s R / 119.4 s W in o2ib-only (2 recoverable -5 retries) and 98.7 s R/W in Multi-Rail (client ptlrpc slow-reply retries, including a 56 s adaptive timeout).
+
+	Virtual shmrdma spot check (final patches): 90 s Multi-Rail fio across live unbind/rebind transferred 521 GiB (261 R + 260 W), 0 errors, drain 23 ms (0 busy), unbind 147 ms, bind 14 ms; OSS o2ib NI stayed down at t+0 and t+5 s, then up. (An earlier 4-run, 12-cycle 5-minute soak across both setups prior to the final review fixes also passed with 7,864 GiB / 7.68 TiB, 0 errors, and 0 100 s bulk timeouts, as noted in 71927/72976.)
+
+2. Multi-Rail GDS & P2PDMA Filtering (72977)
+Tested on the Multi-Rail (o2ib + tcp) RoCEv2 pair with an out-of-tree mock NVFS module (exposing LNetRouteP2PCapable() and per-NI ni_p2pdma toggles) running 1 MiB O_DIRECT write/read/verify I/O.
+
+Baseline before fix: LNetRouteP2PCapable() returned 0 for the Multi-Rail OSS tcp NID (1 for o2ib); GDS without UDSP livelocked (0/6 ops in 20 s, -EHOSTUNREACH); with UDSP across a 10 s unplug, GDS hit -EHOSTUNREACH during recovery (27.46 s stall on one op).
+
+After fix on final patches (0 errors across all cases):
+
+	LNetRouteP2PCapable(): Multi-Rail OSS o2ib -> 1, tcp -> 1; TCP-only MDS -> 0; 0@lo -> 0.
+
+	GDS steady state with UDSP: 5/5 passed (2-3 ms each, p2pdma_send/recv 0 -> 5).
+
+	GDS Multi-Rail without UDSP: 6/6 passed (2-3 ms each, no livelock, 0 LNetError).
+
+	GDS with UDSP across 10 s o2ib unplug: 40/40 passed, 0 tcp sends (6 -> 6).
+
+	Concurrent 50x 1 MiB GDS + 80x 64 MiB normal direct I/O without UDSP across 15 s o2ib unplug: GDS 50/50 passed (p2pdma_send/recv 51 -> 101, stayed off tcp); normal direct I/O 0 errors (failed over to tcp, sends 48 -> 3,329).
+
+	tcp-first OSS connect: probe -> 1, GDS 5/5 passed (2-4 ms); after lnetctl net del --net o2ib on OSS and client rediscovery, probe -> 0.
+
+	Heterogeneous o2ib net (two RDMA NIs, MR OSS): single NI ni_p2pdma=0 -> 0; mixed 0/1 -> 1; both 0 -> 0; restored -> 1.
+
+	Pinned non-MR peer (Multi-Rail: false, created via lnetctl set discovery 0 + lnetctl ping --source) on heterogeneous o2ib (ni0=0, ni1=1): pinned to ni0 -> 0; pinned to ni1 -> 1 (vs. MR peer -> 1).
+
+3. Regression Suites & Gaps
+
+	Virtual cluster regression tests: sanity-lnet 205 PASS (re-run on final tip), 207 PASS, 316 SKIP; conf-sanity 73e, 73f, 73g PASS (4 pass, 0 fail); sanity 224c PASS (3 pass, 0 fail). (Tests other than sanity-lnet 205 ran immediately before adding the 4-line lnet_ni_lock re-check in lnet_inc_ni_healthv().)
+
+	Not covered locally:
+	
+		No dedicated KASAN reproducer for the bd_md_max_brw == 128 out-of-bounds read fixed in 72983 (verified via code inspection plus the builds/soaks above).
+
+		No routed Multi-Rail test for the import_p2pdma_capable() fallback in 72977.
+
+		sanity-lnet test 316 skipped because eth0 already had shmrdma0 attached.
+
+		Full Maloo/Jenkins runs are pending on the updated patchsets.
+
+--- Comment (gerrit, Thu, 17 Dec 2026 05:56:12 +0000) ---
+"Jinshan Xiong " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72983
+
+Subject: LU-21382 ptlrpc: cap mdunlink count to bd_mds size
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: d8693f10fa1b86f5e2e0f6a323bdb7e07fdab0e9
+
+--- Comment (gerrit, Thu, 17 Dec 2026 01:54:09 +0000) ---
+"Jinshan Xiong " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72977
+
+Subject: LU-21382 lnet: filter local nets for GDS and P2PDMA
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: e64719d03dad1bf962ea660df5b7d5c7a6584ec2
+
+--- Comment (gerrit, Thu, 17 Dec 2026 01:54:08 +0000) ---
+"Jinshan Xiong " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/72976
+
+Subject: LU-21382 ptlrpc: abort server bulk immediately on send failure
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: dac084648d887634bb0d9dd89e84861322d381b5
 
 --- Comment (JIRAUSER19463, Mon, 14 Dec 2026 19:24:54 +0000) ---
 LU-6132 has landed on master. It does the device removal and the re-attach of the NI (requirements 1, 2, 5 and 6). I did not check requirements 7 and 8 against it.

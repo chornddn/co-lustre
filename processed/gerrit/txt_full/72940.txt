@@ -7,9 +7,9 @@ Branch:     master
 Status:     NEW
 Owner:      Andreas Dilger
 Created:    2026-12-16 10:57:43.000000000
-Updated:    2026-12-16 16:03:06.000000000
-Patch Set:  1
-Insertions: +840
+Updated:    2026-12-17 03:59:50.000000000
+Patch Set:  2
+Insertions: +912
 Deletions:  -2
 Comments:   1 (0 unresolved)
 
@@ -24,52 +24,82 @@ Comments:   1 (0 unresolved)
 --- Commit Message ---
 LU-21633 ldiskfs: declare journal credits of a handle
 
-The credits of a handle are estimated per operation and added up.
-Blocks that several operations of one handle modify are reserved
-once per operation, but jbd2 charges a buffer only the first time
-it is dirtied in a transaction: the superblock, the inode table
-block of an inode changed by several operations, quota entries,
-the quota file inode, bitmaps and group descriptors.  Compound
-handles reserve several times what they can use.
+The credits of a handle are estimated per operation with fixed
+macros (EXT4_DATA_TRANS_BLOCKS(), EXT4_INDEX_EXTRA_TRANS_BLOCKS,
+EXT4_MAXQUOTAS_*_BLOCKS()) that are added up.  Each macro counts the
+superblock, the inode, the quota entries, bitmaps and group
+descriptors again, although jbd2 charges a buffer only the first
+time it is dirtied in a transaction.  A handle that combines
+several changes reserves many times what it can use.
 
-Add struct ext4_tcred, a declaration context filled before the
-handle starts.  ext4_tcred_inode(), _inode_alloc(), _map(),
-_xattr_set(), _dir_add(), _dir_del(), _orphan(), _quota(),
-_groups() and _blocks() declare what a change modifies, and the
-context counts:
-- the superblock once per handle;
-- an inode table block once per object and per table block;
-- a quota entry once per (type, id), at the largest change
-  declared, and the quota file inode once per quota type.  Only
-  an entry that may be allocated is counted in full.  An entry
-  that the inode holds (ext4_tcred_quota_held()) is only
-  rewritten, and is counted for each object
-  (ext4_tcred_quota_obj()), as another thread may change the id
-  of one of them.  An entry whose usage drops to zero is
-  released by quota_release_workfn() in its own handle since
-  v6.6;
-- bitmaps and group descriptors at most once per group and per
-  descriptor block of the filesystem;
-- the old external xattr block of an inode once.
-Objects are named by a caller key, so an inode created in the same
-handle can be declared before it exists. ext4_tcred_once() tells a
-caller whether a change was already declared for an object, for
-changes that modify the same blocks however often they repeat.
-Every call returns the credits it added, for per-operation
-tracking, and ext4_tcred_total() is the number to start the handle
-with.
+Add struct ext4_tcred, a context that a caller fills before it
+starts a handle by declaring each change the handle will make:
+ext4_tcred_inode(), ext4_tcred_inode_alloc(), ext4_tcred_map(),
+ext4_tcred_xattr_set(), ext4_tcred_dir_add(), ext4_tcred_dir_del(),
+ext4_tcred_orphan(), ext4_tcred_quota() and, for anything else,
+ext4_tcred_groups() and ext4_tcred_blocks().  The context remembers
+what was counted, so that blocks shared between the changes are
+reserved once:
 
-The object table starts in the context (32 entries) and is
-reallocated up to 1024 entries for handles that change more
-objects; ext4_tcred_fini() frees it.  An object or quota id that
+- the superblock, once per handle;
+- an inode table block, once per object and per table block;
+- a quota entry, once per (type, id) at the largest change declared,
+  and the quota file inode once per quota type.  Only an entry that
+  may be allocated is counted in full.  An entry that the inode
+  holds already (ext4_tcred_quota_held()) is only rewritten, and is
+  counted for each object (ext4_tcred_quota_obj()), as another
+  thread may change the id of one of them.  An entry whose usage
+  drops to zero is released by quota_release_workfn() in its own
+  handle since commit dabc8b207566 ("quota: fix dqput() to follow
+  the guarantees dquot_srcu should provide");
+- block and inode bitmaps and group descriptors, at most once per
+  group and per descriptor block of the filesystem;
+- the old external xattr block of an inode, once.
+
+Objects are named by a key, normally the inode, so that an inode
+allocated in the same handle can be declared before it exists.
+ext4_tcred_once() tells a caller whether a change was already
+declared for an object.  Each call returns the credits it added, and
+ext4_tcred_total() is the number of credits to start the handle with.
+
+The context holds 32 objects and 16 quota ids.  The object table is
+reallocated, up to 1024 entries, for a handle that changes more
+objects, and ext4_tcred_fini() frees it.  An object or quota id that
 cannot be tracked is counted in full.
 
-The functions are in a new file, fs/ext4/ext4_tcred.c, and the
-declarations in ext4_jbd2.h.
+The code is in a new file, ext4_tcred.c, with the declarations in
+ext4_jbd2.h.
 
-Add linux-6.12/ext4-declare-credits.patch to the el10.2 series
-only; osd-ldiskfs uses the interface where the series has it.
-Build ext4_tcred.c into ldiskfs only if the series created it.
+The per-change estimates are the existing ones, split into the
+blocks only that change modifies and the shared ones: no handle may
+reserve fewer credits than its changes can dirty.
+
+The first user is the Lustre server, whose handles combine several
+changes: a create also sets several xattrs, inserts into two
+indexes and writes two records.  Credits reserved per handle
+there (4KiB blocks, 10 runs of each), as the sum of the estimates
+and as declared through the context, and the most that a handle
+used:
+
+  handle                        sum  declared  used
+  create                        353       134    10
+  create, non-root owner        719       280    11
+  mkdir                         364       142    12
+  chown                         572       264     8
+  setxattr                      248        35     2
+  rename                        327       111     5
+  unlink                        669       188     9
+  write 1MiB                    512        31     2
+  first write, non-root owner   822       177     6
+  punch                         511        31     3
+
+The declared numbers do not count the sharing of bitmaps and group
+descriptors, as on a filesystem with many groups.  No handle used
+more than it declared.
+
+Lustre: add linux-6.12/ext4-declare-credits.patch to the el10.2
+series only, and build ext4_tcred.c into ldiskfs only if the series
+created it.
 
 Test-Parameters: forjanitoronly
 Signed-off-by: Andreas Dilger <adilger@thelustrecollective.com>
@@ -103,3 +133,26 @@ https://build.whamcloud.com/job/lustre-reviews/140021/ : NOT_BUILT
 Patch Set 1:
 
 (1 comment)
+
+--- Message (Andreas Dilger, 2026-12-17 01:57:11.000000000) ---
+Uploaded patch set 2.
+
+Outdated Votes:
+* Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-17 02:05:52.000000000) ---
+Patch Set 2:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-17 02:07:22.000000000) ---
+Patch Set 2:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-12-17 03:59:50.000000000) ---
+Patch Set 2: Verified-1
+
+No Builds Executed 
+
+https://build.whamcloud.com/job/lustre-reviews/140148/ : NOT_BUILT

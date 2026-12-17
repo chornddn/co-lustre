@@ -1,0 +1,106 @@
+Change:     72978
+Subject:    LU-21061 lod: hold MDT table across dir stripe allocation
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72978
+Change-Id:  I61cb448194d651147780c45fa0672c91cb3ebbe5
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      Andreas Dilger
+Created:    2026-12-17 01:55:50.000000000
+Updated:    2026-12-17 04:23:07.000000000
+Patch Set:  1
+Insertions: +90
+Deletions:  -60
+Comments:   1 (0 unresolved)
+
+--- Labels ---
+  Code-Review: (no votes)
+  Patch-Lock: (no votes)
+  Verified: jenkins: +1
+
+--- Commit Message ---
+LU-21061 lod: hold MDT table across dir stripe allocation
+
+The MDT stripe allocators lod_mdt_alloc_qos(), lod_mdt_alloc_rr()
+and lod_mdt_alloc_specific() read the MDT pool array, target bitmap
+and descriptors without a table reference.  Adding an MDT with an
+index past the table size would replace the bitmap and free the old
+one, and the last lod_putref() frees removed descriptors, so a
+striped mkdir or directory split running at that time could read
+freed memory.
+
+Take lod_getref() on the MDT table around these allocators, as the
+OST allocators already do.  This needs the lock order fixed first:
+the allocators locate the new stripe objects while holding
+lq_rw_sem, and lod_object_init() took lod_getref() again, which
+would wait behind lod_add_device() waiting for ltd_rw_sem, while
+lod_add_device() and the lod_putref() reap took lq_rw_sem inside
+ltd_mutex.  lod_object_init() now looks the target up under
+ltd_mutex, which every table change holds, and LOD never takes
+lq_rw_sem inside ltd_mutex: ltd_del_tgt() no longer calls
+lu_qos_del_tgt(), and LOD does so after dropping the mutex.
+lod_object_init() also allocates the child object before it drops
+the lock, as a reaped target would disconnect its device.
+
+Also fix other target table problems in the same code:
+- allocate the target bitmap for every index in lu_tgt_descs_init()
+  and never replace it, as LMV and other readers walk it unlocked;
+  set up the QoS fields first, and fail lod_init0() and lmv_setup()
+  on an error
+- refuse a target index equal to the table capacity in ltd_add_tgt()
+- add ltd_tgt_at(), which also checks that the table block exists,
+  and use it in lmv_tgt(), lov_tgt() and for directory stripe FIDs
+  in lod_parse_dir_striping() and lod_dir_declare_layout_attach()
+- check the index range in lod_del_device() with ltd_tgt_at()
+
+Test-Parameters: trivial testlist=conf-sanity
+Fixes: c1d0a355a6a6 ("LU-12624 lod: alloc dir stripes by QoS")
+Signed-off-by: Andreas Dilger <adilger@thelustrecollective.com>
+Assisted-by: ClaudeCode:claude-opus-5-5 ltvm llm_code_and_review_tools
+Change-Id: I61cb448194d651147780c45fa0672c91cb3ebbe5
+
+--- Review History ---
+
+--- Message (Andreas Dilger, 2026-12-17 01:55:50.000000000) ---
+Uploaded patch set 1.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-17 02:05:52.000000000) ---
+Patch Set 1:
+
+Code-wise looks good to me, 2 warnings less than parent.
+
+--- Message (wc-checkpatch, 2026-12-17 02:07:11.000000000) ---
+Patch Set 1:
+
+(1 comment)
+
+1 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-17 04:21:41.000000000) ---
+Patch Set 1: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140147/ : SUCCESS
+
+--- Message (Maloo, 2026-12-17 04:23:07.000000000) ---
+Patch Set 1:
+
+#### The following sessions will be run for Build 140147 (patch #1):
+
+#### Enforced:
+
+- review-ldiskfs-dne on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-dne on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-dne-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140147&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140147#redirect

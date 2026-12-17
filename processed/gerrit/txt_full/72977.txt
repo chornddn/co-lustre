@@ -1,0 +1,367 @@
+Change:     72977
+Subject:    LU-21382 lnet: filter local nets for GDS and P2PDMA
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72977
+Change-Id:  I7f465d9f580764a55e9a3b87f6ea1cfcc787cc17
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      Jinshan Xiong
+Created:    2026-12-17 01:54:06.000000000
+Updated:    2026-12-17 06:44:51.000000000
+Patch Set:  2
+Insertions: +174
+Deletions:  -19
+Comments:   0 (0 unresolved)
+
+--- Labels ---
+  Code-Review: (no votes)
+  Patch-Lock: (no votes)
+  Verified: jenkins: +1
+
+--- Reviewers ---
+  REVIEWER: James Simmons, Timothy Day
+
+--- Commit Message ---
+LU-21382 lnet: filter local nets for GDS and P2PDMA
+
+Commit 1920c6300cdf ("LU-19013 lnet: only send GDS traffic on
+capable interfaces") added lnet_ni_can_send_p2p() inside
+lnet_get_best_ni(), after lnet_find_best_ni_on_local_net() had
+already chosen a single local network.  On Multi-Rail nodes with
+both o2ib and tcp (or mixed P2PDMA-capable and incapable RDMA NIs),
+this caused two failures:
+- Without UDSP, round-robin selected tcp and lnet_get_best_ni()
+  returned NULL, failing GDS/P2P RPCs with -EHOSTUNREACH ("peer has
+  no available nets") and livelocking I/O even while o2ib was healthy.
+- With UDSP during an o2ib outage or recovery (when o2ib health
+  dropped below tcp), LNet picked tcp and failed GDS/P2P RPCs with
+  -EHOSTUNREACH instead of keeping them on o2ib until recovery.
+
+In addition, LNetRouteP2PCapable() called LNetDist() only on
+target_nid and checked a single NI, returning false when a Multi-Rail
+peer was queried via its tcp NID (or before peer discovery completed),
+causing CLIO to reject p2prdma Direct I/O with -EOPNOTSUPP even though
+the peer was reachable over o2ib.  Meanwhile, import_p2pdma_capable()
+checked cur->oic_uuid first, so a stale configured o2ib NID could keep
+imp_p2pdma true after a Multi-Rail peer dropped o2ib.
+
+Filter incompatible local networks before net selection and make
+P2PDMA capability checks Multi-Rail aware:
+- Add lnet_net_p2p_healthv_locked() and skip local nets with no NI
+  passing lnet_ni_can_send_p2p() in lnet_find_best_ni_on_local_net(),
+  computing net health only over capable NIs.  Guard the bulk-handle
+  lookup with !LNetMDHandleIsInvalid(md->md_bulk_handle) so non-bulk
+  RPCs skip lnet_get_first_page().
+- Add lnet_net_has_p2pdma_locked() and lnet_ni_has_p2pdma() for
+  LNetRouteP2PCapable().  Exclude 0@lo, guard locked lookups with
+  the_lnet.ln_state == LNET_STATE_RUNNING, and snapshot
+  lnet_peer_is_multi_rail() under lp->lp_lock.  For Multi-Rail peers,
+  check all local peer nets; for a non-Multi-Rail peer pinned to a
+  preferred local NI on that peer net, check that NI directly instead
+  of scanning the whole net (avoiding mid-DMA failure on a
+  heterogeneous net).
+- Refresh imp_p2pdma in ptlrpc_activate_import() before transitioning
+  to LUSTRE_IMP_FULL.  In import_p2pdma_capable(), check
+  conn->c_peer.nid first (instead of cur->oic_uuid first as added in
+  commit 32fd95ed018f ("LU-20403 ptlrpc: refresh import conn on
+  primary migration")) so dropped local o2ib NIDs do not stay stale in
+  cur->oic_uuid; when cur is set and conn->c_peer.nid is unreachable
+  or routed (LNetDist() < 0 or > 1), fall back to cur->oic_uuid to
+  preserve migrated-primary and routed Multi-Rail lookups.
+
+Tested on a Multi-Rail (o2ib + tcp) Intel irdma RoCEv2 OSS/client pair
+using an out-of-tree mock NVFS module (exposing LNetRouteP2PCapable()
+and per-NI ni_p2pdma toggles) with a 1 MiB O_DIRECT write/read/verify
+workload, plus regression suites on virtual VMs:
+
+- Baseline before fix: LNetRouteP2PCapable() returned 0 for the
+  Multi-Rail OSS tcp NID (1 for o2ib); GDS without UDSP livelocked
+  (0/6 ops in 20 s, "peer has no available nets" / -EHOSTUNREACH);
+  with UDSP across a 10 s o2ib unplug, GDS hit -EHOSTUNREACH during
+  recovery (27.46 s stall on one iteration).
+- After fix (0 errors and 0 LNetError across all cases):
+  * LNetRouteP2PCapable(): Multi-Rail OSS o2ib -> 1, tcp -> 1;
+    tcp-only MDS -> 0; 0@lo -> 0.
+  * GDS steady state with UDSP: 5/5 passed (2-4 ms each;
+    p2pdma_send/recv 0 -> 5).
+  * GDS without UDSP: 6/6 passed (2-3 ms each; no livelock).
+  * GDS with UDSP across 10 s o2ib unplug: 40/40 passed, 0 tcp sends
+    (6 -> 6).
+  * Concurrent 50x 1 MiB GDS + 80x 64 MiB normal direct I/O without
+    UDSP across 15 s o2ib unplug: GDS 50/50 passed (strictly off tcp;
+    p2pdma_send/recv 51 -> 101); normal direct I/O 0 errors (failed
+    over to tcp, sends 48 -> 3,340).
+  * tcp-first OSS connect (current_connection on tcp): probe -> 1,
+    GDS 5/5 passed (3-5 ms); after OSS "lnetctl net del --net o2ib"
+    and client rediscovery, probe -> 0.
+  * Heterogeneous o2ib net (two RDMA NIs): single NI with ni_p2pdma=0
+    -> 0; first NI 0 + second NI 1 -> 1; both 0 -> 0; restored -> 1.
+  * Regression suites: single-VM sanity-lnet 19 pass / 0 fail; 5-node
+    sanity-lnet tests 205 and 207 pass (0 fail); 5-node conf-sanity
+    tests 73e, 73f, and 73g pass (4 pass, 0 fail, 0 skip).
+
+Test-Parameters: testlist=sanity-lnet
+Fixes: 1920c6300cdf ("LU-19013 lnet: only send GDS traffic on capable interfaces")
+Fixes: 83142c39b087 ("LU-20438 clio: Enable P2P DMA in client Direct I/O path")
+Fixes: 32fd95ed018f ("LU-20403 ptlrpc: refresh import conn on primary migration")
+Signed-off-by: Jinshan Xiong <jinshanx@google.com>
+Change-Id: I7f465d9f580764a55e9a3b87f6ea1cfcc787cc17
+
+--- Review History ---
+
+--- Message (Jinshan Xiong, 2026-12-17 01:54:06.000000000) ---
+Uploaded patch set 1.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-17 01:59:30.000000000) ---
+Patch Set 1:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-17 02:07:33.000000000) ---
+Patch Set 1:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-12-17 04:05:29.000000000) ---
+Patch Set 1: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140145/ : SUCCESS
+
+--- Message (Maloo, 2026-12-17 04:06:12.000000000) ---
+Patch Set 1:
+
+#### The following sessions will be run for Build 140145 (patch #1):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140145&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140145#redirect
+
+--- Message (Jinshan Xiong, 2026-12-17 05:56:13.000000000) ---
+Uploaded patch set 2.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-17 05:57:21.000000000) ---
+Patch Set 2:
+
+Looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-17 06:04:15.000000000) ---
+Patch Set 2:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-17 06:44:16.000000000) ---
+Patch Set 2: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140160/ : SUCCESS
+
+--- Message (Maloo, 2026-12-17 06:44:51.000000000) ---
+Patch Set 2:
+
+#### The following sessions will be run for Build 140160 (patch #2):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140160&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140160#redirect

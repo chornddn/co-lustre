@@ -1,5 +1,5 @@
 Change:     71927
-Subject:    LU-21382 o2iblnd: hold sends while a removed HCA is away
+Subject:    LU-21382 o2iblnd: drain active transfers on HCA removal
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/71927
 Change-Id:  I8330935095d36b55f23f4cb7c32a3e292a682542
 Project:    fs/lustre-release
@@ -7,10 +7,10 @@ Branch:     master
 Status:     NEW
 Owner:      Jinshan Xiong
 Created:    2026-12-01 19:11:25.000000000
-Updated:    2026-12-15 00:42:53.000000000
-Patch Set:  5
-Insertions: +549
-Deletions:  -2
+Updated:    2026-12-17 06:30:31.000000000
+Patch Set:  7
+Insertions: +294
+Deletions:  -18
 Comments:   37 (6 unresolved)
 Hashtags:   pw_shepherd
 
@@ -20,48 +20,101 @@ Hashtags:   pw_shepherd
   Verified: jenkins: +1
 
 --- Reviewers ---
-  CC: Chris Horn, Gerrit AI review for Lustre, patrick bot, Chirag Pandya
-  REVIEWER: Yonatan Nachum, Xinxia Qu
+  CC: Gerrit AI review for Lustre, patrick bot, Chirag Pandya
+  REVIEWER: Chris Horn, Yonatan Nachum, Xinxia Qu
 
 --- Commit Message ---
-LU-21382 o2iblnd: hold sends while a removed HCA is away
+LU-21382 o2iblnd: drain active transfers on HCA removal
 
-After LU-6132, ko2iblnd releases an HCA that the RDMA core removes,
-and it rebuilds the HCA of the NI when a device with the IP address
-of the NI returns. While the HCA is away, kiblnd_send() cannot get a
-tx and returns an error, and lnet_ni_send() fails the message with no
-resend. A node with another NI to the peer uses that NI, because LNet
-prefers an NI that is not fatal. On a node with one o2ib NI, each
-send fails in that time. A short removal, such as the VF unplug and
-plug of a VM live migration, is then an outage for the upper layers.
+When the RDMA core removes an HCA (for example, during VF live
+migration or hot-unplug), kiblnd_hca_remove() queued device teardown
+and closed all connections immediately while RDMA bulk transfers and
+messages were still active on the live HCA:
+- In-flight bulk PUT_REQ/GET_REQ transfers aborted with
+  -ECONNABORTED, causing server OST threads to hit bulk transfer
+  timeouts (up to 100 s) and stalling client I/O.
+- Once kiblnd_dev_drop_hdev() tore down tx pools, kiblnd_send()
+  failed tx allocation with -ENOMEM.  Because lnet_ni_send() sets
+  msg_no_resend on a negative lnd_send() return, Multi-Rail LNet
+  could not resend unpinned traffic (such as LDLM blocking ASTs)
+  onto an alternate NI, risking client eviction.
+- lnet_mark_ping_buffer_for_update() ran only after connections
+  closed, delaying Multi-Rail peer failover.
 
-Hold these messages. kiblnd_hca_remove() sets the new ibd_hold of
-each dev on the device to IBLND_HOLD_MSGS. kiblnd_send() then puts
-the lnet_msg on ibn_held_msgs of its net, before it gets a tx. It
-cannot hold a tx, because the HCA of its pool maps a tx.
+Drain active transfers cleanly in kiblnd_hca_remove() before tearing
+down pools and connections:
+- Mark each matching hdev ibh_removed = 1 (and ibh_draining = 1 when
+  pinned on the held list) and mark its NIs fatal immediately.  Update
+  the LNet ping buffer up front so Multi-Rail peers shift new traffic
+  onto alternate NIs right away, and refresh it again once after
+  kiblnd_close_hca_conns() because draining ACK/REPLY traffic can
+  reset a peer's lpni_ns_status to UP and clean disconnect skips
+  lnet_notify().  Also skip flipping ni_status to UP in
+  lnet_inc_ni_healthv() while ni_fatal_error_on is set so a draining
+  completion cannot overwrite the live ping target back to UP.
+- Guard kiblnd_dev_can_failover(), kiblnd_dev_failover() (at entry
+  and again under write kib_global_lock before swapping ibd_hdev),
+  and kiblnd_startup() with ibh_draining so the failover thread does
+  not drop TX/FMR pools mid-drain.
+- Stop starting new transfers once kiblnd_dev_hca_gone_locked() is
+  true (checked in kiblnd_send() and re-checked under kib_global_lock
+  in kiblnd_launch_tx(), including its open-connection branches): fail
+  new PUT/GET and routed sends (and failed tx allocations when the HCA
+  is gone) with LNET_MSG_STATUS_LOCAL_DROPPED / -ENETDOWN so draining
+  cannot livelock and Multi-Rail LNet resends unpinned messages on
+  another NI.  For optimized GETs (tx_lntmsg[1] != NULL), fail_down
+  sets LNET_MSG_STATUS_LOCAL_ERROR so LNet does not resend the request
+  while finalizing the paired reply.  Allow non-routed ACK/REPLY
+  responses to finish on open connections, and refuse new active and
+  passive connects.
+- In kiblnd_count_hca_busy_conns(), skip unpinned dying hdevs without
+  ibh_draining (avoiding a race with kiblnd_hdev_destroy() freeing
+  ibh_bounce_pool) and check bp_inflight, all four connection tx
+  queues, ibc_early_rxs, and ibc_scheduled/ibc_sched_active under
+  ibs_lock.
+- In kiblnd_hca_drain(), return immediately when no established
+  connections exist; otherwise wait for IBLND_HCA_DRAIN_QUIET_MS
+  (20 ms) of consecutive quiet so returning LNET_MSG_ACKs after
+  PUT_DONE arrive before QP close, bounded by IBLND_HCA_DRAIN_TIMEOUT
+  (5 s).  Then clear ibh_draining, queue failover, and close conns.
 
-The failover thread calls kiblnd_check_held_msgs() in each pass.
-When the HCA is back, it clears ibd_hold and sends the held messages
-with kiblnd_send(). When the HCA is still away dev_removal_timeout
-seconds after the removal, it fails the held messages with -ENETDOWN
-and sets IBLND_HOLD_EXPIRED. From then on kiblnd_send() fails a
-message at once, until the HCA returns. While messages are held, the
-thread tries to rebuild the HCA each second, in place of the back-off
-of up to 10 seconds.
+Tested with the companion ptlrpc bulk-abort patch using 5-minute
+time-based fio runs (direct=1, libaio, iodepth=16,
+max_rpcs_in_flight=32, 4x 4 MiB seq write + 4x 4 MiB seq read +
+1 MiB randrw) across 3 live OSS HCA unbind/rebind cycles per run
+(10 s, 15 s, 10 s away; 12 cycles and 7.68 TiB timed I/O total,
+0 I/O errors, 0 100 s bulk timeouts):
 
-`dev_removal_timeout` is a new module parameter. The default is 30,
-and 0 turns the hold off. ko2iblnd limits the value to the LND
-timeout, because LNet gives a message that long.
+- Intel irdma RoCEv2 OSS/client pair (2 OSTs, 16 fio jobs, 64 GiB
+  pre-filled working set, auxiliary-bus unbind):
+  * o2ib-only: 1,774 GiB (907 GiB read + 867 GiB write; 6,053 MiB/s
+    avg incl. outages; 7.29-7.36 GiB/s steady state; max clat
+    25.82 s).  Drain finished in 21 / 21 / 21 ms (~1 ms active drain
+    + 20 ms quiet window, 0 conns busy); unbind 174 / 174 / 169 ms,
+    bind 4 ms (9-10 ms to ACTIVE).  Zero-BW stalls: 15 / 24 / 14 s.
+  * Multi-Rail (o2ib + tcp, UDSP preferring o2ib): 1,652 GiB
+    (833 GiB read + 819 GiB write; 5,640 MiB/s avg; 7.04-7.97 GiB/s
+    steady state).  Drain finished in 21 / 21 / 21 ms (~1 ms active
+    drain + 20 ms quiet window, 0 conns busy); unbind 181 / 178 /
+    174 ms, bind 4-5 ms (9-11 ms to ACTIVE).  Zero-BW stalls: 14 /
+    15 / 54 s (cycle 3 waited for the client RPC adaptive timeout of
+    55 s, then restored straight to 8.0 GiB/s).  Zero bulk fallback
+    to tcp (tcp sends 248 -> 421 vs 2.11M on o2ib).
+- 5-node virtual shmrdma cluster (2 OSSes, 8 OSTs, 2 clients, 24 fio
+  jobs, 96 GiB pre-filled working set striped -c -1):
+  * o2ib-only: 2,310 GiB combined (7,857 MiB/s avg; 8.88-9.30 GiB/s
+    steady state); unbind 179 / 172 / 171 ms, bind 12-21 ms; zero-BW
+    stalls 14 / 14 / 10 s; 0 errors.
+  * Multi-Rail (o2ib + tcp, UDSP preferring o2ib): 2,128 GiB combined
+    (7,236 MiB/s avg; 8.26-9.01 GiB/s steady state); unbind 149 /
+    186 / 187 ms, bind 11-21 ms; zero-BW stalls 15 / 20 / 9 s;
+    0 errors; zero bulk fallback to tcp (tcp sends 59 -> 188, recv
+    59 -> 63 vs 1.29M sends on o2ib).
+  * Separate shorter shmrdma runs with unwrapped D_NET logs measured
+    kiblnd_hca_drain() at 24 ms (o2ib-only) and 22 ms (Multi-Rail).
 
-A message that is in transfer when the RDMA core removes the HCA
-fails as before. A held message keeps a ref on its NI, so `lnetctl
-net del` of the NI waits for the hold to end.
-
-New sanity-lnet test_325 holds a ping across a delete and an add of
-a Soft-RoCE link, and lets a held ping fail at the hold time.
-
-Test-Parameters: trivial
 Test-Parameters: nettype=o2ib testlist=sanity-lnet,sanity
+Fixes: 20d0e32f8dfe ("LU-6132 o2iblnd: release and rebuild an HCA on device removal")
 Signed-off-by: Jinshan Xiong <jinshanx@google.com>
 Change-Id: I8330935095d36b55f23f4cb7c32a3e292a682542
 
@@ -357,3 +410,269 @@ Patch Set 5:
 Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=139780&commit=Apply+Filter
 
 Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=139780#redirect
+
+--- Message (Jinshan Xiong, 2026-12-17 01:54:06.000000000) ---
+Uploaded patch set 6.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-17 01:59:25.000000000) ---
+Patch Set 6:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-17 02:07:55.000000000) ---
+Patch Set 6:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-12-17 04:02:52.000000000) ---
+Patch Set 6: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140144/ : SUCCESS
+
+--- Message (Maloo, 2026-12-17 04:03:15.000000000) ---
+Patch Set 6:
+
+#### The following sessions will be run for Build 140144 (patch #6):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140144&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140144#redirect
+
+--- Message (Jinshan Xiong, 2026-12-17 05:56:11.000000000) ---
+Uploaded patch set 7.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-17 05:57:54.000000000) ---
+Patch Set 7:
+
+Looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-17 06:04:31.000000000) ---
+Patch Set 7:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-17 06:28:35.000000000) ---
+Patch Set 7: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140158/ : SUCCESS
+
+--- Message (Maloo, 2026-12-17 06:29:13.000000000) ---
+Patch Set 7:
+
+#### The following sessions will be run for Build 140158 (patch #7):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- custom on el9.7-x86_64/el9.7-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140158&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140158#redirect
+
+--- Message (Autotest, 2026-12-17 06:30:31.000000000) ---
+Patch Set 6:
+
+Onyx Autotest is abandoning the following sessions because: later build 140158 found
+- Enforced custom on el9.7-x86_64/ldiskfs servers and clients
