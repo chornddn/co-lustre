@@ -8,7 +8,7 @@ Resolution: Fixed
 Assignee:   Andreas Dilger
 Reporter:   Qian Yingjin
 Created:    Mon, 11 Jan 2021 13:29:53 +0000
-Updated:    Tue, 15 Dec 2026 10:46:13 +0000
+Updated:    Fri, 18 Dec 2026 15:02:43 +0000
 Resolved:   Mon, 7 Dec 2026 18:25:10 +0000
 Links:      Related: is related to  LU-11962; Related: is related to LU-13602; Related: is related to LU-13637
 
@@ -16,6 +16,25 @@ Links:      Related: is related to  LU-11962; Related: is related to LU-13602; R
 A closer coupling between the HSM archive state (a kind of a foreign layout) and Lustre File Level Redundancy (FLR) can make PCC and HSM management more consistent with the management of other replicas in the file system.
 
 This ticket tracks the basic functionality to make foreign layout as a FLR mirror component.
+
+--- Comment (JIRAUSER20216, Fri, 18 Dec 2026 14:58:45 +0000) ---
+Andreas, I was looking at the lme_hsm skip that 69768 added to lod_primary_pick(), and the write-pending path has a similar gap. In lod_declare_update_write_pending() the first loop skips HSM mirrors, but the "no primary, use any in-sync" fallback doesn't. If it picks the PCC-RO mirror as primary, the only in-sync data mirror gets marked stale and the file returns EIO for reads and writes on every client, even though the data on the OSTs is fine.
+
+To get there, the HSM mirror has to be in sync while the file is WRITE_PENDING, and no in-sync data mirror can be preferred. A PCC-RO attach on a file that is already WRITE_PENDING does the first part, since PCCRO_SET is accepted in any FLR state and it clears the stale flag on the existing HSM mirror. lod_fill_mirrors() does the second part when no mirror has the prefer flag, because it doesn't skip HSM mirrors when it picks a preferred mirror automatically. The HSM mirror wins the tie if it comes before the data mirror and the OSTs are rotational. The client also only sends a write intent in WRITE_PENDING when a component needs instantiating, because it doesn't treat the foreign component as something to stale. So the write has to land in an uninstantiated PFL component.
+
+The issue is reproducible on current master with the following steps (client with a PCC-RO dataset, roid=5, mdt..enable_pcc_ro=1 and osd-ldiskfs..nonrotational=0 on the OSTs):
+
+lfs mirror create -N2 -E 1M -c1 -i0 -E eof -c1 -i2 f; echo data > f
+lfs pcc attach -r -i 5 f                     # [A, X, HSM]
+dd of=f conv=notrunc ...                     # PCCRO cleared, HSM stale
+lfs mirror extend -N -E 1M -c1 -i1 -E eof -c1 -i2 f; lfs mirror resync f   # [A, X, HSM, B]
+# max_create_count=0 on OST0000 so LOD sees it inactive, write: B primary, A and X stale
+lfs pcc attach -r -i 5 f                     # HSM back in sync, file still WRITE_PENDING
+dd of=f bs=4k seek=512 conv=notrunc ...      # write at 2M -> EIO
+
+The MDT log then shows "found primary 3" (the HSM mirror), followed by B's components being staled, and every later read or write of the file fails with EIO.
+
+The fix is the same one-line skip in the fallback loop. With it, the same steps pick B as primary ("found primary 4"), the HSM mirror is staled instead, and the write and the reads on both clients succeed. It probably makes sense to leave HSM mirrors out of the auto-preference in lod_fill_mirrors() too. Since this ticket is closed, I was going to open a new LU for it, turning the steps above into a sanity-pcc test. Does that sound OK, or would you rather keep it here?
 
 --- Comment (pjo, Mon, 7 Dec 2026 18:25:09 +0000) ---
 Merged for 2.18

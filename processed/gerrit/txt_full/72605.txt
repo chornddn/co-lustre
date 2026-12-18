@@ -1,5 +1,5 @@
 Change:     72605
-Subject:    LU-21573 llite: keep async write errors after sync fallback
+Subject:    LU-21573 osc: do not record sync write errors in ar_rc
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/72605
 Change-Id:  Ic8cd40b25948fcc58fc73fb683bb9ec4fd1365e3
 Project:    fs/lustre-release
@@ -7,24 +7,24 @@ Branch:     master
 Status:     NEW
 Owner:      Chris Davis
 Created:    2026-12-13 02:32:49.000000000
-Updated:    2026-12-17 00:06:18.000000000
-Patch Set:  6
-Insertions: +110
-Deletions:  -10
-Comments:   19 (0 unresolved)
+Updated:    2026-12-18 19:24:17.000000000
+Patch Set:  8
+Insertions: +97
+Deletions:  -17
+Comments:   20 (0 unresolved)
 Hashtags:   pw_shepherd
 
 --- Labels ---
   Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: jenkins: +1
+  Verified: (no votes)
 
 --- Reviewers ---
   CC: Gerrit AI review for Lustre
   REVIEWER: Chris Horn, Jinshan Xiong, patrick bot
 
 --- Commit Message ---
-LU-21573 llite: keep async write errors after sync fallback
+LU-21573 osc: do not record sync write errors in ar_rc
 
 When an async OST_WRITE fails with an error that the OSC does not
 retry, such as -ESTALE or -ENOENT, brw_interpret() records it in
@@ -34,14 +34,20 @@ sent with vvp_io_commit_sync().  Since LU-15459, vvp_io_write_commit()
 then clears every recorded error, so close() returns 0 while the
 first write never reached the OST and reads back as zeroes.
 
-LU-15459 only meant to stop close() from failing with -EIO on the
-error of the sync write itself, which the application has already
-seen as a short write.  The sync OST_WRITE records its result in
-ar_rc as well, so read and clear ar_rc before the sync write and
-keep that error in lli_async_rc for ll_flush() and ll_fsync().  Read
-and clear it again after the sync write, and keep that value unless
-the sync write failed.  The pages are still lost, but the
-application is now told.
+LU-15459 cleared ar_rc in vvp_io_write_commit() because a failing
+sync OST_WRITE also went through brw_interpret()->osc_process_ar()
+and wrote its own error into ar_rc, causing close() to return -EIO
+after write() had already returned a short write.
+
+Fix this at the source in osc_process_ar(): do not record ar_rc when
+ext->oe_sync is set, while still updating ar_force_sync and
+ar_min_xid so sync mode is entered on failure and cleared on a later
+successful write.  Forbid merging sync and async extents explicitly in
+can_merge() so ext->oe_sync holds for the whole RPC, and remove the
+LU-15459 clear from vvp_io_write_commit().  Sync write errors are no
+longer stored in ar_rc at all, and earlier async writeback errors
+remain intact for ll_flush() and ll_fsync() without racing against
+concurrent sync writes or close().
 
 This was seen in large scale fault injection testing, where clients
 received -ESTALE for OST_WRITE as an OST finished recovery during
@@ -1066,3 +1072,57 @@ Patch Set 6:
 Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140103&commit=Apply+Filter
 
 Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140103#redirect
+
+--- Message (Chris Davis, 2026-12-18 18:46:54.000000000) ---
+Uploaded patch set 7.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-18 18:48:24.000000000) ---
+Patch Set 7:
+
+Looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-18 18:51:17.000000000) ---
+Patch Set 7:
+
+Cannot build patch due to 14, messages:
+
+ make[4]: *** [scripts/Makefile.build:249: /home/green/git/lustre-release/lustre/llite/vvp_io.o] Error 1
+make[3]: *** [scripts/Makefile.build:478: /home/green/git/lustre-release/lustre/llite] Error 2
+make[2]: *** [scripts/Makefile.build:478: /home/green/git/lustre-release/lustre] Error 2
+make[1]: *** [Makefile:1944: /home/green/git/lustre-release] Error 2
+make: *** [Makefile:144: __modules] Error 2
+ /home/green/git/lustre-release/lustre/llite/vvp_io.c: In function âvvp_io_read_startâ:
+ /home/green/git/lustre-release/lustre/llite/vvp_io.c:923:47: error: âinodeâ undeclared (first use in this function)
+   923 |         struct ll_inode_info *lli = ll_i2info(inode);
+       |                                               ^~~~~
+ /home/green/git/lustre-release/lustre/llite/vvp_io.c:923:47: note: each undeclared identifier is reported only once for each function it appears in
+ /home/green/git/lustre-release/lustre/llite/vvp_io.c: In function âvvp_io_write_commitâ:
+ /home/green/git/lustre-release/lustre/llite/vvp_io.c:1263:23: error: unused variable âinodeâ [-Werror=unused-variable]
+  1263 |         struct inode *inode = vvp_object_inode(obj);
+       |                       ^~~~~
+
+--- Message (jenkins, 2026-12-18 19:14:25.000000000) ---
+Patch Set 7: Verified-1
+
+Build Failed 
+
+https://build.whamcloud.com/job/lustre-reviews/140289/ : FAILURE
+
+--- Message (patrick bot, 2026-12-18 19:18:26.000000000) ---
+Patch Set 7:
+
+(1 comment)
+
+--- Message (Chris Davis, 2026-12-18 19:21:15.000000000) ---
+Uploaded patch set 8.
+
+Outdated Votes:
+* Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-18 19:24:17.000000000) ---
+Patch Set 8:
+
+Code-wise looks good to me.
