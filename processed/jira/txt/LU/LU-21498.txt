@@ -3,12 +3,13 @@ Summary:    sanity-sec test_100: client GPF in ldlm_resource_getref from ldlm_cl
 Link:       https://jira.whamcloud.com/browse/LU-21498
 Type:       Bug
 Priority:   Medium
-Status:     Open
-Resolution: Unresolved
+Status:     Resolved
+Resolution: Duplicate
 Assignee:   WC Triage
 Reporter:   Maloo
 Created:    Wed, 9 Dec 2026 21:11:27 +0000
-Updated:    Wed, 9 Dec 2026 21:11:27 +0000
+Updated:    Fri, 18 Dec 2026 12:48:14 +0000
+Resolved:   Fri, 18 Dec 2026 12:48:15 +0000
 
 --- Description ---
 This issue was created by maloo for Patrickbot 
@@ -74,3 +75,18 @@ Raised by Patch Watcher run pw-engineer-72324-ps2-4ddcd822ff2e on https://review
 VVVVVVV DO NOT REMOVE LINES BELOW, Added by Maloo for auto-association VVVVVVV
 
 sanity-sec test_100 - trevis-152vm1 crashed during sanity-sec test_100
+
+--- Comment (JIRAUSER24100, Fri, 18 Dec 2026 12:48:14 +0000) ---
+Duplicate of LU-21444. Both crash in cfs_hash_for_each_relax() walking an OSC namespace resource hash from ldlm_cli_cancel_unused() / osc_disconnect() on client umount. Both are only in review-dne-selinux-ssk-part-2, and both first appeared on the same master base (1250f14c5a, the Dec 3 landings). Each failure finds the same value, 0x7fffffffffffffff, in memory that should hold a hash pointer.
+
+What the crashes show (disassembly of the matching el8 obdclass build):
+
+	The LU-21498 crashes (https://testing.whamcloud.com/test_sets/c380a675-f5ec-4acc-a48a-7d6bcf39a8ca and three more, sanity-sec 41, 42, 59a; one of them el9.8) are at cfs_hash_for_each_relax+0x1a5. That is the first hs_get() of a bucket, so hhead->first in the bucket itself read 0x7fffffffffffffff (RSI), and the resource pointer derived from it is 0x7ffffffffffffff7. RAX 0x5a5a5a5a5a5a5a5a is only the LP_POISON constant loaded for the LASSERT in ldlm_resource_getref(). It is not freed memory, so the "resource being freed during the walk" reading in the description is not what happened.
+
+	LU-21444 (https://testing.whamcloud.com/test_sets/ec41a6c6-2966-417a-9bd6-8f735b6f2f23) is at +0x155, the bucket spinlock, with a bad bucket pointer. The PTE printed for that address is 7fffffffffffffff too.
+
+So memory belonging to the namespace hash (bucket contents, and in LU-21444 a page table entry) is overwritten with 0x7fffffffffffffff. The walk on umount is only where this is noticed. The pattern fits a zeroed lprocfs counter block: lc_min is set to LC_MIN_INIT (0x7fffffffffffffff) at offset 8 of each 40 byte counter, and the other fields are 0. With the bucket heads at offset 0x38, that puts LONG_MAX in head 2 and leaves heads 0 and 1 empty, which matches the crashes. The likely cause is a stale write into freed memory. I did not find the writer; nothing landed on Dec 3 adds such a store itself.
+
+Rate: 4 of about 1914 review-dne-selinux-ssk-part-2 sessions in 30 days, plus the LU-21444 one.
+
+Reproduction attempt at master bf782e1fb7: rocky8 4.18.0-553 cluster (one MDS with 2 MDTs, OSS with 4 OSTs, 2 clients, all booted with slub_debug=FZPU), full sanity-sec with SHARED_KEY=true. 133 pass, 4 unrelated failures, no crash, and no slub poison, redzone or oops report on any node. At this rate, one run cannot show the bug is gone.
