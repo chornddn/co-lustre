@@ -1,0 +1,102 @@
+Key:        LU-21654
+Summary:    DNE: remote update llog create is charged to a user's project quota, cross-MDT rename fails half-applied
+Link:       https://jira.whamcloud.com/browse/LU-21654
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Robert Read
+Reporter:   Robert Read
+Created:    Thu, 17 Dec 2026 21:10:53 +0000
+Updated:    Thu, 17 Dec 2026 22:04:08 +0000
+Links:      Related: is related to  LU-21321; Related: is related to  LU-21289; Related: is related to  LU-20421
+
+--- Description ---
+A cross-MDT rename of a directory whose project ID is at its inode hard limit fails with EIO (sometimes ENOENT) and is left partly applied. Afterwards the old or the new name can be a dangling entry: ls shows d?????????, and the MDT logs mdt_cross_open() ... doesn't exist!: rc = -14.
+
+The rename itself should not need quota. What fails is the creation of a new plain update llog on a remote MDT, which is charged to the project ID of the directory being renamed.
+
+Reproduction
+
+Master 2.17.90 (bf782e1fb7), ldiskfs, 4 MDTs on 3 servers, 1 client, osd-..quota_slave_md.enabled=ugp. Four workers in parallel, each looping:
+
+lfs mkdir -i $b $D/p$a/d            # a, b: random MDT indexes
+lfs project -p $id -s -r $D/p$a/d   # a new project ID each time
+lfs setquota -p $id -b 0 -B 1 -i 0 -I 1 $MNT
+mv $D/p$a/d $D/p$c/d                # c != a
+rm -rf $D/p$c/d
+lfs setquota -p $id -b 0 -B 0 -i 0 -I 0 $MNT
+
+where $D/p0 .. $D/p3 are directories made with lfs mkdir -i 0..3.
+
+On 2.17.90 it failed within the first few iterations in both runs I made, on a freshly formatted filesystem. I have not checked whether that holds on an aged filesystem; on an older 2.17.63-based build the same reproducer took between about 2,000 and 17,000 renames to fail.
+
+Controls that ran clean for tens of thousands of renames on the older build: the same loop with no limit set, and with the limit set on a different, unused project ID.
+
+Logs (2.17.90)
+
+On the remote MDT (MDT0002), in the OUT service thread, creating the update llog object:
+
+(out_handler.c:1362:out_handle()) lustre1-MDT0002: opc: 0x1 [0x2c0000401:0x3:0x0]
+(osd_quota.c:564:osd_declare_qid()) fid=[0x2c0000401:0x3:0x0] 0000000000000000 ino=0 type=2, id=2402000001
+(qsd_handler.c:293:qsd_req_completion()) $$$ DQACQ returned -122, flags:0x1  qsd:lustre1-MDT0002 rtype:md qtype:prj id:2402000001 enforced:1 granted: 1 ... usage: 1
+(qsd_handler.c:762:qsd_op_begin0()) $$$ acquire quota failed:-122  qsd:lustre1-MDT0002 rtype:md qtype:prj id:2402000001
+
+On the coordinating MDT (MDT0001):
+
+(osp_md_object.c:1172:osp_write_interpreter()) error [0x2c0000401:0x1:0x0]: rc = -122
+(osp_md_object.c:1172:osp_write_interpreter()) error [0x2c0000401:0x2:0x0]: rc = -5
+
+2402000001 is the project ID of the directory being renamed. The client's rename RPC returns -5.
+
+On the older build the same charge is visible (osd_declare_qid() fid=[0x200000401:0x1e:0x0] ... type=2, id=), and the coordinating MDT reports:
+
+(llog_osd.c:211:llog_osd_read_header()) not reading header from 0-byte log
+(llog_cat_server.c:482:llog_cat_add_rec()) lustre1-MDT0000-osp-MDT0003: initialization error: rc = -116
+(update_trans.c:1070:top_trans_stop()) lustre1-MDT0000-osp-MDT0003: write updates failed: rc = -116
+
+By then the coordinating MDT has already applied its local updates (the name is inserted in the target directory), so the client gets an error for a rename that is partly done.
+
+Analysis
+
+out_create() uses the per-thread tti_attr, which persists across requests, and la_from_obdo() sets only the fields the sender flagged valid. The update llog create sends mode, type, times, and uid/gid of 0, but no project ID, so la_projid holds whatever that thread handled last. out_attr_get() on the directory being renamed is one way it gets the directory's project ID. osd_declare_create() passes la_projid to osd_declare_inode_qid() without checking la_valid.
+
+update_recovery_create() has the same pattern with uti_attr.
+
+Patch: https://review.whamcloud.com/c/fs/lustre-release/+/73028 clears the attr before la_from_obdo() in both places and adds sanity-quota test_40e. Without it test_40e fails in the first few renames; with it the test passes, and 100,430 renames of the reproducer ran with no failure.
+
+Related
+
+	LU-20421: handling of an update log write error in a distributed transaction.
+
+	LU-21289: update llog cancel racing a declared write.
+
+	LU-21321: a partial cross-MDT rename leaves a dangling source.
+
+--- Comment (rread, Thu, 17 Dec 2026 21:56:17 +0000) ---
+Patch: https://review.whamcloud.com/c/fs/lustre-release/+/73028
+
+It clears the per-thread attr before la_from_obdo() in out_create() and update_recovery_create(), and adds sanity-quota test_40e (four threads, each renaming across MDTs directories that have a project of their own with a 1-inode hard limit).
+
+Results on master 2.17.90, ldiskfs, 4 MDTs on 3 servers:
+
+	Without the patch, test_40e fails in the first few renames: renames return an error, an rmdir returns EIO, and a dangling name is left.
+
+	With the patch, test_40e passes, and a longer run of the same workload completed 100,430 renames with no failure and no dangling name.
+
+The update_recovery_create() change is not exercised by either run.
+
+The patch does not change what the coordinating MDT does when an update llog write fails for another reason: a rename can still be left partly applied then (LU-20421, LU-21321).
+
+--- Comment (gerrit, Thu, 17 Dec 2026 21:56:09 +0000) ---
+"Robert Read " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73028
+
+Subject: LU-21654 target: clear the attr before a remote create
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 4f18846d56f79e690dca162ab6fa88503f373424

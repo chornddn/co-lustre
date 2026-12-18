@@ -7,7 +7,7 @@ Branch:     master
 Status:     NEW
 Owner:      Jinshan Xiong
 Created:    2026-12-17 01:54:06.000000000
-Updated:    2026-12-17 06:24:35.000000000
+Updated:    2026-12-17 19:39:01.000000000
 Patch Set:  2
 Insertions: +39
 Deletions:  -9
@@ -15,12 +15,12 @@ Comments:   0 (0 unresolved)
 Hashtags:   pw_shepherd
 
 --- Labels ---
-  Code-Review: (no votes)
+  Code-Review: Artem Blagodarenko: +1
   Patch-Lock: (no votes)
   Verified: jenkins: +1
 
 --- Reviewers ---
-  REVIEWER: Chris Horn, Timothy Day
+  REVIEWER: Chris Horn, Artem Blagodarenko, Timothy Day
 
 --- Commit Message ---
 LU-21382 ptlrpc: abort server bulk immediately on send failure
@@ -345,3 +345,29 @@ Patch Set 2:
 Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140157&commit=Apply+Filter
 
 Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140157#redirect
+
+--- Message (Artem Blagodarenko, 2026-12-17 19:39:01.000000000) ---
+Patch Set 2: Code-Review+1
+
+I hit the same wait from another side, while testing the P2P DMA series (LU-21602) over real InfiniBand (Connect-IB, RHEL 10.3).
+
+How I got there: sanity 398zb makes the client refuse to map P2P memory. The client fails the read at once, but an ost_io thread on the OSS stayed in target_bulk_io() for 11 to 100s. The client sends a PUT_NAK, so the SEND event of the bulk PUT fails and no ACK follows. A refused write is not affected, because its GET gets both a SEND and a REPLY event.
+
+bpftrace on the OSS, one refused 1 MiB P2P read:
+
+    without the patch: SEND event, status -121, unlinked 0, bd_refs stays 1
+                       ptlrpc_abort_bulk() at the deadline, 36.9s in target_bulk_io()
+    with the patch:    same event, the thread wakes and calls ptlrpc_abort_bulk()
+                       3ms in target_bulk_io()
+
+P2P is not needed to see it: failing the PUT of an ordinary read with an LNet drop rule (-e remote_error) held the thread for 100s and the client read for 112s.
+
+Review: I found no problems. bd_failure and bd_refs are both checked under bd_lock, and ptlrpc_abort_bulk() still waits until the last MD is unlinked, so the pages are not released under an active transfer.
+
+One note, not a request for this patch: the server sends no reply after a failed bulk, so the client still waits for its own RPC timeout before it resends (16s over o2ib and 66s over tcp in my runs).
+
+Tested: this patch and its parent 72983, cherry-picked onto the LU-21602 series (base 2.17.63-105), on both client and servers:
+- o2ib, RHEL 10.3: sanity 224e 10/10 pass, sanity 118, 224, 398 and sanityn 201: 42 pass, 0 fail, 3 skip. The OSS logged 10 failed bulks, no bulk timeout and no stuck thread.
+- tcp, 4-node VM clusters: sanity 224a-224e pass. recovery-small: 139 pass, 1 fail, 2 skip. The failure is 10a, "failed to chmod /mnt/lustre: 1", the same as LU-21552, which is older than this patch. No bulk failed in that test.
+
+The patch has no test, so I pushed one on top of it: https://review.whamcloud.com/73024 (sanity 224e). It fails without this patch and needs no RDMA hardware.

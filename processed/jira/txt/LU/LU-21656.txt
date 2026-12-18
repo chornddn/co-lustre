@@ -1,0 +1,36 @@
+Key:        LU-21656
+Summary:    client LRU cancels young locks to fill aged-lock cancel batch
+Link:       https://jira.whamcloud.com/browse/LU-21656
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Andreas Dilger
+Created:    Thu, 17 Dec 2026 22:07:09 +0000
+Updated:    Thu, 17 Dec 2026 23:33:42 +0000
+Links:      Related: is related to  LU-21612; Related: is related to  LU-11509
+
+--- Description ---
+When the client LDLM LRU is scanned for aged locks only (min == 0, e.g. ldlm_cli_pool_recalc() -> ldlm_cancel_lru(ns, 0, LCF_ASYNC, 0), which runs on every last decref of a client lock), ldlm_prepare_lru_list() cancels the first lock only if it is idle longer than lru_max_age (or the LRU-resize SLV says so). After that first lock is added, the loop sets min = batch (lru_cancel_batch, default 16), and both ldlm_cancel_aged_policy() and ldlm_cancel_lrur_policy() return CANCEL for any lock while added . So the next 15 unused locks are cancelled regardless of their age and regardless of lru_size.
+
+One stale lock thus makes the client drop a batch of young, recently used locks even when the LRU is far below its size limit. This loses cached state for no reason (attributes, layouts, DoM/extent data), and costs extra cancel and re-enqueue RPCs.
+
+This was seen in sanity-pcc test_26 (LU-21612): with lru_size=10000 (LRU resize off), a decref during lfs pcc state cancelled 3 MDT0000 locks in one batch: a PR lock last used more than 600s before (legitimately aged), the 0.4s old CR layout lock of a PCC-RO attached file, and a fresh PR lock on the root directory. Losing the layout lock detached the PCC-RO copy. It reproduces with lctl set_param ldlm.namespaces.mdc.lru_max_age=3000 and sanity-pcc test_26 repeated.
+
+The batch-fill logic dates from commit 3d4b5dacb305 ("LU-11518 ldlm: cancel LRU improvement"), before the LFRU lists of LU-11509 (the scan only walks ns_unused_normal_list, so LFRU does not change the behaviour).
+
+The batch should only be filled with locks that are themselves close to aging out, or when the LRU is near its lru_size limit, so that recently used locks are not cancelled just to fill a batch. Explicit lru_size reduction, lru_size=clear, the shrinker (min > 0) and ELC (max != 0) keep their behaviour.
+
+--- Comment (gerrit, Thu, 17 Dec 2026 23:33:42 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73030
+
+Subject: LU-21656 ldlm: fill LRU cancel batch only with old locks
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 09fdea2426756aa46f071887a283ccc30a9b931c

@@ -1,0 +1,165 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21654] DNE: remote update llog create is charged to a user's project quota, cross-MDT rename fails half-applied</title>
+                <link>https://jira.whamcloud.com/browse/LU-21654</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;A cross-MDT rename of a directory whose project ID is at its inode hard limit fails with EIO (sometimes ENOENT) and is left partly applied. Afterwards the old or the new name can be a dangling entry: &lt;tt&gt;ls&lt;/tt&gt; shows &lt;tt&gt;d?????????&lt;/tt&gt;, and the MDT logs &lt;tt&gt;mdt_cross_open() ... doesn't exist!: rc = -14&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;The rename itself should not need quota. What fails is the creation of a new plain update llog on a remote MDT, which is charged to the project ID of the directory being renamed.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Reproduction"&gt;&lt;/a&gt;Reproduction&lt;/h2&gt;
+
+&lt;p&gt;Master 2.17.90 (bf782e1fb7), ldiskfs, 4 MDTs on 3 servers, 1 client, &lt;tt&gt;osd-&lt;b&gt;.&lt;/b&gt;.quota_slave_md.enabled=ugp&lt;/tt&gt;. Four workers in parallel, each looping:&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;lfs mkdir -i $b $D/p$a/d            # a, b: random MDT indexes
+lfs project -p $id -s -r $D/p$a/d   # a new project ID each time
+lfs setquota -p $id -b 0 -B 1 -i 0 -I 1 $MNT
+mv $D/p$a/d $D/p$c/d                # c != a
+rm -rf $D/p$c/d
+lfs setquota -p $id -b 0 -B 0 -i 0 -I 0 $MNT
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;where &lt;tt&gt;$D/p0&lt;/tt&gt; .. &lt;tt&gt;$D/p3&lt;/tt&gt; are directories made with &lt;tt&gt;lfs mkdir -i 0..3&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;On 2.17.90 it failed within the first few iterations in both runs I made, on a freshly formatted filesystem. I have not checked whether that holds on an aged filesystem; on an older 2.17.63-based build the same reproducer took between about 2,000 and 17,000 renames to fail.&lt;/p&gt;
+
+&lt;p&gt;Controls that ran clean for tens of thousands of renames on the older build: the same loop with no limit set, and with the limit set on a different, unused project ID.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Logs%282.17.90%29"&gt;&lt;/a&gt;Logs (2.17.90)&lt;/h2&gt;
+
+&lt;p&gt;On the remote MDT (MDT0002), in the OUT service thread, creating the update llog object:&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;(out_handler.c:1362:out_handle()) lustre1-MDT0002: opc: 0x1 [0x2c0000401:0x3:0x0]
+(osd_quota.c:564:osd_declare_qid()) fid=[0x2c0000401:0x3:0x0] 0000000000000000 ino=0 type=2, id=2402000001
+(qsd_handler.c:293:qsd_req_completion()) $$$ DQACQ returned -122, flags:0x1  qsd:lustre1-MDT0002 rtype:md qtype:prj id:2402000001 enforced:1 granted: 1 ... usage: 1
+(qsd_handler.c:762:qsd_op_begin0()) $$$ acquire quota failed:-122  qsd:lustre1-MDT0002 rtype:md qtype:prj id:2402000001
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;On the coordinating MDT (MDT0001):&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;(osp_md_object.c:1172:osp_write_interpreter()) error [0x2c0000401:0x1:0x0]: rc = -122
+(osp_md_object.c:1172:osp_write_interpreter()) error [0x2c0000401:0x2:0x0]: rc = -5
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;2402000001 is the project ID of the directory being renamed. The client's rename RPC returns -5.&lt;/p&gt;
+
+&lt;p&gt;On the older build the same charge is visible (&lt;tt&gt;osd_declare_qid() fid=&lt;span class="error"&gt;&amp;#91;0x200000401:0x1e:0x0&amp;#93;&lt;/span&gt; ... type=2, id=&amp;lt;project of the renamed directory&amp;gt;&lt;/tt&gt;), and the coordinating MDT reports:&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;(llog_osd.c:211:llog_osd_read_header()) not reading header from 0-byte log
+(llog_cat_server.c:482:llog_cat_add_rec()) lustre1-MDT0000-osp-MDT0003: initialization error: rc = -116
+(update_trans.c:1070:top_trans_stop()) lustre1-MDT0000-osp-MDT0003: write updates failed: rc = -116
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;By then the coordinating MDT has already applied its local updates (the name is inserted in the target directory), so the client gets an error for a rename that is partly done.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Analysis"&gt;&lt;/a&gt;Analysis&lt;/h2&gt;
+
+&lt;p&gt;&lt;tt&gt;out_create()&lt;/tt&gt; uses the per-thread &lt;tt&gt;tti_attr&lt;/tt&gt;, which persists across requests, and &lt;tt&gt;la_from_obdo()&lt;/tt&gt; sets only the fields the sender flagged valid. The update llog create sends mode, type, times, and uid/gid of 0, but no project ID, so &lt;tt&gt;la_projid&lt;/tt&gt; holds whatever that thread handled last. &lt;tt&gt;out_attr_get()&lt;/tt&gt; on the directory being renamed is one way it gets the directory's project ID. &lt;tt&gt;osd_declare_create()&lt;/tt&gt; passes &lt;tt&gt;la_projid&lt;/tt&gt; to &lt;tt&gt;osd_declare_inode_qid()&lt;/tt&gt; without checking &lt;tt&gt;la_valid&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;&lt;tt&gt;update_recovery_create()&lt;/tt&gt; has the same pattern with &lt;tt&gt;uti_attr&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;Patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73028" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73028&lt;/a&gt; clears the attr before &lt;tt&gt;la_from_obdo()&lt;/tt&gt; in both places and adds sanity-quota test_40e. Without it test_40e fails in the first few renames; with it the test passes, and 100,430 renames of the reproducer ran with no failure.&lt;/p&gt;
+
+&lt;h2&gt;&lt;a name="Related"&gt;&lt;/a&gt;Related&lt;/h2&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-20421" title="Corrupted entries caused by a distributed transaction failure: top_trans_stop()... write updates failed: rc = -116 " class="issue-link" data-issue-key="LU-20421"&gt;&lt;del&gt;LU-20421&lt;/del&gt;&lt;/a&gt;: handling of an update log write error in a distributed transaction.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-21289" title="DNE: live update llog cancel fails a cross-MDT operation in progress with EIO" class="issue-link" data-issue-key="LU-21289"&gt;LU-21289&lt;/a&gt;: update llog cancel racing a declared write.&lt;/li&gt;
+	&lt;li&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-21321" title="Unlink after partial cross-MDT rename leaves a dangling local ldiskfs entry on the source MDT" class="issue-link" data-issue-key="LU-21321"&gt;LU-21321&lt;/a&gt;: a partial cross-MDT rename leaves a dangling source.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101567">LU-21654</key>
+            <summary>DNE: remote update llog create is charged to a user's project quota, cross-MDT rename fails half-applied</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="rread">Robert Read</assignee>
+                                    <reporter username="rread">Robert Read</reporter>
+                        <labels>
+                    </labels>
+                <created>Thu, 17 Dec 2026 21:10:53 +0000</created>
+                <updated>Thu, 17 Dec 2026 22:04:08 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="509774" author="rread" created="Thu, 17 Dec 2026 21:56:17 +0000">&lt;p&gt;Patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73028" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73028&lt;/a&gt;&lt;/p&gt;
+
+&lt;p&gt;It clears the per-thread attr before &lt;tt&gt;la_from_obdo()&lt;/tt&gt; in &lt;tt&gt;out_create()&lt;/tt&gt; and &lt;tt&gt;update_recovery_create()&lt;/tt&gt;, and adds sanity-quota test_40e (four threads, each renaming across MDTs directories that have a project of their own with a 1-inode hard limit).&lt;/p&gt;
+
+&lt;p&gt;Results on master 2.17.90, ldiskfs, 4 MDTs on 3 servers:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;Without the patch, test_40e fails in the first few renames: renames return an error, an rmdir returns EIO, and a dangling name is left.&lt;/li&gt;
+	&lt;li&gt;With the patch, test_40e passes, and a longer run of the same workload completed 100,430 renames with no failure and no dangling name.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;The &lt;tt&gt;update_recovery_create()&lt;/tt&gt; change is not exercised by either run.&lt;/p&gt;
+
+&lt;p&gt;The patch does not change what the coordinating MDT does when an update llog write fails for another reason: a rename can still be left partly applied then (&lt;a href="https://jira.whamcloud.com/browse/LU-20421" title="Corrupted entries caused by a distributed transaction failure: top_trans_stop()... write updates failed: rc = -116 " class="issue-link" data-issue-key="LU-20421"&gt;&lt;del&gt;LU-20421&lt;/del&gt;&lt;/a&gt;, &lt;a href="https://jira.whamcloud.com/browse/LU-21321" title="Unlink after partial cross-MDT rename leaves a dangling local ldiskfs entry on the source MDT" class="issue-link" data-issue-key="LU-21321"&gt;LU-21321&lt;/a&gt;).&lt;/p&gt;</comment>
+                            <comment id="509773" author="gerrit" created="Thu, 17 Dec 2026 21:56:09 +0000">&lt;p&gt;"Robert Read &amp;lt;rread@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73028" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73028&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21654" title="DNE: remote update llog create is charged to a user's project quota, cross-MDT rename fails half-applied" class="issue-link" data-issue-key="LU-21654"&gt;LU-21654&lt;/a&gt; target: clear the attr before a remote create&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 4f18846d56f79e690dca162ab6fa88503f373424&lt;/p&gt;</comment>
+                    </comments>
+                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="100816">LU-21321</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="100782">LU-21289</issuekey>
+        </issuelink>
+            <issuelink>
+            <issuekey id="98191">LU-20421</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i0767r:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>
