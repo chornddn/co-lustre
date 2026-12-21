@@ -1,0 +1,37 @@
+Key:        LU-21692
+Summary:    llite: read switched to DIO by hybrid IO returns EIO for writes lost to eviction
+Link:       https://jira.whamcloud.com/browse/LU-21692
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Patrick Bot
+Created:    Mon, 21 Dec 2026 12:03:03 +0000
+Updated:    Mon, 21 Dec 2026 12:03:06 +0000
+Links:      Related: is related to  LU-21676
+
+--- Description ---
+When hybrid IO switches a buffered read to direct IO (read size at or above llite.*.hybrid_io_read_threshold_bytes), the read goes through generic_file_read_iter() with IOCB_DIRECT set. The kernel then flushes the range with filemap_write_and_wait_range(), and filemap_check_errors() returns and clears the AS_EIO left on the mapping when the client was evicted and its dirty pages were discarded. The application asked for a buffered read and gets EIO, although the data on the OST reads back correctly on the next call. A plain buffered read of the same file returns the correct data with no error.
+
+The same eviction also leaves a non uptodate page with no cl_page in the mapping (dump_page_cache shows it as "missing"). Lock cancellation does not drop it; a later buffered read re-reads and attaches it. With a DIO read nothing touches it, so it stays until the inode goes, which is what makes recovery-small test_18a/b/c fail their first pgcache_empty check after such a test_10d failure.
+
+Reproduced on master v2_17_90 (bf782e1fb7), rocky9 single node, two mounts of the same filesystem, with llite.*.hybrid_io_read_threshold_bytes=4194304:
+
+  lfs setstripe -i 0 -c 1 /mnt/lustre/f; echo -n hello | dd of=/mnt/lustre/f bs=5
+
+  stat /mnt/lustre2/f; lctl set_param fail_err=71 ldlm.namespaces.*.early_lock_cancel=0 fail_loc=0x305
+
+  echo -n ", world" >> /mnt/lustre2/f    (first mount is evicted, "hello" discarded)
+
+  lctl set_param fail_loc=0 ldlm.namespaces.*.early_lock_cancel=1; lfs df
+
+  dd if=/mnt/lustre/f bs=4M   -> Input/output error
+
+  dd if=/mnt/lustre/f bs=4M   -> correct data (5 zero bytes then ", world")
+
+recovery-small test_10d fails "wrong content found" (cmp: Input/output error) on the first try in that setting, since cmp reads in 4 MiB chunks (the st_blksize Lustre reports); with the default 8 MiB threshold it passed 10 of 10.
+
+Impact: at the default threshold this needs a read of 8 MiB or more after an eviction that discarded dirty pages of the same file. It is why change 69166 had to keep the 8 MiB read default rather than the 4 MiB it proposed (its PS1 to PS10 failed recovery-small test_10d this way in CI). A fix would let a hybrid switched read flush without consuming or reporting the mapping's writeback error, as a buffered read does.
+
+Found while settling LU-21676.
