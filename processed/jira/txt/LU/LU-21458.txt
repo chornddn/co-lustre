@@ -8,11 +8,140 @@ Resolution: Unresolved
 Assignee:   Di Wang
 Reporter:   Di Wang
 Created:    Mon, 7 Dec 2026 05:12:45 +0000
-Updated:    Mon, 21 Dec 2026 04:42:35 +0000
+Updated:    Mon, 21 Dec 2026 15:04:06 +0000
 Attachments: Metadata write-back cache (v2).pdf, image-2026-12-11-15-35-40-032.png, image-2026-12-11-15-43-47-030.png, image-2026-12-11-16-08-29-640.png, image-2026-12-13-22-17-21-937.png, image-2026-12-14-13-13-01-369.png, image-2026-12-14-16-31-58-577.png
 
 --- Description ---
 Create a new ticket to track metadata writeback cache work without using MemFS.
+
+--- Comment (JIRAUSER24000, Mon, 21 Dec 2026 15:04:06 +0000) ---
+Thanks Andreas. According to jbd2 statistics,  average usages is about 5% of 16GB journal. So the credit may not be the issue here.
+
+ 
+MDT0 (md120)
+MDT1 (md720)
+
+Transactions (requested)
+2847 (2534)
+3109 (2901)
+
+Max blocks per transaction
+1,048,576
+1,048,576
+
+Avg blocks logged per transaction
+45.5K
+52.9K
+
+Avg handles per transaction
+96.8K
+112.3K
+
+Waiting for transaction
+0 ms
+0 ms
+
+Transaction locked
+8 ms
+10 ms
+
+It turns out the issue is due to limited rs lock slots in the reply. When the MDT handles a batch RPC, the reply only has room for only 14 locks (RS_MAX_LOCKS), but a batch RPC may carries up to 64 operations, so the slots run out fast, then for each following sub-requests, the MDT starts an asynchronous journal commit immediately.  Though in this case, since the directory has been owned(EX) by the client, so no other clients can do any modification under this dir at all, i.e. we do not need save the rs lock (to protect replay) at all. After removing this, 
+
+Create (mdtest-easy-write, WBC on)
+
+Where the threads wait
+Share
+
+Quota: dqget from __dquot_initialize
+24–43% (checking this)
+
+Journal: do_get_write_access on the directory leaf block (dx_add_entry)
+19–32%
+
+Inode table block read
+7–22%
+
+xattr block
+7–13%
+
+Unlink (mdtest-easy-delete)
+
+Where the threads wait
+Share
+
+OSP llog: llog_cat_add_rec rwsem
+35–40%
+
+mark_inode_dirty, inode table
+20–30%
+
+Directory leaf delete_entry
+8–14%
+
+Quota dqget
+~8% (gone after the quota fix)
+
+Btw: here is the io500 md part I tried (by default parameters), and I will try different parameters(lru_max_age etc) to see any improvements.
+
+Phase (kIOPS)
+No DoM, off
+No DoM, on
+DoM, on
+DoM on / no DoM off
+
+easy-write
+25.9
+35.5
+40.7
+1.57x
+
+hard-write
+20.3
+20.9
+14.9
+0.73x
+
+find
+686
+819
+1058
+1.54x
+
+easy-stat
+66.5
+61.0
+63.2
+0.95x
+
+hard-stat
+104.2
+65.4
+73.8
+0.71x
+
+easy-delete
+17.6
+31.5
+37.6
+2.14x
+
+hard-read
+28.1
+16.4
+26.6
+0.95x
+
+hard-delete
+14.0
+13.3
+17.0
+1.21x
+
+md score
+45.2
+44.9
+51.7
+1.14x
 
 --- Comment (adilger, Mon, 21 Dec 2026 00:59:59 +0000) ---
 my ldiskfs journal credit reduction patch might help here?

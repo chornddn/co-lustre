@@ -1,5 +1,5 @@
 Change:     70746
-Subject:    LU-21192 osp: send the parent FID of new OST objects
+Subject:    LU-21192 mdd: give unwritten OST objects their parent FID
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/70746
 Change-Id:  Icca3ac3b185e368ac55bfa1241d16a2888741263
 Project:    fs/lustre-release
@@ -7,24 +7,24 @@ Branch:     master
 Status:     NEW
 Owner:      Artem Blagodarenko
 Created:    2026-11-11 23:19:33.000000000
-Updated:    2026-12-21 08:33:36.000000000
-Patch Set:  15
-Insertions: +822
+Updated:    2026-12-21 14:21:57.000000000
+Patch Set:  16
+Insertions: +941
 Deletions:  -59
-Comments:   110 (11 unresolved)
+Comments:   124 (1 unresolved)
 Hashtags:   pw_shepherd
 
 --- Labels ---
-  Code-Review: Andreas Dilger: +1
+  Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: Maloo: +1; jenkins: +1
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Gerrit AI review for Lustre
   REVIEWER: Andreas Dilger, Alex Zhuravlev, Marc Vef, Hiroshi Nishida, Keguang Xu, patrick bot
 
 --- Commit Message ---
-LU-21192 osp: send the parent FID of new OST objects
+LU-21192 mdd: give unwritten OST objects their parent FID
 
 An OST object learns the FID of its parent MDT-object (trusted.fid)
 only from a write, punch, fallocate or setattr from a client.  An
@@ -33,23 +33,43 @@ instantiated component past the end of a file, never names its file:
 lfs fid2path cannot map it, and a tool that reads an OST to find the
 files on it has to walk the namespace for them.
 
-When LOD creates the objects of a layout, pass the parent FID and the
-stripe index to OSP in the allocation hint, and OSP keeps it with the
-object.  It goes to the OST with the first ownership or layout version
-change of the object, at no extra cost.  At the last close of the
-file, mdd_close_pfid() sends it to the objects that still lack it,
-skipping those that the lazy size shows hold data, which the write
-gave their parent FID.  So a file whose data covers all its objects
-costs no RPC, and an empty file one per object.  The MDT pays one
-local transaction at the last close of a new file only if some of its
-objects still lack the parent FID.  It is an
-OST_SETATTR with OBD_MD_FLFID from the sync llog, in
-llog_setattr64_rec_v2, whose padding now holds the parent FID.  It is
-best effort: if the MDT restarts while the file is open, objects that
-are never written keep no parent FID, as before.  Nor is it sent
-when its llog record cannot be declared, as when the sync llog
-already holds max_sync_changes records, so it never adds to that
-queue past the limit.
+Nothing is sent when a file is created.  At the last close of a new
+file, the MDT guesses which of its objects got no RPC from a client,
+and sends the parent FID only to those.  An object is skipped if the
+lazy size shows that it holds data, which the write gave it, or if the
+MDT changed the times or the size of a file that is not mirrored,
+since the client sends that setattr, with the parent FID, to every
+object of the file (cl_setattr_ost()).  So a file whose data covers
+all of its objects, or that was touched, costs nothing.  An empty file
+costs one local MDT transaction at its last close, one llog record and
+one OST_SETATTR RPC per object, from the same queue as ownership
+changes. The parent FID also rides on an ownership or layout version
+change that the MDT sends to the object anyway, at no extra cost.
+
+Measured with createmany -o (empty files, created and closed) on a
+test cluster with QDR InfiniBand, 4 MDTs and 8 OSTs on RAM disks in
+VMs, ldiskfs, 16000 files per run in a directory on MDT0000:
+
+  stripes  create_pfid=0  create_pfid=1
+     1        1165/s          1058/s
+     4        1169/s          1071/s
+
+Each number is the mean of two rounds, with the order of the settings
+swapped in the second one.  The cost is about 9% for 1 and 4 stripes,
+so it comes mostly from the work at close on the MDT.  The OST_SETATTR
+RPCs are sent later from the queue.
+
+When LOD creates the objects of a layout, it passes the parent FID and
+the stripe index to OSP in the allocation hint, and OSP keeps it with
+the object, in memory.  At the last close, mdd_close_pfid() sends it
+to the objects that still lack it.  It is an OST_SETATTR with
+OBD_MD_FLFID from the sync llog, in llog_setattr64_rec_v2, whose
+padding now holds the parent FID.  It is best effort: if the MDT
+restarts while the file is open, or a client fails between its MDT and
+OST setattr, objects that are never written keep no parent FID, as
+before.  Nor is it sent when its llog record cannot be declared, as
+when the sync llog already holds max_sync_changes records, so it never
+adds to that queue past the limit.
 
 The OST stores a parent FID from an MDT setattr only if the object has
 none, deciding it again under the object lock, and replies to a
@@ -69,35 +89,39 @@ objects their parent, or they are destroyed with the volatile file.
 
 A layout swap (lfs migrate, lfs mirror extend) skipped objects with no
 parent FID, so the volatile file would later be sent as their parent.
-It now gives them their new parent, and OSP drops the one it kept. The
-swap sets it with out_xattr_set(), which leaves the parent FID that
-OFD keeps in memory as it was, so OST fid2path now reads it again.
-An MDT migration (lfs migrate -m) sets the new parent FID the same
-way, so a never-written object now gets one there too, at the cost of
-one more xattr_set RPC per such object.
+It now gives them their new parent, and OSP drops the one it kept.
+ The swap sets it with out_xattr_set(), which leaves the parent FID
+that OFD keeps in memory as it was, so OST fid2path now reads it
+again. An MDT migration (lfs migrate -m) sets the new parent FID the
+same way, so a never-written object now gets one there too, at the
+cost of one more xattr_set RPC per such object.
 
 The parent FID that the MDT sends has no layout (ost_layout is zero),
-as a trusted.fid from a pre-PFL client.  If such an object becomes an
-orphan of a composite file, layout LFSCK added a component with no
-stripes for it and wrote its slot past the component.  The object was
-never written, so it has no data: layout LFSCK now leaves the layout
-of a composite file as it is for such an orphan.
+as a trusted.fid from a pre-PFL client, and such an object has no
+data.  Layout LFSCK now skips an orphan object that was never written
+(ctime 0) and has a parent FID with no layout, as it skips a
+precreated one, so a layout rebuilt from the orphans comes from the
+written objects only, as before.  For a composite file it also does
+not add a component with no stripes for such an object.
 
-osp.*.create_pfid (default 1) turns this off.
+osp.*.create_pfid (default 1) turns this off.  An MDT of an older
+release drops ownership records that hold a parent FID: before such a
+downgrade, set create_pfid=0 and wait until sync_changes is 0.
 
 Add sanity test 27za, with the migrate and mirror extend of empty
-files, and the setattr RPCs that written objects and an ownership
-change save.  Keep sanity-lfsck 18c creating objects with no parent
-FID, and 17 leaving the objects its fault injection orphans without
-one, which 18a would otherwise count as orphans to repair.  Add
-sanity-lfsck 18i, an FLR file whose second mirror is never written
-and whose layout is lost, rebuilt by layout LFSCK.
+files, and the setattr RPCs that written objects, an ownership change
+and a touch save.  Keep sanity-lfsck 18c creating objects with no
+parent FID, and 17 leaving the objects its fault injection orphans
+without one, which 18a would otherwise count as orphans to repair.
+Add sanity-lfsck 18i, an FLR file whose second mirror is never written
+and whose layout is lost, rebuilt by layout LFSCK from the written
+mirror only.
 
 Test-Parameters: testlist=sanity env=ONLY=27za,ONLY_REPEAT=10
 Test-Parameters: testlist=sanity-lfsck
 Test-Parameters: testlist=sanity-flr
 Signed-off-by: Artem Blagodarenko <ablagodarenko@thelustrecollective.com>
-Assisted-by: Claude:claude-opus-5-5
+Assisted-by: ClaudeCode:claude-opus-5-5
 Change-Id: Icca3ac3b185e368ac55bfa1241d16a2888741263
 
 --- Review History ---
@@ -2795,3 +2819,172 @@ Patch Set 15:
 Patch Set 15:
 
 (2 comments)
+
+--- Message (Artem Blagodarenko, 2026-12-21 13:52:10.000000000) ---
+Uploaded patch set 16.
+
+Outdated Votes:
+* Code-Review+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Artem Blagodarenko, 2026-12-21 13:52:33.000000000) ---
+Patch Set 16:
+
+(11 comments)
+
+--- Message (Artem Blagodarenko, 2026-12-21 13:52:34.000000000) ---
+Patch Set 16:
+
+(1 comment)
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-21 13:57:50.000000000) ---
+Patch Set 16:
+
+(1 comment)
+
+1 code warning(s).
+If you believe the warnings are incorrect, please leave a comment with your explanations as a reply to the warning.
+
+--- Message (wc-checkpatch, 2026-12-21 13:58:39.000000000) ---
+Patch Set 16:
+
+(1 comment)
+
+1 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-21 14:21:12.000000000) ---
+Patch Set 16: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140459/ : SUCCESS
+
+--- Message (Maloo, 2026-12-21 14:21:57.000000000) ---
+Patch Set 16:
+
+#### The following sessions will be run for Build 140459 (patch #16):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- custom on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- custom on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- custom on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140459&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140459#redirect
