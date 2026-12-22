@@ -1,0 +1,68 @@
+Key:        LU-21704
+Summary:    interrupted flock wait leaks a waiting lock on the MDT
+Link:       https://jira.whamcloud.com/browse/LU-21704
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Andreas Dilger
+Created:    Mon, 21 Dec 2026 19:54:51 +0000
+Updated:    Tue, 22 Dec 2026 00:06:22 +0000
+Links:      Related: is related to LU-21706
+
+--- Description ---
+When a process waiting in flock() or fcntl(F_SETLKW) on a Lustre file is interrupted by a ptrace stop (for example a sampling profiler in native mode) or by a signal handled with SA_RESTART, ldlm_flock_completion_ast() returns -ERESTARTSYS and failed_lock_cleanup() drops the lock on the client only (LOCAL_ONLY). The MDT keeps the waiting request. The kernel restarts the syscall, which sends a new enqueue, so every interruption leaves one more waiting flock lock on the MDT.
+
+A 100Hz profiler attached to a few processes waiting on one lock file left about 487,000 waiting flock locks on that file within an hour. Every later reprocess of the resource walked them all with deadlock detection, holding MDT service threads long enough for soft lockups and client evictions. Evicting the client then cancelled the locks one at a time with a full reprocess after each (ldlm_cancel_lock_for_export()), which is O(N^2): in a VM, 70k waiting flocks took 456s to clean up with an ldlm_bl thread at 100% CPU, and much longer with dlmtrace enabled.
+
+Reproduced on master (2.17.90): 16 waiters with a 100Hz ptrace sampler for 30s left about 35,000 waiting locks on the MDT.
+
+Proposed fixes:
+
+1. Client: cancel the waiting lock on the server by its handle when the wait is interrupted, waiting for the reply unless a fatal signal is pending.
+
+2. Server: skip ldlm_reprocess_all() after cancelling a flock lock that was never granted, since waiting flocks do not block other requests.
+
+3. Server: limit the waiting flock requests per export (ldlm.namespaces.*.flock_waiting_max, default 16384, which an MDT without fix 2 still cleans up in tens of seconds), to protect the MDT from clients without fix 1.
+
+4. Client: an enqueue reply of -ENOLCK from the server LBUGs the client in ldlm_lock_put(), because ldlm_cli_enqueue_fini() also returns -ENOLCK when the lock was not found and its callers then drop one more reference. Return a server -ENOLCK as -EAGAIN there. The limit returns -EAGAIN on the wire so that older clients do not crash.
+
+--- Comment (gerrit, Mon, 21 Dec 2026 20:44:50 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73188
+
+Subject: LU-21704 ldlm: limit waiting flock requests per client
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: d2a72c6b343eca139d79844840d8182b85c9720d
+
+--- Comment (gerrit, Mon, 21 Dec 2026 20:44:50 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73187
+
+Subject: LU-21704 ldlm: skip reprocess after cancelling waiting flock
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 3524b97c3b137bb69ceb7f4fac2a8a1218d56f1f
+
+--- Comment (gerrit, Mon, 21 Dec 2026 20:44:49 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73186
+
+Subject: LU-21704 ldlm: cancel interrupted flock wait on the server
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: a9802b3fa3ef1e870a337feef890983920cfc64e
