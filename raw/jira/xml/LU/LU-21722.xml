@@ -1,0 +1,131 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21722] ptlrpc: reconnect during REPLAY_WAIT resets imp_replay_state to REPLAY and triggers server exp_lock_replay_needed LBUG</title>
+                <link>https://jira.whamcloud.com/browse/LU-21722</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Summary"&gt;&lt;/a&gt;Summary&lt;/h3&gt;
+
+&lt;p&gt;During target recovery, if a client reconnects while its final recovery ping is still in flight on the server, &lt;tt&gt;import_set_state_nolock()&lt;/tt&gt; resets &lt;tt&gt;imp-&amp;gt;imp_replay_state&lt;/tt&gt; back to &lt;tt&gt;LUSTRE_IMP_REPLAY&lt;/tt&gt; when restoring &lt;tt&gt;LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt;. If that in-flight final ping subsequently times out or fails and triggers a second reconnect, the client resumes recovery at &lt;tt&gt;LUSTRE_IMP_REPLAY&lt;/tt&gt; and replays LDLM locks a second time. Because the server already cleared &lt;tt&gt;exp_lock_replay_needed&lt;/tt&gt; upon receiving the first final ping, the duplicate &lt;tt&gt;LDLM_ENQUEUE&lt;/tt&gt; trips an assertion failure (&lt;tt&gt;LBUG&lt;/tt&gt;) on the target:&lt;/p&gt;
+
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-java"&gt;
+LustreError: ... (ldlm_lib.c:3532:target_queue_recovery_request()) ASSERTION( req-&amp;gt;rq_export-&amp;gt;exp_lock_replay_needed ) failed: LBUG
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;h3&gt;&lt;a name="RootCause"&gt;&lt;/a&gt;Root Cause&lt;/h3&gt;
+
+&lt;p&gt;The regression originates from commit &lt;tt&gt;d730750a6311&lt;/tt&gt; ("&lt;a href="https://jira.whamcloud.com/browse/LU-5651" title="ASSERTION( req-&amp;gt;rq_export-&amp;gt;exp_lock_replay_needed ) failed" class="issue-link" data-issue-key="LU-5651"&gt;&lt;del&gt;LU-5651&lt;/del&gt;&lt;/a&gt;: ptlrpc: fix import state during replay"), where &lt;tt&gt;import_set_state_nolock()&lt;/tt&gt; only skips resetting &lt;tt&gt;imp-&amp;gt;imp_replay_state&lt;/tt&gt; for &lt;tt&gt;CLOSED&lt;/tt&gt;, &lt;tt&gt;NEW&lt;/tt&gt;, &lt;tt&gt;DISCON&lt;/tt&gt;, and &lt;tt&gt;CONNECTING&lt;/tt&gt;, falling through to &lt;tt&gt;default:&lt;/tt&gt; for &lt;tt&gt;LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt;:&lt;/p&gt;
+
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-c"&gt;
+&lt;span class="code-keyword"&gt;static&lt;/span&gt; &lt;span class="code-keyword"&gt;&lt;span class="code-object"&gt;void&lt;/span&gt;&lt;/span&gt; import_set_state_nolock(&lt;span class="code-keyword"&gt;struct&lt;/span&gt; obd_import *imp,
+                                    &lt;span class="code-keyword"&gt;enum&lt;/span&gt; lustre_imp_state state)
+{
+        &lt;span class="code-keyword"&gt;switch&lt;/span&gt; (state) {
+        &lt;span class="code-keyword"&gt;case&lt;/span&gt; LUSTRE_IMP_CLOSED:
+        &lt;span class="code-keyword"&gt;case&lt;/span&gt; LUSTRE_IMP_NEW:
+        &lt;span class="code-keyword"&gt;case&lt;/span&gt; LUSTRE_IMP_DISCON:
+        &lt;span class="code-keyword"&gt;case&lt;/span&gt; LUSTRE_IMP_CONNECTING:
+                &lt;span class="code-keyword"&gt;break&lt;/span&gt;;
+        &lt;span class="code-keyword"&gt;case&lt;/span&gt; LUSTRE_IMP_REPLAY_WAIT:
+                imp-&amp;gt;imp_replay_state = LUSTRE_IMP_REPLAY_LOCKS;
+                &lt;span class="code-keyword"&gt;break&lt;/span&gt;;
+        &lt;span class="code-keyword"&gt;default&lt;/span&gt;:
+                imp-&amp;gt;imp_replay_state = LUSTRE_IMP_REPLAY;
+                &lt;span class="code-keyword"&gt;break&lt;/span&gt;;
+        }
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;Sequence leading to the server LBUG:&lt;/p&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;Client completes request and lock replay and enters &lt;tt&gt;LUSTRE_IMP_REPLAY_WAIT&lt;/tt&gt;. &lt;tt&gt;import_set_state_nolock()&lt;/tt&gt; saves &lt;tt&gt;imp-&amp;gt;imp_replay_state = LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;Client sends the final recovery ping (&lt;tt&gt;OBD_PING&lt;/tt&gt; with &lt;tt&gt;MSG_LOCK_REPLAY_DONE | MSG_REQ_REPLAY_DONE&lt;/tt&gt;), incrementing &lt;tt&gt;imp_replay_inflight&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;Server receives the final ping in &lt;tt&gt;target_queue_recovery_request()&lt;/tt&gt;; &lt;tt&gt;target_process_req_flags()&lt;/tt&gt; clears &lt;tt&gt;exp-&amp;gt;exp_lock_replay_needed&lt;/tt&gt; and queues the request on &lt;tt&gt;obd_final_req_queue&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;Before the final ping replies, the client reconnects (Reconnect #1) while the target is still in recovery (&lt;tt&gt;MSG_CONNECT_RECONNECT | MSG_CONNECT_RECOVERING&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;ptlrpc_connect_interpret()&lt;/tt&gt; restores &lt;tt&gt;imp-&amp;gt;imp_state&lt;/tt&gt; via &lt;tt&gt;import_set_state(imp, imp-&amp;gt;imp_replay_state)&lt;/tt&gt; (&lt;tt&gt;LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;import_set_state_nolock()&lt;/tt&gt; hits the &lt;tt&gt;default:&lt;/tt&gt; branch for &lt;tt&gt;LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt; and overwrites &lt;tt&gt;imp-&amp;gt;imp_replay_state = LUSTRE_IMP_REPLAY&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;Because &lt;tt&gt;imp_replay_inflight&lt;/tt&gt; is still non-zero for the in-flight final ping, &lt;tt&gt;ptlrpc_import_recovery_state_machine()&lt;/tt&gt; waits in &lt;tt&gt;LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt; and cannot immediately advance back to &lt;tt&gt;LUSTRE_IMP_REPLAY_WAIT&lt;/tt&gt; to restore &lt;tt&gt;imp_replay_state&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;The first final ping times out (or fails) and triggers Reconnect #2.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;ptlrpc_connect_interpret()&lt;/tt&gt; now restores &lt;tt&gt;imp-&amp;gt;imp_replay_state&lt;/tt&gt;, which is &lt;tt&gt;LUSTRE_IMP_REPLAY&lt;/tt&gt;, causing &lt;tt&gt;ptlrpc_import_recovery_state_machine()&lt;/tt&gt; to advance through &lt;tt&gt;LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt; and call &lt;tt&gt;ldlm_replay_locks()&lt;/tt&gt; again.&lt;/li&gt;
+	&lt;li&gt;A duplicate &lt;tt&gt;LDLM_ENQUEUE&lt;/tt&gt; with &lt;tt&gt;MSG_REQ_REPLAY_DONE&lt;/tt&gt; arrives at the server, where &lt;tt&gt;target_queue_recovery_request()&lt;/tt&gt; hits &lt;tt&gt;LASSERT(req-&amp;gt;rq_export-&amp;gt;exp_lock_replay_needed)&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;This was observed during OST recovery after server restart at scale when a client reconnected while its final recovery ping was delayed on the OST and then timed out.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="ProposedFix"&gt;&lt;/a&gt;Proposed Fix&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;Preserve &lt;tt&gt;imp-&amp;gt;imp_replay_state&lt;/tt&gt; in &lt;tt&gt;import_set_state_nolock()&lt;/tt&gt; by adding &lt;tt&gt;case LUSTRE_IMP_REPLAY_LOCKS:&lt;/tt&gt; alongside &lt;tt&gt;CLOSED&lt;/tt&gt; / &lt;tt&gt;NEW&lt;/tt&gt; / &lt;tt&gt;DISCON&lt;/tt&gt; / &lt;tt&gt;CONNECTING&lt;/tt&gt;:
+	&lt;ul&gt;
+		&lt;li&gt;Normal forward transition &lt;tt&gt;REPLAY -&amp;gt; REPLAY_LOCKS&lt;/tt&gt; still preserves &lt;tt&gt;imp_replay_state == LUSTRE_IMP_REPLAY&lt;/tt&gt;, so reconnects during mid-lock-replay still retry lock replay.&lt;/li&gt;
+		&lt;li&gt;Reconnect transition from &lt;tt&gt;REPLAY_WAIT&lt;/tt&gt; restoring &lt;tt&gt;REPLAY_LOCKS&lt;/tt&gt; preserves &lt;tt&gt;imp_replay_state == LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt;, so subsequent reconnects never re-replay locks.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;Explicitly initialize &lt;tt&gt;imp-&amp;gt;imp_replay_state = LUSTRE_IMP_REPLAY&lt;/tt&gt; in &lt;tt&gt;class_new_import()&lt;/tt&gt; and &lt;tt&gt;ptlrpc_init_import()&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;Add regression test &lt;tt&gt;replay-single&lt;/tt&gt; &lt;tt&gt;test_93d&lt;/tt&gt; using named fail_loc &lt;tt&gt;PTLRPC_REPLAY_WAIT_RECONNECT&lt;/tt&gt; to hold the first final ping on &lt;tt&gt;ost1&lt;/tt&gt; (&lt;tt&gt;OBD_FAIL_TGT_REPLAY_RECONNECT&lt;/tt&gt;), trigger a reconnect during &lt;tt&gt;REPLAY_WAIT&lt;/tt&gt;, let the first final ping time out, and verify recovery completes without hitting the OST assertion or evicting the client.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="Verification"&gt;&lt;/a&gt;Verification&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;Without fix:&lt;/b&gt; &lt;tt&gt;replay-single&lt;/tt&gt; &lt;tt&gt;test_93d&lt;/tt&gt; reliably reproduces &lt;tt&gt;ASSERTION( req-&amp;gt;rq_export-&amp;gt;exp_lock_replay_needed ) failed: LBUG&lt;/tt&gt; on &lt;tt&gt;ost1&lt;/tt&gt; in &lt;tt&gt;target_queue_recovery_request()&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;With fix:&lt;/b&gt; &lt;tt&gt;replay-single&lt;/tt&gt; &lt;tt&gt;93a&lt;/tt&gt;, &lt;tt&gt;93b&lt;/tt&gt;, &lt;tt&gt;93c&lt;/tt&gt;, &lt;tt&gt;93d&lt;/tt&gt; (including repeated runs), &lt;tt&gt;110h&lt;/tt&gt;, and &lt;tt&gt;recovery-small&lt;/tt&gt; &lt;tt&gt;170&lt;/tt&gt; all pass with no assertions and no client evictions.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101728">LU-21722</key>
+            <summary>ptlrpc: reconnect during REPLAY_WAIT resets imp_replay_state to REPLAY and triggers server exp_lock_replay_needed LBUG</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="alexvakhno">Alex Vakhno</reporter>
+                        <labels>
+                    </labels>
+                <created>Tue, 22 Dec 2026 18:26:31 +0000</created>
+                <updated>Tue, 22 Dec 2026 18:26:44 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                            <comments>
+                            <comment id="510043" author="JIRAUSER19624" created="Tue, 22 Dec 2026 18:26:44 +0000">&lt;p&gt;Attempting a fix&lt;/p&gt;</comment>
+                    </comments>
+                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i076nj:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

@@ -1,0 +1,87 @@
+Key:        LU-21722
+Summary:    ptlrpc: reconnect during REPLAY_WAIT resets imp_replay_state to REPLAY and triggers server exp_lock_replay_needed LBUG
+Link:       https://jira.whamcloud.com/browse/LU-21722
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Alex Vakhno
+Created:    Tue, 22 Dec 2026 18:26:31 +0000
+Updated:    Tue, 22 Dec 2026 18:26:44 +0000
+
+--- Description ---
+Summary
+
+During target recovery, if a client reconnects while its final recovery ping is still in flight on the server, import_set_state_nolock() resets imp->imp_replay_state back to LUSTRE_IMP_REPLAY when restoring LUSTRE_IMP_REPLAY_LOCKS. If that in-flight final ping subsequently times out or fails and triggers a second reconnect, the client resumes recovery at LUSTRE_IMP_REPLAY and replays LDLM locks a second time. Because the server already cleared exp_lock_replay_needed upon receiving the first final ping, the duplicate LDLM_ENQUEUE trips an assertion failure (LBUG) on the target:
+
+LustreError: ... (ldlm_lib.c:3532:target_queue_recovery_request()) ASSERTION( req->rq_export->exp_lock_replay_needed ) failed: LBUG
+
+Root Cause
+
+The regression originates from commit d730750a6311 ("rq_export->exp_lock_replay_needed ) failed" class="issue-link" data-issue-key="LU-5651">LU-5651: ptlrpc: fix import state during replay"), where import_set_state_nolock() only skips resetting imp->imp_replay_state for CLOSED, NEW, DISCON, and CONNECTING, falling through to default: for LUSTRE_IMP_REPLAY_LOCKS:
+
+static void import_set_state_nolock(struct obd_import *imp,
+                                    enum lustre_imp_state state)
+{
+        switch (state) {
+        case LUSTRE_IMP_CLOSED:
+        case LUSTRE_IMP_NEW:
+        case LUSTRE_IMP_DISCON:
+        case LUSTRE_IMP_CONNECTING:
+                break;
+        case LUSTRE_IMP_REPLAY_WAIT:
+                imp->imp_replay_state = LUSTRE_IMP_REPLAY_LOCKS;
+                break;
+        default:
+                imp->imp_replay_state = LUSTRE_IMP_REPLAY;
+                break;
+        }
+
+Sequence leading to the server LBUG:
+
+	Client completes request and lock replay and enters LUSTRE_IMP_REPLAY_WAIT. import_set_state_nolock() saves imp->imp_replay_state = LUSTRE_IMP_REPLAY_LOCKS.
+
+	Client sends the final recovery ping (OBD_PING with MSG_LOCK_REPLAY_DONE | MSG_REQ_REPLAY_DONE), incrementing imp_replay_inflight.
+
+	Server receives the final ping in target_queue_recovery_request(); target_process_req_flags() clears exp->exp_lock_replay_needed and queues the request on obd_final_req_queue.
+
+	Before the final ping replies, the client reconnects (Reconnect #1) while the target is still in recovery (MSG_CONNECT_RECONNECT | MSG_CONNECT_RECOVERING).
+
+	ptlrpc_connect_interpret() restores imp->imp_state via import_set_state(imp, imp->imp_replay_state) (LUSTRE_IMP_REPLAY_LOCKS).
+
+	import_set_state_nolock() hits the default: branch for LUSTRE_IMP_REPLAY_LOCKS and overwrites imp->imp_replay_state = LUSTRE_IMP_REPLAY.
+
+	Because imp_replay_inflight is still non-zero for the in-flight final ping, ptlrpc_import_recovery_state_machine() waits in LUSTRE_IMP_REPLAY_LOCKS and cannot immediately advance back to LUSTRE_IMP_REPLAY_WAIT to restore imp_replay_state.
+
+	The first final ping times out (or fails) and triggers Reconnect #2.
+
+	ptlrpc_connect_interpret() now restores imp->imp_replay_state, which is LUSTRE_IMP_REPLAY, causing ptlrpc_import_recovery_state_machine() to advance through LUSTRE_IMP_REPLAY_LOCKS and call ldlm_replay_locks() again.
+
+	A duplicate LDLM_ENQUEUE with MSG_REQ_REPLAY_DONE arrives at the server, where target_queue_recovery_request() hits LASSERT(req->rq_export->exp_lock_replay_needed).
+
+This was observed during OST recovery after server restart at scale when a client reconnected while its final recovery ping was delayed on the OST and then timed out.
+
+Proposed Fix
+
+	Preserve imp->imp_replay_state in import_set_state_nolock() by adding case LUSTRE_IMP_REPLAY_LOCKS: alongside CLOSED / NEW / DISCON / CONNECTING:
+	
+		Normal forward transition REPLAY -> REPLAY_LOCKS still preserves imp_replay_state == LUSTRE_IMP_REPLAY, so reconnects during mid-lock-replay still retry lock replay.
+
+		Reconnect transition from REPLAY_WAIT restoring REPLAY_LOCKS preserves imp_replay_state == LUSTRE_IMP_REPLAY_LOCKS, so subsequent reconnects never re-replay locks.
+
+	
+	
+
+	Explicitly initialize imp->imp_replay_state = LUSTRE_IMP_REPLAY in class_new_import() and ptlrpc_init_import().
+
+	Add regression test replay-single test_93d using named fail_loc PTLRPC_REPLAY_WAIT_RECONNECT to hold the first final ping on ost1 (OBD_FAIL_TGT_REPLAY_RECONNECT), trigger a reconnect during REPLAY_WAIT, let the first final ping time out, and verify recovery completes without hitting the OST assertion or evicting the client.
+
+Verification
+
+	Without fix: replay-single test_93d reliably reproduces ASSERTION( req->rq_export->exp_lock_replay_needed ) failed: LBUG on ost1 in target_queue_recovery_request().
+
+	With fix: replay-single 93a, 93b, 93c, 93d (including repeated runs), 110h, and recovery-small 170 all pass with no assertions and no client evictions.
+
+--- Comment (JIRAUSER19624, Tue, 22 Dec 2026 18:26:44 +0000) ---
+Attempting a fix
