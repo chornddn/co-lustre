@@ -1,0 +1,70 @@
+Key:        LU-21714
+Summary:    lctl ping: incorrect timeout unit in Netlink requests
+Link:       https://jira.whamcloud.com/browse/LU-21714
+Type:       Bug
+Priority:   Minor
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Sunghwan Kim
+Created:    Tue, 22 Dec 2026 08:13:46 +0000
+Updated:    Tue, 22 Dec 2026 08:23:29 +0000
+
+--- Description ---
+"lctl ping NID TIMEOUT" takes the timeout in seconds, as shown in its usage:
+
+usage: ping id [timeout (secs)]
+
+jt_ptl_ping() converts the timeout to milliseconds for the range check (timeout = 1000 * atol(argv[2])), but passes the original argv[2] to the Netlink request. The kernel interprets the Netlink timeout in milliseconds (lnet_ping_show_start() in lnet/lnet/api-ni.c, timeout * NSEC_PER_MSEC).
+
+This means that "lctl ping NID 18" uses an 18 ms timeout instead of 18 seconds.
+
+Both the ioctl fallback in jt_ptl_ping() and lnetctl ping --timeout pass the timeout in milliseconds. This also worked correctly before the Netlink conversion in d137e9823c ("LU-10003 lnet: use Netlink to support LNet ping commands", 2.16.0).
+
+It seems that this went unnoticed because the existing tests do not exercise "lctl ping" with an explicit timeout, and peers normally respond within a few milliseconds without network delays.
+
+In practice, this can cause health check scripts using "lctl ping NID TIMEOUT" to report false failures even with relatively small network delays. We ran into this issue in our HA environment, where it resulted in an unnecessary failover.
+
+Reproducer
+
+Tested on master (2.17.90) using two nodes over TCP:
+
+node1# lctl net_delay_add -s node1@tcp -d node2@tcp -l 1 -r 1
+node1# lctl ping node2@tcp 2
+failed to ping node2@tcp: Connection timed out
+node1# lnetctl ping --timeout 2 node2@tcp
+(success after about 1 s)
+node1# lctl ping node2@tcp 18
+failed to ping node2@tcp: Connection timed out
+node1# lctl net_delay_del -a
+
+The failing pings returned after about 1 second rather than 2 ms or 18 ms. This is because once the timed wait expires, lnet_ping() unlinks the MD and waits for the unlink event, which arrives when the delayed GET completes.
+
+Without the delay rule, "lctl ping node2@tcp 2" succeeds. 
+
+With the proposed fix, both "lctl ping node2@tcp 2" and "lctl ping node2@tcp 18" succeed even with the delay rule in place.
+
+I think the fix would be to pass the timeout in milliseconds, as lnetctl already does.
+
+Related change
+
+There is also a separate issue with how jt_ptl_ping() handles the default timeout. It uses 1000 ms both as the default value and to indicate that no timeout was specified (if (timeout != 1000)).
+
+When the timeout is omitted or explicitly set to 1 second, no timeout is sent through Netlink, and the kernel falls back to DEFAULT_PEER_TIMEOUT (180 s). The ioctl path, on the other hand, uses the 1-second default.
+
+Change 62014 (LU-19517) addresses this by using a default of -1 and checking timeout > 0, although it still passes the original argv[2] to Netlink.
+
+The two changes address slightly different issues: when to send the timeout and which unit to use. Since they touch the same lines, one of them will likely need to be rebased.
+
+--- Comment (gerrit, Tue, 22 Dec 2026 08:23:29 +0000) ---
+"Sunghwan Kim " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73216
+
+Subject: LU-21714 utils: send lctl ping timeout in milliseconds
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 14e98d9d373453870e6daf60b527bfcedef92f23
