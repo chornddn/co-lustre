@@ -1,0 +1,89 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21709] OST recovery aborted and evicted all replaying clients when one replay bulk stalled past the recovery deadline</title>
+                <link>https://jira.whamcloud.com/browse/LU-21709</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Symptom"&gt;&lt;/a&gt;Symptom&lt;/h3&gt;
+
+&lt;p&gt;After an OSS restart with several hundred clients, two OSTs aborted recovery and evicted most of their clients (485 of 553, and 437 of 556), even though all but one client had reconnected and were replaying normally. Clients lost dirty data (&lt;tt&gt;ll_dirty_page_discard_warn&lt;/tt&gt;) and applications saw EIO.&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;LustreError: (ldlm_lib.c:1001:target_check_recovery_timer()) testfs-OST022d: Aborting recovery
+LustreError: (ldlm_lib.c:3787:target_bulk_io()) @@@ timeout on bulk WRITE after 100+1796924307s  req@... x1884170833891840/t0(94489313790) o4-&amp;gt;...@10.x.x.x@tcp ... e 3 ... dl 1796924788 ... fl Complete:/604/0
+Lustre: (ldlm_lib.c:2521:target_recovery_overseer()) recovery is aborted, evict exports in recovery
+Lustre: testfs-OST022d: disconnecting 484 stale clients
+Lustre: testfs-OST022d: Recovery over after 4:42, of 553 clients 68 recovered and 485 were evicted.
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;h3&gt;&lt;a name="Cause"&gt;&lt;/a&gt;Cause&lt;/h3&gt;
+
+&lt;p&gt;The single &lt;tt&gt;tgt_recover&lt;/tt&gt; thread was replaying one client's &lt;tt&gt;OST_WRITE&lt;/tt&gt; and waited &lt;tt&gt;bulk_timeout&lt;/tt&gt; (100s) in &lt;tt&gt;target_bulk_io()&lt;/tt&gt; for a bulk GET that never completed. All other replays were queued behind it in transno order. While it waited, the recovery deadline passed and &lt;tt&gt;target_recovery_expired()&lt;/tt&gt; set &lt;tt&gt;OBDF_RECOVERY_EXPIRED&lt;/tt&gt;. The next client connect ran &lt;tt&gt;target_check_recovery_timer()&lt;/tt&gt;. That function was added by &lt;a href="https://jira.whamcloud.com/browse/LU-13464" title="MDT0000 remount in recovery 40 hours" class="issue-link" data-issue-key="LU-13464"&gt;&lt;del&gt;LU-13464&lt;/del&gt;&lt;/a&gt; to recover from a recovery timer that never fires: more than 30s after the deadline, it assumes the timer did not fire and sets &lt;tt&gt;OBDF_ABORT_RECOVERY&lt;/tt&gt;. When the thread returned, &lt;tt&gt;target_recovery_overseer()&lt;/tt&gt; took the abort path and evicted every export that had not finished.&lt;/p&gt;
+
+&lt;p&gt;A normal expiry would have taken the "recovery is timed out, evict stale exports" path instead. That path evicts only exports with no replay queued and continues with VBR, so only the stalled client would have been evicted.&lt;/p&gt;
+
+&lt;p&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-20633" title="target_bulk_io() incorrectly mixes monotonic and real time" class="issue-link" data-issue-key="LU-20633"&gt;&lt;del&gt;LU-20633&lt;/del&gt;&lt;/a&gt; (clock bases in &lt;tt&gt;target_bulk_io()&lt;/tt&gt;) does not avoid this. Early replies had already moved the stalled requests' &lt;tt&gt;rq_deadline&lt;/tt&gt; past the 100s bulk timeout (dl 17:46:28 vs bulk timeout at 17:46:04, and dl 17:47:57 vs 17:47:30), so the &lt;tt&gt;rq_deadline&lt;/tt&gt; clamp would not have shortened the stall.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Reproducer"&gt;&lt;/a&gt;Reproducer&lt;/h3&gt;
+
+&lt;p&gt;1 MDS, 2 OSS, 2 clients, ldiskfs, single NIC:&lt;/p&gt;
+&lt;ol&gt;
+	&lt;li&gt;&lt;tt&gt;replay_barrier ost1&lt;/tt&gt;, then uncommitted writes from client 1 and then client 2, so that client 1's replay has the lower transno.&lt;/li&gt;
+	&lt;li&gt;Restart ost1 with &lt;tt&gt;fail_loc=0x80000214&lt;/tt&gt; (&lt;tt&gt;OBD_FAIL_OST_BRW_PAUSE_BULK&lt;/tt&gt;) pausing the first replayed write past the recovery deadline, while a new client mount keeps connecting.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;Without the fix (2.16 based build), 2/2 runs ended with &lt;tt&gt;Aborting recovery&lt;/tt&gt;, &lt;tt&gt;Recovery over after 7:01, of 3 clients 1 recovered and 2 were evicted&lt;/tt&gt;, and the bystander client evicted. Dropping the server's bulk GET to client 1 with &lt;tt&gt;lctl net_drop_add -m GET&lt;/tt&gt;, instead of &lt;tt&gt;fail_loc&lt;/tt&gt;, gives the same result, through the &lt;tt&gt;target_bulk_io()&lt;/tt&gt; timeout.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Proposedfix"&gt;&lt;/a&gt;Proposed fix&lt;/h3&gt;
+
+&lt;p&gt;In &lt;tt&gt;target_check_recovery_timer()&lt;/tt&gt;, don't abort when &lt;tt&gt;OBDF_RECOVERY_EXPIRED&lt;/tt&gt; is already set (the timer did fire, and the recovery thread is only busy) and &lt;tt&gt;recovery_time_hard&lt;/tt&gt; has not passed. &lt;tt&gt;target_recovery_overseer()&lt;/tt&gt; then handles the expiry when the thread returns. The abort is kept for a timer that never fired and after the hard limit. A patch with a new replay-ost-single test follows.&lt;/p&gt;</description>
+                <environment />
+        <key id="101715">LU-21709</key>
+            <summary>OST recovery aborted and evicted all replaying clients when one replay bulk stalled past the recovery deadline</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="chrd">Christopher Davis</reporter>
+                        <labels>
+                    </labels>
+                <created>Tue, 22 Dec 2026 02:16:31 +0000</created>
+                <updated>Tue, 22 Dec 2026 02:16:31 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i076kn:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

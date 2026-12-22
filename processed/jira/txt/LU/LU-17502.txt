@@ -1,26 +1,100 @@
 Key:        LU-17502
-Summary:    distribute flock locking across multiple MDS nodes
+Summary:    detect flock deadlocks across MDTs
 Link:       https://jira.whamcloud.com/browse/LU-17502
 Type:       Improvement
 Priority:   Minor
 Status:     Open
 Resolution: Unresolved
-Assignee:   WC Triage
+Assignee:   Andreas Dilger
 Reporter:   Andreas Dilger
 Created:    Mon, 5 Feb 2024 00:48:50 +0000
-Updated:    Mon, 17 Mar 2025 23:07:23 +0000
+Updated:    Tue, 22 Dec 2026 07:01:52 +0000
 Labels:     hard
 Links:      Related: is related to  LU-18823; Related: is related to  LU-17276
 
 --- Description ---
-Lustre currently implements all of the flock locking only on MDT0000, and its MDS managing all of the flocks in the filesystem. This can lead to potential performance bottlenecks and high memory usage on the MDS when locking large numbers of files from many clients.
+Since DNE in Lustre 2.4, flock locks are handled on the MDT that holds the file's FID (ll_file_flock() enqueues on the inode FID and lmv_enqueue() sends it to lmv_fid2tgt()), so the flock load is already spread across MDTs by where the files are.
 
-It would be desirable for the flock management to scale across multiple MDS nodes for improved performance and reduced load on MDS0.  This would be fairly straight forward if clients would only lock one file at a time (e.g. manage file FID NNN flocking on the MDT where the FID is located).  It gets slightly more complex if there is MDT migration to another server, which may cause imbalanced lock traffic (though it can't ever be worse than today where 100% of the flock locking is done on a single node).
+POSIX lock deadlock detection does not work across MDTs.  ldlm_flock_deadlock() currently only follows waiting locks on the MDT where a new request arrives, so an AB/BA deadlock between POSIX locks on files on different MDTs is never detected: both processes wait until they are killed, whereas with both files on one MDT one of them gets EDEADLK at once.  This has been the case since 2.4.
 
-The more serious issue is lock ordering issues with clients locking multiple FIDs at the same time (e.g. AB/BA deadlock both for extents within a single file and between different files, and more complex chain variants of the same).  Is it possible/practical/efficient to distribute the flock deadlock/dependency checking across multiple servers?  Non-flock Lustre DLM internal file consistency locking avoids this distributed ordering issue (most of the time) by avoiding to hold multiple locks at the same time, and when this is strictly necessary the locks are taken in a pre-determined order to avoid deadlocks (or use "trylock and undo/restart" for efficiency if lock(s) already held and the next lock is not in the correct order).
+Non-flock Lustre DLM internal file consistency locking avoids this distributed ordering issue (most of the time) by avoiding to hold multiple locks at the same time, and when this is strictly necessary the locks are taken in a pre-determined order to avoid deadlocks (or use "trylock and undo/restart" for efficiency if lock(s) already held and the next lock is not in the correct order).
 
-For flock locking, the lock ordering is provided by the userspace application (i.e. outside of Lustre's control) and the code must determine if granting the lock would result in a possible deadlock, and return an error to the application in that case. 
+For flock locking, the lock ordering is provided by the userspace application (i.e. outside of Lustre's control) and the code must determine if granting the lock would result in a possible deadlock, and return an error to the application in that case.
 
-It would be necessary to determine if there are efficient algorithms for distributed locking with deadlock detection, where the "common" case of independent flock locks on individual files is distributed across MDTs, while cross-MDS communication is minimized.
+An efficient algorithm for distributed deadlock detection is needed, where the common case of independent flock locks on individual files stays on the file's own MDT, and cross-MDS communication is only needed for flocks that wait.  A design is in the comments.
 
-Another option to distribute the locking might be to determine the primary MDT for the lock management based on the JobID used by the application.  That should put most/all of the flocks for a single job on a single MDT, even if the job is distributed across many client nodes, and reduce/eliminate cross-MDS communication for that job.  However, if multiple jobs are locking the same files, or if the JobID is structured to contains the hostname, then the JobID would map to different MDTs and this would likely only increase complexity.
+Another option to distribute the locking might be to determine a primary MDT for the lock management based on the JobID used by the application.  That should put most/all of the flocks for a single job on a single MDT, even if the job is distributed across many client nodes, and reduce/eliminate cross-MDS communication for that job.  However, if multiple jobs are locking the same files, or if the JobID is structured to contains the hostname, then the JobID would map to different MDTs and this would likely only increase complexity.
+
+--- Comment (adilger, Tue, 22 Dec 2026 06:53:35 +0000) ---
+Design: cross-MDT flock deadlock detection
+
+Goal: detect AB/BA and longer POSIX lock cycles whose waiting locks are on different MDTs.  No client changes, no cost for flocks that are granted at once, and bounded cost for flocks that wait.
+
+What exists today
+
+	Each waiting flock records one edge, the owner of the first conflicting granted lock (blocking_owner, blocking_export), and is hashed into the waiter's export exp_flock_hash by owner (ldlm_flock_blocking_link()).
+
+	ldlm_flock_deadlock() follows the edges: owner -> its waiting lock on this MDT (found by peer NID + owner over this MDT's exports) -> that lock's blocking owner, until it comes back to the requester (EDEADLK) or reaches an owner that is not waiting on this MDT.  That last owner may be waiting on another MDT, which is where cycles are missed.
+
+	A lock that is already waiting can be failed later: ldlm_flock_cancel_on_deadlock() (used on RESCAN) sends a completion AST with LDLM_FL_FLOCK_DEADLOCK and the client returns EDEADLK (OBD_CONNECT_FLOCK_DEAD, which all current clients have).
+
+Design
+
+	Owner identity across MDTs: (client UUID, l_flock.owner).  The client's per-mount UUID (ll_sb_uuid) is its connect UUID on every MDT, so obd_uuid_lookup() finds that client's export on any MDT and its exp_flock_hash finds the owner's waiting lock.  No new index is needed.  The peer NID cannot be used across MDTs, since a client may reach different MDTs over different networks.  The local walk keeps NID + owner, which also catches one process using two mounts of the same filesystem.
+
+	Trigger: when the local walk ends at an owner Z that is not waiting on this MDT, and the filesystem has more than one MDT, the request waits as usual and is queued for a remote check.  RPCs cannot be sent under the resource lock, so the check runs from a per-namespace worker, flock_deadlock_delay seconds after the lock started waiting (tunable, default 1, -1 disables the remote check).  Most flock waits end sooner, and a deadlock never clears by itself, so the delay only postpones the EDEADLK.
+
+	Probe: the worker sends a new FLOCK_PROBE RPC 
+{initiators, owner Z, hop count}
+ to every other MDT over the existing MDT-MDT (OSP) connections.  MDTs advertise support with a connect flag and older ones are skipped.  The receiver looks Z up by (UUID, owner).  If Z is waiting there, it continues the walk locally as far as it can and replies either "cycle: reached initiator I" or "chain now ends at owner Z'", with the wait start time of each lock it passed; otherwise it replies "not waiting".  The originator repeats with Z' up to 10 hops (the kernel's MAX_DEADLK_ITERATIONS) or until no MDT has Z' waiting.
+
+	Coalescing: each worker pass groups its queued requests by chain-end owner, so N requests blocked behind the same holder (a flock storm on one file) cost one broadcast per pass, not N.  Answers are never cached between passes (see below).
+
+	Victim: when a cycle is found, fail the waiting lock in the cycle that started waiting last (start times come back in the replies, ties broken by (UUID, owner)).  So a cycle seen from two MDTs at once still fails only one waiter, and it is the request that closed the cycle, as in the kernel.  The MDT holding the victim checks under the resource lock that it is still waiting behind the same edge (an edge generation count), then fails it through ldlm_flock_cancel_on_deadlock(); that process gets EDEADLK.
+
+	Edge changes: when RESCAN relinks a waiting lock to a different blocking owner, that is a new edge and is queued for a remote check again, as the local check is re-run today.
+
+Correctness
+
+	Each request links its edge before its check runs, as the local check already does.  For a cycle whose edges are added on different MDTs, the check for the edge added last runs after all the others are linked, so it finds the cycle.  Caching "Z is not waiting" would break this, hence no caching.
+
+	Best effort, as in Linux: an unreachable or older MDT, or the hop limit, ends the walk without error.  POSIX only requires EDEADLK when a deadlock is detected.
+
+	Gaps shared with the local check today: a waiter records only one blocking owner, so a waiter behind several shared holders follows only the first; and threads sharing one owner can wait on two locks at once.
+
+Cost
+
+	Nothing for flocks granted at once, for waits shorter than the delay, or on single-MDT filesystems.
+
+	One broadcast of (MDT count - 1) small RPCs per distinct chain-end owner per pass, each a hash lookup on the receiver.  The per-client limit on waiting flocks (LU-21704) also bounds the work.
+
+	No persistent state and nothing extra in recovery: probes read only in-memory waiting locks, which clients rebuild by replay as today.
+
+Alternatives considered
+
+	A waiter registry on a home MDT chosen by hash of the client UUID: one RPC per hop instead of a broadcast, but every long wait must register and unregister there, and the registry must be rebuilt after failover or when MDTs are added or removed.  Worth it only for large MDT counts.
+
+	Asking the holder's client where its owner is waiting (a glimpse-style callback): no broadcast, but needs new clients and sees nothing from old ones.
+
+	Sending all flocks to one MDT, or by JobID: avoids cross-MDT cycles but brings back the single-MDS bottleneck this ticket is about.
+
+Flock placement and MDT0000 removal (LU-17818)
+
+	The probe needs only (client UUID, owner) lookups, so it works the same whether a flock resource lives on the MDT that holds the FID (today) or on one chosen by a hash of the FID.
+
+	Migrating inodes off MDT0000 does not move flocks, and does not need to.  mdd_migrate_object() migrates only the dentry of a file that is open (mdd_migrate_sanity_check() returns EBUSY: "is open, migrate only dentry"), and flocks exist only while the file is open.  Tested on a 2-MDT filesystem: while a flock() LOCK_EX on a read-only fd, a POSIX read lock or a POSIX write lock was held, lfs migrate -m 1 of the parent directory left the file's inode and FID on MDT0000, and a second process still could not take the lock.  With nothing open, the inode moved to MDT0001 with a new FID, and flocks taken after it is reopened go there.
+
+	For MDT0000 removal this means files kept open indefinitely (daemon lock files, job queues) keep their inode on MDT0000 until they are closed.  The removal procedure has to wait for or report those, unless open and flock state are made to move with the inode.
+
+--- Comment (adilger, Tue, 22 Dec 2026 06:08:50 +0000) ---
+Correction to the description: on current master flock locks are not all handled on MDT0000.  ll_file_flock() enqueues on the inode FID, and lmv_enqueue() sends it to lmv_fid2tgt(), the MDT that holds that FID, so flocks are already spread across MDTs by FID location.  On a 2-MDT filesystem, 50 shared flocks on a file on MDT0001 added 51 locks on MDT0001 and none on MDT0000, and the reverse for a file on MDT0000.
+
+So the cross-MDT deadlock problem described here already exists today.  ldlm_flock_deadlock() looks for the blocking owner's waiting lock only among the exports of the local MDT (obd_nid_export_for_each() on bl_exp->exp_obd), so an AB/BA deadlock between POSIX locks on files on different MDTs is never detected.  Two processes taking fcntl() locks on files a and b in opposite order: with both files on MDT0000 one gets EDEADLK within 2 seconds; with a on MDT0000 and b on MDT0001 both hang until killed.  (Tested on 2.17.90 plus 73205 below, which does not touch the deadlock code.)
+
+Notes for distributing flocks by a hash of the FID for LMR (LU-17818), so that fewer locks have to be rebuilt when an MDT fails over or is removed:
+
+	The server never looks at the MDT object for a flock (tgt_enqueue() goes straight to ldlm_handle_enqueue()), so the flock resource for a FID can live on any MDT.  The change is mainly client routing in lmv_enqueue() plus a server check that the FID maps to it.  All clients must use the same mapping, since a client routing by FLD and one routing by hash would lock the same file on different MDTs; that needs a connect flag.  A change of the MDT count or map moves resources, so their locks must move too, e.g. by having clients replay them.
+
+	Owner identity: today the owner is l_export plus l_flock.owner (ldlm_same_flock_owner()), and the deadlock lookup uses the peer NID plus the owner.  For lock state replicated to another MDT, the client mount UUID (sbi->ll_sb_uuid, sent as the connect UUID to every MDT and OST, so exp_client_uuid is the same on all targets for one mount), or a hash of it, plus l_flock.owner identifies the owner on any MDT.
+
+	https://review.whamcloud.com/73205 ("LU-21706 ldlm: index granted flocks by mode and owner") replaces the scan of all granted flocks on a resource with interval trees by mode plus an owner tree ordered by (export, owner, start).  Moving to a stable client identity would only change ldlm_flock_owner_cmp() and ldlm_same_flock_owner().  It should also make replaying many locks on one resource O(N log N) instead of O(N^2), which helps rebuilding locks after failover.

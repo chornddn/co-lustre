@@ -1,0 +1,44 @@
+Key:        LU-21709
+Summary:    OST recovery aborted and evicted all replaying clients when one replay bulk stalled past the recovery deadline
+Link:       https://jira.whamcloud.com/browse/LU-21709
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Christopher Davis
+Created:    Tue, 22 Dec 2026 02:16:31 +0000
+Updated:    Tue, 22 Dec 2026 02:16:31 +0000
+
+--- Description ---
+Symptom
+
+After an OSS restart with several hundred clients, two OSTs aborted recovery and evicted most of their clients (485 of 553, and 437 of 556), even though all but one client had reconnected and were replaying normally. Clients lost dirty data (ll_dirty_page_discard_warn) and applications saw EIO.
+
+LustreError: (ldlm_lib.c:1001:target_check_recovery_timer()) testfs-OST022d: Aborting recovery
+LustreError: (ldlm_lib.c:3787:target_bulk_io()) @@@ timeout on bulk WRITE after 100+1796924307s  req@... x1884170833891840/t0(94489313790) o4->...@10.x.x.x@tcp ... e 3 ... dl 1796924788 ... fl Complete:/604/0
+Lustre: (ldlm_lib.c:2521:target_recovery_overseer()) recovery is aborted, evict exports in recovery
+Lustre: testfs-OST022d: disconnecting 484 stale clients
+Lustre: testfs-OST022d: Recovery over after 4:42, of 553 clients 68 recovered and 485 were evicted.
+
+Cause
+
+The single tgt_recover thread was replaying one client's OST_WRITE and waited bulk_timeout (100s) in target_bulk_io() for a bulk GET that never completed. All other replays were queued behind it in transno order. While it waited, the recovery deadline passed and target_recovery_expired() set OBDF_RECOVERY_EXPIRED. The next client connect ran target_check_recovery_timer(). That function was added by LU-13464 to recover from a recovery timer that never fires: more than 30s after the deadline, it assumes the timer did not fire and sets OBDF_ABORT_RECOVERY. When the thread returned, target_recovery_overseer() took the abort path and evicted every export that had not finished.
+
+A normal expiry would have taken the "recovery is timed out, evict stale exports" path instead. That path evicts only exports with no replay queued and continues with VBR, so only the stalled client would have been evicted.
+
+LU-20633 (clock bases in target_bulk_io()) does not avoid this. Early replies had already moved the stalled requests' rq_deadline past the 100s bulk timeout (dl 17:46:28 vs bulk timeout at 17:46:04, and dl 17:47:57 vs 17:47:30), so the rq_deadline clamp would not have shortened the stall.
+
+Reproducer
+
+1 MDS, 2 OSS, 2 clients, ldiskfs, single NIC:
+
+	replay_barrier ost1, then uncommitted writes from client 1 and then client 2, so that client 1's replay has the lower transno.
+
+	Restart ost1 with fail_loc=0x80000214 (OBD_FAIL_OST_BRW_PAUSE_BULK) pausing the first replayed write past the recovery deadline, while a new client mount keeps connecting.
+
+Without the fix (2.16 based build), 2/2 runs ended with Aborting recovery, Recovery over after 7:01, of 3 clients 1 recovered and 2 were evicted, and the bystander client evicted. Dropping the server's bulk GET to client 1 with lctl net_drop_add -m GET, instead of fail_loc, gives the same result, through the target_bulk_io() timeout.
+
+Proposed fix
+
+In target_check_recovery_timer(), don't abort when OBDF_RECOVERY_EXPIRED is already set (the timer did fire, and the recovery thread is only busy) and recovery_time_hard has not passed. target_recovery_overseer() then handles the expiry when the thread returns. The abort is kept for a timer that never fired and after the hard limit. A patch with a new replay-ost-single test follows.
