@@ -7,16 +7,16 @@ Branch:     master
 Status:     NEW
 Owner:      Andreas Dilger
 Created:    2026-12-16 10:57:43.000000000
-Updated:    2026-12-22 17:03:04.000000000
-Patch Set:  2
-Insertions: +912
+Updated:    2026-12-23 04:12:02.000000000
+Patch Set:  3
+Insertions: +1189
 Deletions:  -2
 Comments:   2 (0 unresolved)
 
 --- Labels ---
   Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: jenkins: -1
+  Verified: jenkins: +1
 
 --- Reviewers ---
   REVIEWER: Alex Zhuravlev, Li Dongyang, Artem Blagodarenko
@@ -35,44 +35,54 @@ several changes reserves many times what it can use.
 Add struct ext4_tcred, a context that a caller fills before it
 starts a handle by declaring each change the handle will make:
 ext4_tcred_inode(), ext4_tcred_inode_alloc(), ext4_tcred_map(),
-ext4_tcred_xattr_set(), ext4_tcred_dir_add(), ext4_tcred_dir_del(),
-ext4_tcred_orphan(), ext4_tcred_quota() and, for anything else,
+ext4_tcred_extents(), ext4_tcred_xattr_set(), ext4_tcred_dir_add(),
+ext4_tcred_dir_del(), ext4_tcred_orphan(), ext4_tcred_quota_inode(),
+ext4_tcred_quota_obj(), ext4_tcred_quota() and, for anything else,
 ext4_tcred_groups() and ext4_tcred_blocks().  The context remembers
 what was counted, so that blocks shared between the changes are
 reserved once:
 
 - the superblock, once per handle;
 - an inode table block, once per object and per table block;
-- a quota entry, once per (type, id) at the largest change declared,
-  and the quota file inode once per quota type.  Only an entry that
-  may be allocated is counted in full.  An entry that the inode
-  holds already (ext4_tcred_quota_held()) is only rewritten, and is
-  counted for each object (ext4_tcred_quota_obj()), as another
-  thread may change the id of one of them.  An entry whose usage
-  drops to zero is released by quota_release_workfn() in its own
-  handle since commit dabc8b207566 ("quota: fix dqput() to follow
-  the guarantees dquot_srcu should provide");
+- the rewrite of a quota entry, once per object and quota type, as
+  another thread may change the id of one of the objects.  The
+  allocation of an entry that the inode does not hold already
+  (ext4_tcred_quota_held()) is counted once per (type, id), and the
+  quota file inode once per quota type.  An entry whose usage drops
+  to zero is released by quota_release_workfn() in its own handle
+  since commit dabc8b207566 ("quota: fix dqput() to follow the
+  guarantees dquot_srcu should provide");
 - block and inode bitmaps and group descriptors, at most once per
-  group and per descriptor block of the filesystem;
+  group and per descriptor block of the filesystem, also if the
+  filesystem is resized in between;
 - the old external xattr block of an inode, once.
 
 Objects are named by a key, normally the inode, so that an inode
 allocated in the same handle can be declared before it exists.
 ext4_tcred_once() tells a caller whether a change was already
 declared for an object.  Each call returns the credits it added, and
-ext4_tcred_total() is the number of credits to start the handle with.
+ext4_tcred_total() is the number of credits to start the handle with,
+at most INT_MAX.
 
 The context holds 32 objects and 16 quota ids.  The object table is
-reallocated, up to 1024 entries, for a handle that changes more
-objects, and ext4_tcred_fini() frees it.  An object or quota id that
-cannot be tracked is counted in full.
-
-The code is in a new file, ext4_tcred.c, with the declarations in
-ext4_jbd2.h.
+reallocated (GFP_NOFS, not retried after a failure), up to 1024
+entries, for a handle that changes more objects, and
+ext4_tcred_fini() frees it.  An object or quota id that cannot be
+tracked is counted in full.
 
 The per-change estimates are the existing ones, split into the
 blocks only that change modifies and the shared ones: no handle may
-reserve fewer credits than its changes can dirty.
+reserve fewer credits than its changes can dirty.  The block tree
+changes are those of ext4_meta_trans_blocks(), except that the first
+blocks of a new inode need no tree block.  An xattr change also
+counts a reference on each EA inode of a cloned xattr block
+(ext4_xattr_block_ea_inodes() and ext4_xattr_inode_ea_inodes(), new
+in xattr.c), and with ea_inode the project quota entry of a new EA
+inode.
+
+The code is in a new file, ext4_tcred.c, with the declarations in
+ext4_jbd2.h.  It is the same as the upstream RFC v2 series, except
+for the table sizes and that the callers in ext4 are not converted.
 
 The first user is the Lustre server, whose handles combine several
 changes: a create also sets several xattrs, inserts into two
@@ -82,15 +92,15 @@ and as declared through the context, and the most that a handle
 used:
 
   handle                        sum  declared  used
-  create                        353       134    10
-  create, non-root owner        719       280    11
-  mkdir                         364       142    12
-  chown                         572       264     8
+  create                        353       135    11
+  create, non-root owner        719       284    11
+  mkdir                         364       143    12
+  chown                         572       266     8
   setxattr                      248        35     2
-  rename                        327       111     5
-  unlink                        669       188     9
-  write 1MiB                    512        31     2
-  first write, non-root owner   822       177     6
+  rename                        327       111     6
+  unlink                        669       189     9
+  write 1MiB                    512        32     2
+  first write, non-root owner   822       180     4
   punch                         511        31     3
 
 The declared numbers do not count the sharing of bitmaps and group
@@ -101,7 +111,6 @@ Lustre: add linux-6.12/ext4-declare-credits.patch to the el10.2
 series only, and build ext4_tcred.c into ldiskfs only if the series
 created it.
 
-Test-Parameters: forjanitoronly
 Signed-off-by: Andreas Dilger <adilger@thelustrecollective.com>
 Assisted-by: ClaudeCode:claude-opus-5-5 ltvm llm_code_and_review_tools
 Assisted-by: ClaudeCode:claude-fable-5-2 ltvm llm_code_and_review_tools
@@ -161,3 +170,129 @@ https://build.whamcloud.com/job/lustre-reviews/140148/ : NOT_BUILT
 Patch Set 2:
 
 (1 comment)
+
+--- Message (Andreas Dilger, 2026-12-23 03:42:33.000000000) ---
+Uploaded patch set 3.
+
+Outdated Votes:
+* Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-23 03:44:13.000000000) ---
+Patch Set 3:
+
+Looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-23 03:46:51.000000000) ---
+Patch Set 3:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-23 04:11:03.000000000) ---
+Patch Set 3: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140587/ : SUCCESS
+
+--- Message (Maloo, 2026-12-23 04:12:02.000000000) ---
+Patch Set 3:
+
+#### The following sessions will be run for Build 140587 (patch #3):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140587&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140587#redirect
