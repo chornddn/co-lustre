@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Andreas Dilger
 Reporter:   Andreas Dilger
 Created:    Mon, 5 Feb 2024 00:48:50 +0000
-Updated:    Tue, 22 Dec 2026 07:01:52 +0000
+Updated:    Tue, 22 Dec 2026 23:57:46 +0000
 Labels:     hard
 Links:      Related: is related to  LU-18823; Related: is related to  LU-17276
 
@@ -25,8 +25,49 @@ An efficient algorithm for distributed deadlock detection is needed, where the c
 
 Another option to distribute the locking might be to determine a primary MDT for the lock management based on the JobID used by the application.  That should put most/all of the flocks for a single job on a single MDT, even if the job is distributed across many client nodes, and reduce/eliminate cross-MDS communication for that job.  However, if multiple jobs are locking the same files, or if the JobID is structured to contains the hostname, then the JobID would map to different MDTs and this would likely only increase complexity.
 
+--- Comment (gerrit, Tue, 22 Dec 2026 21:27:21 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73252
+
+Subject: LU-17502 ldlm: detect flock deadlocks across MDTs
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 13e4174caeccd764b8af45b11e0a7727d0c1693f
+
+--- Comment (gerrit, Tue, 22 Dec 2026 21:27:21 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73251
+
+Subject: LU-17502 ldlm: add MDT-MDT flock deadlock probe RPC
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: ec3f6a16182379564a2d0eaec322443b0433559a
+
+--- Comment (gerrit, Tue, 22 Dec 2026 21:27:20 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73250
+
+Subject: LU-17502 ldlm: merge 73205 and 73249 for flock deadlocks
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 110391fd5acd468f847ecf551430fa4d40ce5bf2
+
 --- Comment (adilger, Tue, 22 Dec 2026 06:53:35 +0000) ---
 Design: cross-MDT flock deadlock detection
+
+Updated 2026-12-22 to match the patches listed at the end: no connect flag, no NID in the RPC, and each waiter's own check picks the victim.
 
 Goal: detect AB/BA and longer POSIX lock cycles whose waiting locks are on different MDTs.  No client changes, no cost for flocks that are granted at once, and bounded cost for flocks that wait.
 
@@ -40,35 +81,53 @@ What exists today
 
 Design
 
-	Owner identity across MDTs: (client UUID, l_flock.owner).  The client's per-mount UUID (ll_sb_uuid) is its connect UUID on every MDT, so obd_uuid_lookup() finds that client's export on any MDT and its exp_flock_hash finds the owner's waiting lock.  No new index is needed.  The peer NID cannot be used across MDTs, since a client may reach different MDTs over different networks.  The local walk keeps NID + owner, which also catches one process using two mounts of the same filesystem.
+	Owner identity across MDTs: (client mount UUID, l_flock.owner), sent as struct ldlm_flock_owner.  The client's per-mount UUID (ll_sb_uuid) is its connect UUID on every MDT.  The receiving MDT finds that mount's export with obd_uuid_lookup(), takes the NID that export is connected from, and looks for the owner's waiting lock in the exp_flock_hash of every export from that NID (obd_nid_export_for_each(), which uses the existing NID hash), as the local walk does.  So a process that locks through two mounts of the filesystem is still one owner, and each waiter is named by the mount its flock came through.  No NID is sent: a client may reach different MDTs over different networks, so each MDT uses the NID it sees.  UUID lookups compare the whole UUID, and a duplicate UUID is refused at connect.
 
-	Trigger: when the local walk ends at an owner Z that is not waiting on this MDT, and the filesystem has more than one MDT, the request waits as usual and is queued for a remote check.  RPCs cannot be sent under the resource lock, so the check runs from a per-namespace worker, flock_deadlock_delay seconds after the lock started waiting (tunable, default 1, -1 disables the remote check).  Most flock waits end sooner, and a deadlock never clears by itself, so the delay only postpones the EDEADLK.
+	Trigger: when the local walk stops at an owner that is not waiting on this MDT, and other MDTs are registered, the request waits as usual and is queued for a remote check after its edge is linked.  RPCs cannot be sent under the resource lock, so the check runs from a per-namespace worker flock_deadlock_delay seconds after the lock started waiting (ldlm.namespaces.mdt-*.flock_deadlock_delay, default 1, 0 disables the remote check, at most 3600).  Most flock waits end sooner, and a deadlock never clears by itself, so the delay only postpones the EDEADLK.
 
-	Probe: the worker sends a new FLOCK_PROBE RPC 
-{initiators, owner Z, hop count}
- to every other MDT over the existing MDT-MDT (OSP) connections.  MDTs advertise support with a connect flag and older ones are skipped.  The receiver looks Z up by (UUID, owner).  If Z is waiting there, it continues the walk locally as far as it can and replies either "cycle: reached initiator I" or "chain now ends at owner Z'", with the wait start time of each lock it passed; otherwise it replies "not waiting".  The originator repeats with Z' up to 10 hops (the kernel's MAX_DEADLK_ITERATIONS) or until no MDT has Z' waiting.
+	Walk: the worker follows the chain from the flock's blocker, on its own MDT while it can.  For an owner not waiting there, it sends a new LDLM_FLOCK_PROBE RPC (opcode 110) to all other MDTs in parallel, over the MDT-MDT (OSP) connections that LOD registers with ldlm (ldlm_flock_peer_add()).  The MDT where that owner waits replies with the chain of flocks waiting there that starts with it, up to 16 (waiter, blocker, resource, wait start) edges, stopping if the chain repeats; the others reply with no edges.  The worker continues from the last blocker, up to 64 edges in all, until the chain comes back to the flock's own owner (deadlock) or reaches an owner that waits nowhere (no deadlock).
 
-	Coalescing: each worker pass groups its queued requests by chain-end owner, so N requests blocked behind the same holder (a flock storm on one file) cost one broadcast per pass, not N.  Answers are never cached between passes (see below).
+	Coalescing: within one worker pass each owner is probed at most once, so N flocks queued behind the same holder (a flock storm on one file) cost one probe per pass, not N.  Answers are not kept between passes (see below).
 
-	Victim: when a cycle is found, fail the waiting lock in the cycle that started waiting last (start times come back in the replies, ties broken by (UUID, owner)).  So a cycle seen from two MDTs at once still fails only one waiter, and it is the request that closed the cycle, as in the kernel.  The MDT holding the victim checks under the resource lock that it is still waiting behind the same edge (an edge generation count), then fails it through ldlm_flock_cancel_on_deadlock(); that process gets EDEADLK.
+	Victim: the flock in the cycle that started waiting last, as in the kernel, where the request that closes a cycle fails.  Each edge carries when its waiter was queued behind its blocker (l_fl_edge_time, kept when a reprocess finds the same blocker).  A check that finds a cycle fails its own flock only if no other flock in the cycle started waiting later.  Otherwise it leaves the cycle to that flock's check, and checks once more after the delay with fresh probes, failing its own flock if the cycle is still there.  So a cycle seen from two MDTs normally fails one waiter, and one still fails if the last waiter's check cannot see the cycle (for example, its MDT has the delay set to 0).  Under the resource lock, the MDT checks that the flock still waits behind the same blocker since the same time, then fails it through ldlm_flock_cancel_on_deadlock(); that process gets EDEADLK.
 
-	Edge changes: when RESCAN relinks a waiting lock to a different blocking owner, that is a new edge and is queued for a remote check again, as the local check is re-run today.
+	Edge changes: when RESCAN relinks a waiting lock to a different blocking owner, that is a new edge, and it is queued for a remote check again, as the local check is re-run today.  A check whose edge changed while it ran does nothing; the new edge's check covers it.
+
+	Unreachable MDTs: a probe times out after 5 seconds and is not resent.  If an MDT did not answer and none of the others has the owner waiting, the check is repeated after 2, 4, 8, ... seconds (at most 60), up to 10 times.
+
+Interop
+
+	No connect flag.  An MDT only connects to MDTs of the same major and minor release with patch levels within 3, and an MDT without the handler replies -EOPNOTSUPP (tgt_handler_find_check(), since 2.15.51).  The sender skips such an MDT, and ptlrpc_console_allow() keeps that reply off the console.  A deadlock through an MDT that cannot answer is not found, as before.
+
+	Only MDTs may send the probe: the handler returns -EPERM unless the export has OBD_CONNECT_MDS_MDS.
+
+	No client change.  One process locking through two mounts is matched on the MDT by NID, as above, for old and new clients alike.
 
 Correctness
 
-	Each request links its edge before its check runs, as the local check already does.  For a cycle whose edges are added on different MDTs, the check for the edge added last runs after all the others are linked, so it finds the cycle.  Caching "Z is not waiting" would break this, hence no caching.
+	Each request links its edge before its check is queued, as the local check already does.  For a cycle whose edges are added on different MDTs, the check for the edge added last runs after all the others are linked, so it finds the cycle.  Caching "Z is not waiting" across passes would break this, so answers live for one pass only, and a recheck starts with fresh probes.
 
-	Best effort, as in Linux: an unreachable or older MDT, or the hop limit, ends the walk without error.  POSIX only requires EDEADLK when a deadlock is detected.
+	Best effort, as in Linux: an MDT that cannot answer, a chain longer than 64 edges, or running out of retries ends the check without error.  POSIX only requires EDEADLK when a deadlock is detected.
+
+	An MDT answers probes during recovery, though it may not know every waiting flock until replay ends.  Replayed waiting flocks take the enqueue path again and queue their own checks.
 
 	Gaps shared with the local check today: a waiter records only one blocking owner, so a waiter behind several shared holders follows only the first; and threads sharing one owner can wait on two locks at once.
 
 Cost
 
-	Nothing for flocks granted at once, for waits shorter than the delay, or on single-MDT filesystems.
+	Nothing for flocks granted at once, for waits shorter than the delay, or on single-MDT filesystems (no other MDT is registered, so nothing is queued).
 
-	One broadcast of (MDT count - 1) small RPCs per distinct chain-end owner per pass, each a hash lookup on the receiver.  The per-client limit on waiting flocks (LU-21704) also bounds the work.
+	(MDT count - 1) small parallel RPCs per distinct owner per pass.  On the receiver, each is a UUID hash lookup, a NID hash walk over that client node's exports and an owner hash lookup in each.  The per-client limit on waiting flocks (LU-21704) also bounds the work.
 
 	No persistent state and nothing extra in recovery: probes read only in-memory waiting locks, which clients rebuild by replay as today.
+
+Testing
+
+	sanityn test_74c: AB/BA deadlock between files on two MDTs through one mount.  test_74d: the same, with one process locking through two mounts.  Both hang without the patches.
+
+	sanityn test_74e: the MDTs reply -EOPNOTSUPP to the probe (OBD_FAIL_OST_OPCODE); the deadlock is not found, and each MDT sends one probe and stops.
+
+	sanityn test_74f: fail_loc=LDLM_FLOCK_PROBE_NET drops one probe reply; the deadlock is still found on the retry.
 
 Alternatives considered
 
@@ -85,6 +144,14 @@ Flock placement and MDT0000 removal (LU-17818)
 	Migrating inodes off MDT0000 does not move flocks, and does not need to.  mdd_migrate_object() migrates only the dentry of a file that is open (mdd_migrate_sanity_check() returns EBUSY: "is open, migrate only dentry"), and flocks exist only while the file is open.  Tested on a 2-MDT filesystem: while a flock() LOCK_EX on a read-only fd, a POSIX read lock or a POSIX write lock was held, lfs migrate -m 1 of the parent directory left the file's inode and FID on MDT0000, and a second process still could not take the lock.  With nothing open, the inode moved to MDT0001 with a new FID, and flocks taken after it is reopened go there.
 
 	For MDT0000 removal this means files kept open indefinitely (daemon lock files, job queues) keep their inode on MDT0000 until they are closed.  The removal procedure has to wait for or report those, unless open and flock state are made to move with the inode.
+
+Patches
+
+	https://review.whamcloud.com/73251 ("LU-17502 ldlm: add MDT-MDT flock deadlock probe RPC")
+
+	https://review.whamcloud.com/73252 ("LU-17502 ldlm: detect flock deadlocks across MDTs")
+
+	They depend on https://review.whamcloud.com/73205 ("LU-21706 ldlm: index granted flocks by mode and owner") and https://review.whamcloud.com/73249 ("LU-21363 target: let RPC handlers use a named fail_loc"), joined by the empty merge https://review.whamcloud.com/73250.
 
 --- Comment (adilger, Tue, 22 Dec 2026 06:08:50 +0000) ---
 Correction to the description: on current master flock locks are not all handled on MDT0000.  ll_file_flock() enqueues on the inode FID, and lmv_enqueue() sends it to lmv_fid2tgt(), the MDT that holds that FID, so flocks are already spread across MDTs by FID location.  On a 2-MDT filesystem, 50 shared flocks on a file on MDT0001 added 51 locks on MDT0001 and none on MDT0000, and the reverse for a file on MDT0000.
