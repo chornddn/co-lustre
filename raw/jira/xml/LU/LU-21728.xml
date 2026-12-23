@@ -1,0 +1,133 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21728] sanity test_160a: el10.2 MDT cannot mount after LFSCK, "deleted inode referenced"</title>
+                <link>https://jira.whamcloud.com/browse/LU-21728</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;This issue was created by maloo for Andreas Dilger &amp;lt;adilger@dilger.ca&amp;gt;&lt;/p&gt;
+
+&lt;p&gt;This issue relates to the following test suite run: &lt;a href="https://testing.whamcloud.com/test_sets/9dee5b57-4070-48d2-ac75-cd4454c82f7d" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://testing.whamcloud.com/test_sets/9dee5b57-4070-48d2-ac75-cd4454c82f7d&lt;/a&gt;&lt;/p&gt;
+
+&lt;p&gt;test_160a failed with the following error:&lt;/p&gt;
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;Timeout occurred after 268 minutes, last suite running was sanity
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;Test session details:&lt;/p&gt;
+
+&lt;p&gt;Interop&lt;/p&gt;
+
+&lt;p&gt;Client&lt;br/&gt;
+Lustre: 2.16.1.2&lt;br/&gt;
+Branch: b2_16&lt;br/&gt;
+Build: &lt;a href="https://build.whamcloud.com/job/lustre-b2_16/6" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://build.whamcloud.com/job/lustre-b2_16/6&lt;/a&gt;&lt;br/&gt;
+Kernel: 5.14.0-427.31.1.el9_4.x86_64&lt;/p&gt;
+
+&lt;p&gt;Server&lt;br/&gt;
+Lustre: 2.17.90.78&lt;br/&gt;
+Branch: master-next&lt;br/&gt;
+Build: &lt;a href="https://build.whamcloud.com/job/lustre-master-next/1039" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://build.whamcloud.com/job/lustre-master-next/1039&lt;/a&gt;&lt;br/&gt;
+Kernel: 6.12.0-211.74.1.el10_2_lustre.x86_64&lt;/p&gt;
+
+&lt;p&gt;Rolling upgrade of the MDS to el10.2 with ldiskfs leaves the MDT unable to mount. sanity test_160a is only the first test that restarts the MDT afterwards. In the last 30 days every rolling-upgrade-mds run with an el10.2 ldiskfs MDS timed out there on master-next (10 of 10), and none of the el8.10 and el9.8 runs did (0 of 16). lustre-master shows the same count of timeouts (10 of 25 runs). The next step of the chain, rolling-upgrade-client1, then fails because the MDT cannot be mounted.&lt;/p&gt;
+
+&lt;p&gt;MDS console at the restart:&lt;/p&gt;
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;LDISKFS-fs error (device dm-0): ldiskfs_lookup:2248: inode #1567494: comm mount.lustre: deleted inode referenced: 111
+Aborting journal on device dm-0-8.
+LDISKFS-fs (dm-0): Remounting filesystem read-only
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+&lt;p&gt;mount.lustre then loops forever in osd_ios_general_scan() and cannot be killed.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Cause"&gt;&lt;/a&gt;Cause&lt;/h3&gt;
+&lt;p&gt;Inode 111 is the MDT's own update llog, update_log_dir/&lt;span class="error"&gt;&amp;#91;0x200000400:0x1:0x0&amp;#93;&lt;/span&gt;. The entry is still in update_log_dir, but the inode has nlink 0.&lt;/p&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;When no ctime is given, osd-ldiskfs creates internal objects with ctime {0, UTIME_OMIT}, and that is stored on disk (debugfs: ctime 0x00000000:fffffff8).&lt;/li&gt;
+	&lt;li&gt;In the el10.2 kernel (6.12.0-211.68.1), inode_set_ctime_to_ts() calls set_normalized_timespec64(), as mainline does since v6.13. UTIME_OMIT is 1073741822 ns, so the ctime becomes 1 s + 73741822 ns (debugfs on el10.2: 0x00000001:1194d7f8). The el9 kernels store the value unchanged.&lt;/li&gt;
+	&lt;li&gt;LFSCK uses "la_ctime == 1" to mark an object that was removed from the backend /lost+found and not yet reattached, see lfsck_namespace_check_for_double_scan(). It therefore takes the internal object for an orphan, and "lfsck_start -C -t namespace" links it into .lustre/lost+found/MDT0000 as &lt;span class="error"&gt;&amp;#91;0x200000400:0x1:0x0&amp;#93;&lt;/span&gt;-O-0.&lt;/li&gt;
+	&lt;li&gt;Removing the files in .lustre/lost+found drops the only link count, so the update llog is destroyed while update_log_dir still names it. The next MDT mount hits the error above.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;In sanity, test_60g runs the LFSCK, test_154a empties lost+found and test_160a restarts the MDT.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Reproducer"&gt;&lt;/a&gt;Reproducer&lt;/h3&gt;
+&lt;p&gt;Format with 2.16.1 on el9.4, start the MDT on el10.2 with 2.17.90, then:&lt;/p&gt;
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;lctl lfsck_start -M lustre-MDT0000 -A -C -t namespace
+rm -rf /mnt/lustre/.lustre/lost+found/MDT0000/*
+umount /mnt/lustre-mds1; mount -t lustre /dev/mapper/mds1_flakey /mnt/lustre-mds1
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+&lt;p&gt;This failed on the first try, and also in a full sanity run from a 2.16.1 client.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Freshlyformattedel10.2filesystem"&gt;&lt;/a&gt;Freshly formatted el10.2 filesystem&lt;/h3&gt;
+&lt;p&gt;The update llog was not affected, and the MDT mounted again. However, the same LFSCK linked the filesystem root, &lt;span class="error"&gt;&amp;#91;0x200000007:0x1:0x0&amp;#93;&lt;/span&gt;, into .lustre/lost+found/MDT0000, on a filesystem where nothing had been created in the root yet. Emptying lost+found recursively could then remove files from the live namespace.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Possiblefixes"&gt;&lt;/a&gt;Possible fixes&lt;/h3&gt;
+&lt;ul&gt;
+	&lt;li&gt;osd-ldiskfs should not store UTIME_OMIT in the inode timestamps, and should treat an invalid nsec already on disk as time 0, since existing filesystems have such inodes.&lt;/li&gt;
+	&lt;li&gt;LFSCK should not move MDT-internal objects to lost+found, or depend on ctime 1 alone as its marker. &lt;a href="https://jira.whamcloud.com/browse/LU-20602" title="MDT-internal objects carry no LMA flag marking them internal" class="issue-link" data-issue-key="LU-20602"&gt;LU-20602&lt;/a&gt; is about identifying these objects.&lt;/li&gt;
+	&lt;li&gt;osd_ios_general_scan() should stop with an error if the callback fails without the directory position advancing.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+
+
+
+
+&lt;p&gt;VVVVVVV DO NOT REMOVE LINES BELOW, Added by Maloo for auto-association VVVVVVV&lt;br/&gt;
+sanity test_160a - Timeout occurred after 268 minutes, last suite running was sanity&lt;/p&gt;</description>
+                <environment />
+        <key id="101734">LU-21728</key>
+            <summary>sanity test_160a: el10.2 MDT cannot mount after LFSCK, "deleted inode referenced"</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="1" iconUrl="https://jira.whamcloud.com/images/icons/priorities/blocker.svg">Blocker</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="adilger">Andreas Dilger</assignee>
+                                    <reporter username="maloo">Maloo</reporter>
+                        <labels>
+                    </labels>
+                <created>Wed, 23 Dec 2026 09:43:12 +0000</created>
+                <updated>Wed, 23 Dec 2026 10:53:58 +0000</updated>
+                                            <version>Lustre 2.17.0</version>
+                                    <fixVersion>Lustre 2.18.0</fixVersion>
+                                        <due />
+                            <votes>0</votes>
+                                    <watches>0</watches>
+                                                                                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i076ov:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

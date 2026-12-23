@@ -1,0 +1,107 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21727] ptlrpc: throttled resend lacks rq_lock and stalls ptlrpcd</title>
+                <link>https://jira.whamcloud.com/browse/LU-21727</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Summary"&gt;&lt;/a&gt;Summary&lt;/h3&gt;
+
+&lt;p&gt;The network-error resend throttle branch added by &lt;tt&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-13984" title="Failing to send lock callbacks keeps a CPU busy" class="issue-link" data-issue-key="LU-13984"&gt;&lt;del&gt;LU-13984&lt;/del&gt;&lt;/a&gt;&lt;/tt&gt; (commit &lt;tt&gt;4103527c1c9b&lt;/tt&gt;) in &lt;tt&gt;ptlrpc_check_set()&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/client.c:2283-2299&lt;/tt&gt;) has two coupled defects on &lt;tt&gt;master&lt;/tt&gt; (&lt;tt&gt;bf782e1fb770&lt;/tt&gt;):&lt;/p&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;It sets &lt;tt&gt;req-&amp;gt;rq_resend = 1&lt;/tt&gt; while leaving &lt;tt&gt;req-&amp;gt;rq_timedout = 1&lt;/tt&gt;, without advancing &lt;tt&gt;req-&amp;gt;rq_sent&lt;/tt&gt; or setting &lt;tt&gt;force_timer_recalc = 1&lt;/tt&gt;, which causes &lt;tt&gt;ptlrpc_set_next_timeout()&lt;/tt&gt; to skip the request and stalls &lt;tt&gt;ptlrpcd()&lt;/tt&gt; on a stale cached timeout or in &lt;tt&gt;wait_woken(..., MAX_SCHEDULE_TIMEOUT)&lt;/tt&gt; until an unrelated wakeup arrives.&lt;/li&gt;
+	&lt;li&gt;It writes &lt;tt&gt;req-&amp;gt;rq_resend = 1&lt;/tt&gt; while holding only &lt;tt&gt;imp-&amp;gt;imp_lock&lt;/tt&gt; instead of &lt;tt&gt;req-&amp;gt;rq_lock&lt;/tt&gt;, racing on the shared 32-bit client flags bitfield in &lt;tt&gt;struct ptlrpc_request&lt;/tt&gt; with concurrent &lt;tt&gt;rq_lock&lt;/tt&gt;-protected updates.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;h3&gt;&lt;a name="ProblemDescription"&gt;&lt;/a&gt;Problem Description&lt;/h3&gt;
+
+&lt;h4&gt;&lt;a name="1.Stalled%7B%7Bptlrpcd%28%29%7D%7Dwakeupandstalecachedtimeout"&gt;&lt;/a&gt;1. Stalled &lt;tt&gt;ptlrpcd()&lt;/tt&gt; wakeup and stale cached timeout&lt;/h4&gt;
+
+&lt;p&gt;When a request hits a network error within the same second it was sent (&lt;tt&gt;ktime_get_real_seconds() &amp;lt; req-&amp;gt;rq_sent + 1&lt;/tt&gt;) and &lt;tt&gt;ptlrpc_expire_one_request()&lt;/tt&gt; sets &lt;tt&gt;req-&amp;gt;rq_timedout = 1&lt;/tt&gt;, the request can reach the throttle branch in &lt;tt&gt;ptlrpc_check_set()&lt;/tt&gt; while &lt;tt&gt;imp-&amp;gt;imp_state == LUSTRE_IMP_FULL&lt;/tt&gt; (for example, stale &lt;tt&gt;conn_cnt&lt;/tt&gt; after another RPC already reconnected, a reverse import with &lt;tt&gt;IMPF_DLM_FAKE&lt;/tt&gt;, or a fast reconnect waking &lt;tt&gt;imp_delayed_list&lt;/tt&gt; via &lt;tt&gt;ptlrpc_wake_delayed()&lt;/tt&gt;, which does not clear &lt;tt&gt;rq_timedout&lt;/tt&gt; or &lt;tt&gt;rq_net_err&lt;/tt&gt; because &lt;tt&gt;ptlrpc_resend()&lt;/tt&gt; only walks &lt;tt&gt;imp_sending_list&lt;/tt&gt;):&lt;/p&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;&lt;tt&gt;ptlrpc_check_set()&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/client.c:2283-2299&lt;/tt&gt;) sets &lt;tt&gt;req-&amp;gt;rq_resend = 1&lt;/tt&gt;, leaves &lt;tt&gt;req-&amp;gt;rq_timedout = 1&lt;/tt&gt;, does not advance &lt;tt&gt;req-&amp;gt;rq_sent&lt;/tt&gt;, and does not set &lt;tt&gt;force_timer_recalc = 1&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;ptlrpc_set_next_timeout()&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/client.c:2772-2785&lt;/tt&gt;) checks &lt;tt&gt;if (req-&amp;gt;rq_timedout) continue;&lt;/tt&gt; before reaching &lt;tt&gt;else if (req-&amp;gt;rq_phase == RQ_PHASE_RPC &amp;amp;&amp;amp; req-&amp;gt;rq_resend) deadline = req-&amp;gt;rq_sent;&lt;/tt&gt;, so the throttled request is skipped and &lt;tt&gt;ptlrpc_set_next_timeout()&lt;/tt&gt; returns &lt;tt&gt;0&lt;/tt&gt; when no other request in the set needs a timer.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;ptlrpc_expired_set()&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/client.c:2699-2707&lt;/tt&gt;) also skips requests where &lt;tt&gt;rq_resend&lt;/tt&gt; or &lt;tt&gt;rq_timedout&lt;/tt&gt; is set.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;ptlrpcd()&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/ptlrpcd.c:420-442&lt;/tt&gt;) computes &lt;tt&gt;timeout = ptlrpc_set_next_timeout(set)&lt;/tt&gt; before &lt;tt&gt;while (!ptlrpcd_check(&amp;amp;env, pc))&lt;/tt&gt; and sleeps in &lt;tt&gt;wait_woken(&amp;amp;wait, TASK_IDLE, MAX_SCHEDULE_TIMEOUT)&lt;/tt&gt; when &lt;tt&gt;timeout == 0&lt;/tt&gt;. Because &lt;tt&gt;force_timer_recalc&lt;/tt&gt; is not set, &lt;tt&gt;ptlrpc_check_set()&lt;/tt&gt; returns &lt;tt&gt;0&lt;/tt&gt; and &lt;tt&gt;ptlrpcd()&lt;/tt&gt; does not break out of its inner loop to recompute a cached &lt;tt&gt;timeout&lt;/tt&gt; (remaining stuck on cached &lt;tt&gt;0&lt;/tt&gt; or on a longer companion RPC timeout). &lt;tt&gt;ptlrpc_set_wait()&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/client.c:2846-2876&lt;/tt&gt;) similarly stays on a stale &lt;tt&gt;remaining&lt;/tt&gt; timeout until another event or that longer timer expires.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;h4&gt;&lt;a name="2.Unlockedbitfieldwriteonsharedclientflagsword"&gt;&lt;/a&gt;2. Unlocked bitfield write on shared client flags word&lt;/h4&gt;
+
+&lt;p&gt;At &lt;tt&gt;lustre/ptlrpc/client.c:2296&lt;/tt&gt;, &lt;tt&gt;req-&amp;gt;rq_resend = 1&lt;/tt&gt; executes while holding only &lt;tt&gt;imp-&amp;gt;imp_lock&lt;/tt&gt;, unlike &lt;tt&gt;client.c:2315-2327&lt;/tt&gt; immediately below it and all other flag updates in &lt;tt&gt;ptlrpc_check_set()&lt;/tt&gt;. In &lt;tt&gt;struct ptlrpc_request&lt;/tt&gt; (&lt;tt&gt;lustre/include/lustre_net.h:995-1029&lt;/tt&gt;), &lt;tt&gt;rq_resend&lt;/tt&gt; shares a 32-bit bitfield word documented as serialized by &lt;tt&gt;rq_lock&lt;/tt&gt; with &lt;tt&gt;rq_intr&lt;/tt&gt;, &lt;tt&gt;rq_replied&lt;/tt&gt;, &lt;tt&gt;rq_err&lt;/tt&gt;, &lt;tt&gt;rq_timedout&lt;/tt&gt;, &lt;tt&gt;rq_soft_timedout&lt;/tt&gt;, &lt;tt&gt;rq_soft_reset&lt;/tt&gt;, &lt;tt&gt;rq_restart&lt;/tt&gt;, &lt;tt&gt;rq_replay&lt;/tt&gt;, &lt;tt&gt;rq_no_resend&lt;/tt&gt;, &lt;tt&gt;rq_waiting&lt;/tt&gt;, &lt;tt&gt;rq_receiving_reply&lt;/tt&gt;, &lt;tt&gt;rq_net_err&lt;/tt&gt;, &lt;tt&gt;rq_early&lt;/tt&gt;, &lt;tt&gt;rq_req_unlinked&lt;/tt&gt;, and &lt;tt&gt;rq_reply_unlinked&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;Concurrent paths updating that word under &lt;tt&gt;req-&amp;gt;rq_lock&lt;/tt&gt; include &lt;tt&gt;request_out_callback()&lt;/tt&gt;, &lt;tt&gt;reply_in_callback()&lt;/tt&gt;, and &lt;tt&gt;client_bulk_callback()&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/events.c:53-70, 96-168, 211-213&lt;/tt&gt;), as well as &lt;tt&gt;ptlrpc_interrupted_set()&lt;/tt&gt;, &lt;tt&gt;ptlrpc_abort_set()&lt;/tt&gt;, and &lt;tt&gt;ptlrpc_abort_inflight()&lt;/tt&gt;. In particular, when both reply and bulk are active during &lt;tt&gt;ptlrpc_expire_one_request()&lt;/tt&gt;, &lt;tt&gt;ptlrpc_rqphase_move()&lt;/tt&gt; (&lt;tt&gt;lustre/include/lustre_net.h:2397-2424&lt;/tt&gt;) ignores embedded &lt;tt&gt;RQ_PHASE_UNREG_BULK&lt;/tt&gt; while in &lt;tt&gt;RQ_PHASE_UNREG_RPC&lt;/tt&gt;; once reply unlink returns the request to &lt;tt&gt;RQ_PHASE_RPC&lt;/tt&gt;, &lt;tt&gt;ptlrpc_check_set()&lt;/tt&gt; enters the throttle branch before waiting on &lt;tt&gt;ptlrpc_unregister_bulk()&lt;/tt&gt; at &lt;tt&gt;client.c:2358&lt;/tt&gt;, leaving &lt;tt&gt;client_bulk_callback()&lt;/tt&gt; active concurrently with the unlocked &lt;tt&gt;req-&amp;gt;rq_resend = 1&lt;/tt&gt; read-modify-write.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Reproduction"&gt;&lt;/a&gt;Reproduction&lt;/h3&gt;
+
+&lt;p&gt;See attached reproducer patch &lt;tt&gt;0002-LU-XXXXX-tests-add-sanity-test-for-throttled-resend-wakeup.patch&lt;/tt&gt; adding &lt;tt&gt;sanity&lt;/tt&gt; subtest &lt;tt&gt;224e&lt;/tt&gt; (&lt;tt&gt;lustre/tests/sanity.d/test_224e.ltsh&lt;/tt&gt;). With adaptive timeouts disabled (&lt;tt&gt;at_max=0&lt;/tt&gt;) and a 30 s client &lt;tt&gt;timeout&lt;/tt&gt;, it aligns a 1 MiB single-stripe write to the start of a wall-clock second, injects &lt;tt&gt;OBD_FAIL_PTLRPC_CLIENT_BULK_CB&lt;/tt&gt; (&lt;tt&gt;0x508&lt;/tt&gt;), confirms &lt;tt&gt;"throttle request"&lt;/tt&gt; in &lt;tt&gt;lctl dk&lt;/tt&gt;, and verifies the write finishes within 10 s instead of stalling on the cached request timeout or &lt;tt&gt;MAX_SCHEDULE_TIMEOUT&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="ProposedFix"&gt;&lt;/a&gt;Proposed Fix&lt;/h3&gt;
+
+&lt;p&gt;See attached fix patch &lt;tt&gt;0001-LU-XXXXX-ptlrpc-fix-throttled-resend-locking-and-wakeup.patch&lt;/tt&gt; (based on &lt;tt&gt;master&lt;/tt&gt; at &lt;tt&gt;bf782e1fb770&lt;/tt&gt;):&lt;/p&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;In &lt;tt&gt;ptlrpc_check_set()&lt;/tt&gt;, only throttle when &lt;tt&gt;req-&amp;gt;rq_net_err &amp;amp;&amp;amp; req-&amp;gt;rq_timedout &amp;amp;&amp;amp; !req-&amp;gt;rq_resend&lt;/tt&gt; and &lt;tt&gt;now &amp;lt; req-&amp;gt;rq_sent + 1&lt;/tt&gt; (caching &lt;tt&gt;time64_t now = ktime_get_real_seconds()&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;Release &lt;tt&gt;imp-&amp;gt;imp_lock&lt;/tt&gt;, then under &lt;tt&gt;req-&amp;gt;rq_lock&lt;/tt&gt; set &lt;tt&gt;req-&amp;gt;rq_resend = 1&lt;/tt&gt;, &lt;tt&gt;req-&amp;gt;rq_waiting = 0&lt;/tt&gt;, and &lt;tt&gt;req-&amp;gt;rq_sent = now + 1&lt;/tt&gt;, and set &lt;tt&gt;force_timer_recalc = 1&lt;/tt&gt;.
+	&lt;ul&gt;
+		&lt;li&gt;Advancing &lt;tt&gt;req-&amp;gt;rq_sent = now + 1&lt;/tt&gt; reuses the existing delayed-resend skip at &lt;tt&gt;client.c:2104-2106&lt;/tt&gt; so early wakeups during the 1 s window do not spin or re-acquire &lt;tt&gt;imp-&amp;gt;imp_lock&lt;/tt&gt;.&lt;/li&gt;
+		&lt;li&gt;Gating on &lt;tt&gt;!req-&amp;gt;rq_resend&lt;/tt&gt; prevents infinite re-throttling once &lt;tt&gt;now&lt;/tt&gt; reaches &lt;tt&gt;req-&amp;gt;rq_sent&lt;/tt&gt; 1 s later.&lt;/li&gt;
+		&lt;li&gt;Preserving &lt;tt&gt;req-&amp;gt;rq_timedout = 1&lt;/tt&gt; until &lt;tt&gt;ptl_send_rpc()&lt;/tt&gt; clears &lt;tt&gt;rq_timedout&lt;/tt&gt;, &lt;tt&gt;rq_net_err&lt;/tt&gt;, and &lt;tt&gt;rq_resend&lt;/tt&gt; (&lt;tt&gt;lustre/ptlrpc/niobuf.c:1275-1277&lt;/tt&gt;) prevents double-expiry if a late &lt;tt&gt;client_bulk_callback()&lt;/tt&gt; sets &lt;tt&gt;rq_net_err = 1&lt;/tt&gt; during the 1 s throttle window.&lt;/li&gt;
+	&lt;/ul&gt;
+	&lt;/li&gt;
+	&lt;li&gt;In &lt;tt&gt;ptlrpc_set_next_timeout()&lt;/tt&gt;, skip &lt;tt&gt;req-&amp;gt;rq_timedout&lt;/tt&gt; only when &lt;tt&gt;!(req-&amp;gt;rq_phase == RQ_PHASE_RPC &amp;amp;&amp;amp; req-&amp;gt;rq_resend)&lt;/tt&gt; so throttled requests reach &lt;tt&gt;deadline = req-&amp;gt;rq_sent&lt;/tt&gt; and schedule a 1 s wakeup, while &lt;tt&gt;rq_soft_deadline&lt;/tt&gt; remains guarded by &lt;tt&gt;!req-&amp;gt;rq_resend&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ol&gt;
+</description>
+                <environment>Lustre 2.18.0 (introduced in &lt;a href="https://jira.whamcloud.com/browse/LU-13984" title="Failing to send lock callbacks keeps a CPU busy" class="issue-link" data-issue-key="LU-13984"&gt;&lt;strike&gt;LU-13984&lt;/strike&gt;&lt;/a&gt; / 4103527c1c9b, Lustre 2.14.0+)</environment>
+        <key id="101733">LU-21727</key>
+            <summary>ptlrpc: throttled resend lacks rq_lock and stalls ptlrpcd</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="cpio">Chirag Pandya</reporter>
+                        <labels>
+                    </labels>
+                <created>Wed, 23 Dec 2026 09:42:23 +0000</created>
+                <updated>Wed, 23 Dec 2026 09:42:23 +0000</updated>
+                                            <version>Lustre 2.18.0</version>
+                                                        <due />
+                            <votes>0</votes>
+                                    <watches>1</watches>
+                                                                                    <attachments>
+                            <attachment id="68402" name="0001-LU-XXXXX-ptlrpc-fix-throttled-resend-locking-and-wakeup.patch" size="4675" author="cpio" created="Wed, 23 Dec 2026 09:42:00 +0000" />
+                            <attachment id="68401" name="0002-LU-XXXXX-tests-add-sanity-test-for-throttled-resend-wakeup.patch" size="4202" author="cpio" created="Wed, 23 Dec 2026 09:42:15 +0000" />
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i076on:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

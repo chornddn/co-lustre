@@ -1,0 +1,67 @@
+Key:        LU-21727
+Summary:    ptlrpc: throttled resend lacks rq_lock and stalls ptlrpcd
+Link:       https://jira.whamcloud.com/browse/LU-21727
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Chirag Pandya
+Created:    Wed, 23 Dec 2026 09:42:23 +0000
+Updated:    Wed, 23 Dec 2026 09:42:23 +0000
+Attachments: 0001-LU-XXXXX-ptlrpc-fix-throttled-resend-locking-and-wakeup.patch, 0002-LU-XXXXX-tests-add-sanity-test-for-throttled-resend-wakeup.patch
+
+--- Environment ---
+Lustre 2.18.0 (introduced in LU-13984 / 4103527c1c9b, Lustre 2.14.0+)
+
+--- Description ---
+Summary
+
+The network-error resend throttle branch added by LU-13984 (commit 4103527c1c9b) in ptlrpc_check_set() (lustre/ptlrpc/client.c:2283-2299) has two coupled defects on master (bf782e1fb770):
+
+	It sets req->rq_resend = 1 while leaving req->rq_timedout = 1, without advancing req->rq_sent or setting force_timer_recalc = 1, which causes ptlrpc_set_next_timeout() to skip the request and stalls ptlrpcd() on a stale cached timeout or in wait_woken(..., MAX_SCHEDULE_TIMEOUT) until an unrelated wakeup arrives.
+
+	It writes req->rq_resend = 1 while holding only imp->imp_lock instead of req->rq_lock, racing on the shared 32-bit client flags bitfield in struct ptlrpc_request with concurrent rq_lock-protected updates.
+
+Problem Description
+
+1. Stalled ptlrpcd() wakeup and stale cached timeout
+
+When a request hits a network error within the same second it was sent (ktime_get_real_seconds() rq_sent + 1) and ptlrpc_expire_one_request() sets req->rq_timedout = 1, the request can reach the throttle branch in ptlrpc_check_set() while imp->imp_state == LUSTRE_IMP_FULL (for example, stale conn_cnt after another RPC already reconnected, a reverse import with IMPF_DLM_FAKE, or a fast reconnect waking imp_delayed_list via ptlrpc_wake_delayed(), which does not clear rq_timedout or rq_net_err because ptlrpc_resend() only walks imp_sending_list):
+
+	ptlrpc_check_set() (lustre/ptlrpc/client.c:2283-2299) sets req->rq_resend = 1, leaves req->rq_timedout = 1, does not advance req->rq_sent, and does not set force_timer_recalc = 1.
+
+	ptlrpc_set_next_timeout() (lustre/ptlrpc/client.c:2772-2785) checks if (req->rq_timedout) continue; before reaching else if (req->rq_phase == RQ_PHASE_RPC && req->rq_resend) deadline = req->rq_sent;, so the throttled request is skipped and ptlrpc_set_next_timeout() returns 0 when no other request in the set needs a timer.
+
+	ptlrpc_expired_set() (lustre/ptlrpc/client.c:2699-2707) also skips requests where rq_resend or rq_timedout is set.
+
+	ptlrpcd() (lustre/ptlrpc/ptlrpcd.c:420-442) computes timeout = ptlrpc_set_next_timeout(set) before while (!ptlrpcd_check(&env, pc)) and sleeps in wait_woken(&wait, TASK_IDLE, MAX_SCHEDULE_TIMEOUT) when timeout == 0. Because force_timer_recalc is not set, ptlrpc_check_set() returns 0 and ptlrpcd() does not break out of its inner loop to recompute a cached timeout (remaining stuck on cached 0 or on a longer companion RPC timeout). ptlrpc_set_wait() (lustre/ptlrpc/client.c:2846-2876) similarly stays on a stale remaining timeout until another event or that longer timer expires.
+
+2. Unlocked bitfield write on shared client flags word
+
+At lustre/ptlrpc/client.c:2296, req->rq_resend = 1 executes while holding only imp->imp_lock, unlike client.c:2315-2327 immediately below it and all other flag updates in ptlrpc_check_set(). In struct ptlrpc_request (lustre/include/lustre_net.h:995-1029), rq_resend shares a 32-bit bitfield word documented as serialized by rq_lock with rq_intr, rq_replied, rq_err, rq_timedout, rq_soft_timedout, rq_soft_reset, rq_restart, rq_replay, rq_no_resend, rq_waiting, rq_receiving_reply, rq_net_err, rq_early, rq_req_unlinked, and rq_reply_unlinked.
+
+Concurrent paths updating that word under req->rq_lock include request_out_callback(), reply_in_callback(), and client_bulk_callback() (lustre/ptlrpc/events.c:53-70, 96-168, 211-213), as well as ptlrpc_interrupted_set(), ptlrpc_abort_set(), and ptlrpc_abort_inflight(). In particular, when both reply and bulk are active during ptlrpc_expire_one_request(), ptlrpc_rqphase_move() (lustre/include/lustre_net.h:2397-2424) ignores embedded RQ_PHASE_UNREG_BULK while in RQ_PHASE_UNREG_RPC; once reply unlink returns the request to RQ_PHASE_RPC, ptlrpc_check_set() enters the throttle branch before waiting on ptlrpc_unregister_bulk() at client.c:2358, leaving client_bulk_callback() active concurrently with the unlocked req->rq_resend = 1 read-modify-write.
+
+Reproduction
+
+See attached reproducer patch 0002-LU-XXXXX-tests-add-sanity-test-for-throttled-resend-wakeup.patch adding sanity subtest 224e (lustre/tests/sanity.d/test_224e.ltsh). With adaptive timeouts disabled (at_max=0) and a 30 s client timeout, it aligns a 1 MiB single-stripe write to the start of a wall-clock second, injects OBD_FAIL_PTLRPC_CLIENT_BULK_CB (0x508), confirms "throttle request" in lctl dk, and verifies the write finishes within 10 s instead of stalling on the cached request timeout or MAX_SCHEDULE_TIMEOUT.
+
+Proposed Fix
+
+See attached fix patch 0001-LU-XXXXX-ptlrpc-fix-throttled-resend-locking-and-wakeup.patch (based on master at bf782e1fb770):
+
+	In ptlrpc_check_set(), only throttle when req->rq_net_err && req->rq_timedout && !req->rq_resend and now rq_sent + 1 (caching time64_t now = ktime_get_real_seconds()).
+
+	Release imp->imp_lock, then under req->rq_lock set req->rq_resend = 1, req->rq_waiting = 0, and req->rq_sent = now + 1, and set force_timer_recalc = 1.
+	
+		Advancing req->rq_sent = now + 1 reuses the existing delayed-resend skip at client.c:2104-2106 so early wakeups during the 1 s window do not spin or re-acquire imp->imp_lock.
+
+		Gating on !req->rq_resend prevents infinite re-throttling once now reaches req->rq_sent 1 s later.
+
+		Preserving req->rq_timedout = 1 until ptl_send_rpc() clears rq_timedout, rq_net_err, and rq_resend (lustre/ptlrpc/niobuf.c:1275-1277) prevents double-expiry if a late client_bulk_callback() sets rq_net_err = 1 during the 1 s throttle window.
+
+	
+	
+
+	In ptlrpc_set_next_timeout(), skip req->rq_timedout only when !(req->rq_phase == RQ_PHASE_RPC && req->rq_resend) so throttled requests reach deadline = req->rq_sent and schedule a 1 s wakeup, while rq_soft_deadline remains guarded by !req->rq_resend.

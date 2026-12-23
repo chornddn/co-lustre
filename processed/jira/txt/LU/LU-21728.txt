@@ -1,0 +1,91 @@
+Key:        LU-21728
+Summary:    sanity test_160a: el10.2 MDT cannot mount after LFSCK, "deleted inode referenced"
+Link:       https://jira.whamcloud.com/browse/LU-21728
+Type:       Bug
+Priority:   Blocker
+Status:     Open
+Resolution: Unresolved
+Assignee:   Andreas Dilger
+Reporter:   Maloo
+Created:    Wed, 23 Dec 2026 09:43:12 +0000
+Updated:    Wed, 23 Dec 2026 10:53:58 +0000
+
+--- Description ---
+This issue was created by maloo for Andreas Dilger 
+
+This issue relates to the following test suite run: https://testing.whamcloud.com/test_sets/9dee5b57-4070-48d2-ac75-cd4454c82f7d
+
+test_160a failed with the following error:
+
+Timeout occurred after 268 minutes, last suite running was sanity
+
+Test session details:
+
+Interop
+
+Client
+
+Lustre: 2.16.1.2
+
+Branch: b2_16
+
+Build: https://build.whamcloud.com/job/lustre-b2_16/6
+
+Kernel: 5.14.0-427.31.1.el9_4.x86_64
+
+Server
+
+Lustre: 2.17.90.78
+
+Branch: master-next
+
+Build: https://build.whamcloud.com/job/lustre-master-next/1039
+
+Kernel: 6.12.0-211.74.1.el10_2_lustre.x86_64
+
+Rolling upgrade of the MDS to el10.2 with ldiskfs leaves the MDT unable to mount. sanity test_160a is only the first test that restarts the MDT afterwards. In the last 30 days every rolling-upgrade-mds run with an el10.2 ldiskfs MDS timed out there on master-next (10 of 10), and none of the el8.10 and el9.8 runs did (0 of 16). lustre-master shows the same count of timeouts (10 of 25 runs). The next step of the chain, rolling-upgrade-client1, then fails because the MDT cannot be mounted.
+
+MDS console at the restart:
+
+LDISKFS-fs error (device dm-0): ldiskfs_lookup:2248: inode #1567494: comm mount.lustre: deleted inode referenced: 111
+Aborting journal on device dm-0-8.
+LDISKFS-fs (dm-0): Remounting filesystem read-only
+
+mount.lustre then loops forever in osd_ios_general_scan() and cannot be killed.
+
+Cause
+Inode 111 is the MDT's own update llog, update_log_dir/[0x200000400:0x1:0x0]. The entry is still in update_log_dir, but the inode has nlink 0.
+
+	When no ctime is given, osd-ldiskfs creates internal objects with ctime {0, UTIME_OMIT}, and that is stored on disk (debugfs: ctime 0x00000000:fffffff8).
+
+	In the el10.2 kernel (6.12.0-211.68.1), inode_set_ctime_to_ts() calls set_normalized_timespec64(), as mainline does since v6.13. UTIME_OMIT is 1073741822 ns, so the ctime becomes 1 s + 73741822 ns (debugfs on el10.2: 0x00000001:1194d7f8). The el9 kernels store the value unchanged.
+
+	LFSCK uses "la_ctime == 1" to mark an object that was removed from the backend /lost+found and not yet reattached, see lfsck_namespace_check_for_double_scan(). It therefore takes the internal object for an orphan, and "lfsck_start -C -t namespace" links it into .lustre/lost+found/MDT0000 as [0x200000400:0x1:0x0]-O-0.
+
+	Removing the files in .lustre/lost+found drops the only link count, so the update llog is destroyed while update_log_dir still names it. The next MDT mount hits the error above.
+
+In sanity, test_60g runs the LFSCK, test_154a empties lost+found and test_160a restarts the MDT.
+
+Reproducer
+Format with 2.16.1 on el9.4, start the MDT on el10.2 with 2.17.90, then:
+
+lctl lfsck_start -M lustre-MDT0000 -A -C -t namespace
+rm -rf /mnt/lustre/.lustre/lost+found/MDT0000/*
+umount /mnt/lustre-mds1; mount -t lustre /dev/mapper/mds1_flakey /mnt/lustre-mds1
+
+This failed on the first try, and also in a full sanity run from a 2.16.1 client.
+
+Freshly formatted el10.2 filesystem
+The update llog was not affected, and the MDT mounted again. However, the same LFSCK linked the filesystem root, [0x200000007:0x1:0x0], into .lustre/lost+found/MDT0000, on a filesystem where nothing had been created in the root yet. Emptying lost+found recursively could then remove files from the live namespace.
+
+Possible fixes
+
+	osd-ldiskfs should not store UTIME_OMIT in the inode timestamps, and should treat an invalid nsec already on disk as time 0, since existing filesystems have such inodes.
+
+	LFSCK should not move MDT-internal objects to lost+found, or depend on ctime 1 alone as its marker. LU-20602 is about identifying these objects.
+
+	osd_ios_general_scan() should stop with an error if the callback fails without the directory position advancing.
+
+VVVVVVV DO NOT REMOVE LINES BELOW, Added by Maloo for auto-association VVVVVVV
+
+sanity test_160a - Timeout occurred after 268 minutes, last suite running was sanity
