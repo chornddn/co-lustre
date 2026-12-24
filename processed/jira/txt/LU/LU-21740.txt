@@ -1,0 +1,65 @@
+Key:        LU-21740
+Summary:    osd-ldiskfs: concurrent writes to an unallocated block can lose a record
+Link:       https://jira.whamcloud.com/browse/LU-21740
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Hiroshi Nishida
+Created:    Thu, 24 Dec 2026 14:26:18 +0000
+Updated:    Thu, 24 Dec 2026 14:26:29 +0000
+
+--- Description ---
+osd_ldiskfs_write() can lose a record when several threads write different records into the same block of one local file, and that block is not allocated yet. The write returns success and its transaction commits, but the record is all zeroes.
+
+Found by a local crash test that writes small records to a server-side file from many threads. Current master (2.17.90) has the bug.
+
+Cause
+
+If the block is inside i_size and the file does not look sparse, the first lookup is done without i_append_sem. There are two races:
+
+	Threads A and B both find no block. A takes i_append_sem, allocates the block, zeroes it, drops the semaphore and copies its record in. B then gets the semaphore, but does not look again. It calls __ldiskfs_bread() with LDISKFS_GET_BLOCKS_CREATE, gets A's block, sets create = true and zeroes it. A's record is lost.
+
+	A holds the semaphore and has mapped the block, but has not zeroed it yet. B finds the block in its first lookup, so it never takes the semaphore, and copies its record in. A then zeroes the block. B's record is lost.
+
+The late down() came with LU-18495 (c9f1c38619), and the zeroing with LU-12593 (f832a7dc33). The "sparse" check does not catch every hole, because i_blocks also counts extent tree blocks.
+
+How to reproduce
+
+A small test module on an MGS makes a file with one hole that the sparse check misses. Then 8 threads write one 512-byte record each into that block, and the module reads the block back. VM with 8 CPUs, el10.1 kernel:
+
+Code
+Rounds
+Rounds with a lost record
+
+master
+2321
+2321
+
+with a second lookup under the semaphore (fixes race 1 only)
+2291
+58
+
+with both races fixed
+5285
+0
+
+Who is exposed
+
+Local files with small records that many threads write by position, and that have holes. Files that are written in order from the start are much less likely to hit it. I know of no report from production.
+
+I have a patch and will push it.
+
+--- Comment (gerrit, Thu, 24 Dec 2026 14:26:29 +0000) ---
+"Hiroshi Nishida " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73335
+
+Subject: LU-21740 osd-ldiskfs: do not zero another thread's record
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 8b7250e2fe85b77dde7d3cefb55e0565bf2b1454
