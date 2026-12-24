@@ -1,0 +1,145 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21738] TCU: MDT0001+ mount hangs with trash_can_enable=1 set by conf_param</title>
+                <link>https://jira.whamcloud.com/browse/LU-21738</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;With &lt;tt&gt;trash_can_enable=1&lt;/tt&gt; set by &lt;tt&gt;lctl conf_param&lt;/tt&gt;, the mount of an MDT other than MDT0000 hangs forever. &lt;tt&gt;mount.lustre&lt;/tt&gt; stays in D state:&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;llog_process_or_fork+0x198/0x534 [obdclass]
+llog_process+0x18/0x2c [obdclass]
+class_config_parse_llog+0x1f0/0x3c0 [obdclass]
+mgc_process_cfg_log+0x1f4/0x550 [mgc]
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;and the llog processing thread waits in &lt;tt&gt;trash_can_enable_store()&lt;/tt&gt; -&amp;gt; &lt;tt&gt;mdt_trash_can_init()&lt;/tt&gt;. The trash setup thread loops on &lt;tt&gt;Trash dir setup failed: rc = -2&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Steps"&gt;&lt;/a&gt;Steps&lt;/h3&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;# lctl conf_param lustre-MDT000N.mdd.trash_can_type=plain    (N = 0..3)
+# lctl conf_param lustre-MDT000N.mdd.trash_can_enable=1
+# umount /mnt/lustre-mds2; mount -t lustre &amp;lt;mdt1 dev&amp;gt; /mnt/lustre-mds2
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;Seen on b_es7_0 (2.16.0-ddn67), 4 MDTs, every time.&lt;/p&gt;
+
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt; Enable with &lt;/th&gt;
+&lt;th class='confluenceTh'&gt; Restart &lt;/th&gt;
+&lt;th class='confluenceTh'&gt; Result &lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt; conf_param &lt;/td&gt;
+&lt;td class='confluenceTd'&gt; MDT0001 &lt;/td&gt;
+&lt;td class='confluenceTd'&gt; mount hangs &lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt; conf_param &lt;/td&gt;
+&lt;td class='confluenceTd'&gt; MDT0000 &lt;/td&gt;
+&lt;td class='confluenceTd'&gt; OK &lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt; set_param -P &lt;/td&gt;
+&lt;td class='confluenceTd'&gt; MDT0001 &lt;/td&gt;
+&lt;td class='confluenceTd'&gt; OK &lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt; set_param &lt;/td&gt;
+&lt;td class='confluenceTd'&gt; MDT0001 &lt;/td&gt;
+&lt;td class='confluenceTd'&gt; OK (not kept, enable=0 after restart) &lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;h3&gt;&lt;a name="Cause"&gt;&lt;/a&gt;Cause&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;The MDT applies the records of its config log during the mount, so &lt;tt&gt;trash_can_enable=1&lt;/tt&gt; reaches &lt;tt&gt;trash_can_enable_store()&lt;/tt&gt; at that time.&lt;/li&gt;
+	&lt;li&gt;As the trash is not set up yet (&lt;tt&gt;mdd_trash_inited&lt;/tt&gt; is false), it calls &lt;tt&gt;ldo_trash_init()&lt;/tt&gt;. &lt;tt&gt;mdt_trash_can_init()&lt;/tt&gt; starts the trash setup thread and waits for it (&lt;tt&gt;lu_generic_thread_wait()&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;The setup thread looks up &lt;tt&gt;.lustre/trash&lt;/tt&gt; (&lt;tt&gt;LU_TRASH_FID&lt;/tt&gt;), which is on MDT0000. On another MDT it is reached through OSP, and it gets -ENOENT until this mount goes on.&lt;/li&gt;
+	&lt;li&gt;So the mount waits for the thread, and the thread waits for the mount.&lt;/li&gt;
+	&lt;li&gt;MDT0000 has the trash locally, so the setup ends and its mount is not affected. With &lt;tt&gt;set_param -P&lt;/tt&gt;, the parameter is applied after the mount, when the thread is not waited for during the mount.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;The wait was added by &lt;a href="https://jira.whamcloud.com/browse/LU-18456" title="TCU: Trash Can/Undelete for Lustre" class="issue-link" data-issue-key="LU-18456"&gt;LU-18456&lt;/a&gt; (&lt;tt&gt;966ae7fd16e4&lt;/tt&gt; "tcu: delay to create trash dir"), so that Trash Can is never enabled before the trash is set up. Not waiting is not enough by itself: with &lt;tt&gt;trash_can_enable=1&lt;/tt&gt; and no trash, an unlink reaches &lt;tt&gt;mdd_trash_param_prep()&lt;/tt&gt; with a NULL &lt;tt&gt;mdd_trash&lt;/tt&gt; and hits &lt;tt&gt;LASSERT(mtp-&amp;gt;mtp_topobj != NULL)&lt;/tt&gt;. This is the same rule as &lt;a href="https://jira.whamcloud.com/browse/LU-21267" title="TCU: Server nodes continously crashing due kernel panic -&amp;gt; BUG: kernel NULL pointer dereference" class="issue-link" data-issue-key="LU-21267"&gt;LU-21267&lt;/a&gt;, where &lt;tt&gt;.Trash&lt;/tt&gt; lookups before the setup crashed the MDS.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Fix"&gt;&lt;/a&gt;Fix&lt;/h3&gt;
+
+&lt;p&gt;On an MDT other than MDT0000, if &lt;tt&gt;mdt_postrecov()&lt;/tt&gt; is still to start the setup thread, do not start or wait for it in &lt;tt&gt;mdt_trash_can_init()&lt;/tt&gt;, and return -EINPROGRESS. The MDD keeps the parameter pending, and &lt;tt&gt;mdd_trash_init()&lt;/tt&gt; enables Trash Can once the trash is set up. Objects deleted on that MDT before then, including replayed and resent requests, are not moved to Trash Can, as with a parameter set after the mount. MDT0000 keeps the setup at mount, so that requests resent at the end of recovery still go to Trash Can (sanityn/117sb checks this).&lt;/p&gt;
+
+&lt;p&gt;A patch with sanityn/120hb (restart mds2 with the parameter set by &lt;tt&gt;conf_param&lt;/tt&gt;, and fail if the mount takes more than 60s) passes with the fix and fails with "mount of mds2 hung" without it. 117a, 117s, 117sa, 117sb, 117sc, 120h and 120ha also pass.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Notes"&gt;&lt;/a&gt;Notes&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;&lt;tt&gt;lctl conf_param&lt;/tt&gt; is to be removed in 3.0.53, and &lt;tt&gt;set_param -P&lt;/tt&gt; does not hit this. But &lt;tt&gt;conf_param&lt;/tt&gt; still works on 2.16, and &lt;tt&gt;PERM_CMD&lt;/tt&gt; in test-framework.sh defaults to it.&lt;/li&gt;
+	&lt;li&gt;sanityn &lt;tt&gt;trash_setup_persistent()&lt;/tt&gt; uses &lt;tt&gt;conf_param&lt;/tt&gt; so that the settings are in effect during recovery (&lt;a href="https://jira.whamcloud.com/browse/LU-21318" title="TCU: Set transaction with sync when create the trash striped dir" class="issue-link" data-issue-key="LU-21318"&gt;LU-21318&lt;/a&gt;). With the uid type disabled (&lt;a href="https://jira.whamcloud.com/browse/LU-21477" title="TCU: Disable UID type for trash can" class="issue-link" data-issue-key="LU-21477"&gt;LU-21477&lt;/a&gt;), &lt;tt&gt;set_param -P&lt;/tt&gt; gives the same result: 117sa, 117sb, 117sc and 120hb pass in 3 rounds. The existing tests only restart mds1, which is why they did not hang.&lt;/li&gt;
+	&lt;li&gt;Related: &lt;a href="https://jira.whamcloud.com/browse/LU-21729" title="TCU: every MDT mount/failover logs &amp;quot;Trash dir setup failed: rc = -2&amp;quot; after hundreds of no-delay retries" class="issue-link" data-issue-key="LU-21729"&gt;LU-21729&lt;/a&gt; (EX-16925, busy loop of the same setup thread), EX-17532.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101744">LU-21738</key>
+            <summary>TCU: MDT0001+ mount hangs with trash_can_enable=1 set by conf_param</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="emoly.liu">Emoly Liu</assignee>
+                                    <reporter username="emoly.liu">Emoly Liu</reporter>
+                        <labels>
+                    </labels>
+                <created>Thu, 24 Dec 2026 09:25:25 +0000</created>
+                <updated>Thu, 24 Dec 2026 09:58:54 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="100813">LU-21318</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i076r3:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

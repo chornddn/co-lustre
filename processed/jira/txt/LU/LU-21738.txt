@@ -1,0 +1,78 @@
+Key:        LU-21738
+Summary:    TCU: MDT0001+ mount hangs with trash_can_enable=1 set by conf_param
+Link:       https://jira.whamcloud.com/browse/LU-21738
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Emoly Liu
+Reporter:   Emoly Liu
+Created:    Thu, 24 Dec 2026 09:25:25 +0000
+Updated:    Thu, 24 Dec 2026 09:58:54 +0000
+Links:      Related: is related to  LU-21318
+
+--- Description ---
+With trash_can_enable=1 set by lctl conf_param, the mount of an MDT other than MDT0000 hangs forever. mount.lustre stays in D state:
+
+llog_process_or_fork+0x198/0x534 [obdclass]
+llog_process+0x18/0x2c [obdclass]
+class_config_parse_llog+0x1f0/0x3c0 [obdclass]
+mgc_process_cfg_log+0x1f4/0x550 [mgc]
+
+and the llog processing thread waits in trash_can_enable_store() -> mdt_trash_can_init(). The trash setup thread loops on Trash dir setup failed: rc = -2.
+
+Steps
+
+# lctl conf_param lustre-MDT000N.mdd.trash_can_type=plain    (N = 0..3)
+# lctl conf_param lustre-MDT000N.mdd.trash_can_enable=1
+# umount /mnt/lustre-mds2; mount -t lustre  /mnt/lustre-mds2
+
+Seen on b_es7_0 (2.16.0-ddn67), 4 MDTs, every time.
+
+ Enable with 
+ Restart 
+ Result 
+
+ conf_param 
+ MDT0001 
+ mount hangs 
+
+ conf_param 
+ MDT0000 
+ OK 
+
+ set_param -P 
+ MDT0001 
+ OK 
+
+ set_param 
+ MDT0001 
+ OK (not kept, enable=0 after restart) 
+
+Cause
+
+	The MDT applies the records of its config log during the mount, so trash_can_enable=1 reaches trash_can_enable_store() at that time.
+
+	As the trash is not set up yet (mdd_trash_inited is false), it calls ldo_trash_init(). mdt_trash_can_init() starts the trash setup thread and waits for it (lu_generic_thread_wait()).
+
+	The setup thread looks up .lustre/trash (LU_TRASH_FID), which is on MDT0000. On another MDT it is reached through OSP, and it gets -ENOENT until this mount goes on.
+
+	So the mount waits for the thread, and the thread waits for the mount.
+
+	MDT0000 has the trash locally, so the setup ends and its mount is not affected. With set_param -P, the parameter is applied after the mount, when the thread is not waited for during the mount.
+
+The wait was added by LU-18456 (966ae7fd16e4 "tcu: delay to create trash dir"), so that Trash Can is never enabled before the trash is set up. Not waiting is not enough by itself: with trash_can_enable=1 and no trash, an unlink reaches mdd_trash_param_prep() with a NULL mdd_trash and hits LASSERT(mtp->mtp_topobj != NULL). This is the same rule as  BUG: kernel NULL pointer dereference" class="issue-link" data-issue-key="LU-21267">LU-21267, where .Trash lookups before the setup crashed the MDS.
+
+Fix
+
+On an MDT other than MDT0000, if mdt_postrecov() is still to start the setup thread, do not start or wait for it in mdt_trash_can_init(), and return -EINPROGRESS. The MDD keeps the parameter pending, and mdd_trash_init() enables Trash Can once the trash is set up. Objects deleted on that MDT before then, including replayed and resent requests, are not moved to Trash Can, as with a parameter set after the mount. MDT0000 keeps the setup at mount, so that requests resent at the end of recovery still go to Trash Can (sanityn/117sb checks this).
+
+A patch with sanityn/120hb (restart mds2 with the parameter set by conf_param, and fail if the mount takes more than 60s) passes with the fix and fails with "mount of mds2 hung" without it. 117a, 117s, 117sa, 117sb, 117sc, 120h and 120ha also pass.
+
+Notes
+
+	lctl conf_param is to be removed in 3.0.53, and set_param -P does not hit this. But conf_param still works on 2.16, and PERM_CMD in test-framework.sh defaults to it.
+
+	sanityn trash_setup_persistent() uses conf_param so that the settings are in effect during recovery (LU-21318). With the uid type disabled (LU-21477), set_param -P gives the same result: 117sa, 117sb, 117sc and 120hb pass in 3 rounds. The existing tests only restart mds1, which is why they did not hang.
+
+	Related: LU-21729 (EX-16925, busy loop of the same setup thread), EX-17532.

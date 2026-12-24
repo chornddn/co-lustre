@@ -1,0 +1,92 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21739] lnet: failed net add can unbind peer_nis of a re-added net</title>
+                <link>https://jira.whamcloud.com/browse/LU-21739</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Summary"&gt;&lt;/a&gt;Summary&lt;/h3&gt;
+&lt;p&gt;A failed &lt;tt&gt;lnetctl net add&lt;/tt&gt; can leave the peer_nis of that net with no net and 0 tx credits while the same net is live again. A send to such a peer_ni waits on &lt;tt&gt;lpni_txq&lt;/tt&gt; forever, or it can trip&lt;/p&gt;
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;ASSERTION( (lp-&amp;gt;lpni_txcredits &amp;lt; 0) == !list_empty(&amp;amp;lp-&amp;gt;lpni_txq) )
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+&lt;p&gt;in &lt;tt&gt;lnet_post_send_locked()&lt;/tt&gt; / &lt;tt&gt;lnet_return_tx_credits_locked()&lt;/tt&gt;.&lt;/p&gt;
+
+&lt;p&gt;The race comes with &lt;a href="https://jira.whamcloud.com/browse/LU-19714" title="LNet: lpni_txcredits overwritten without handling lpni_txq" class="issue-link" data-issue-key="LU-19714"&gt;&lt;del&gt;LU-19714&lt;/del&gt;&lt;/a&gt; "lnet: bind peer_nis when publishing a local net" (master 05946aad6774, &lt;a href="https://review.whamcloud.com/69895" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/69895&lt;/a&gt;). It was found by code review of the HPE port of that change and is present on master (a48467463c33). HPE tracks it as LUS-13656.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Rootcause"&gt;&lt;/a&gt;Root cause&lt;/h3&gt;
+&lt;p&gt;On a failed net add &lt;tt&gt;lnet_add_net_common()&lt;/tt&gt; calls &lt;tt&gt;lnet_shutdown_lndnet(net, true)&lt;/tt&gt;:&lt;/p&gt;
+&lt;ol&gt;
+	&lt;li&gt;&lt;tt&gt;list_del_init(&amp;amp;net-&amp;gt;net_list)&lt;/tt&gt; takes the net off &lt;tt&gt;ln_nets&lt;/tt&gt;;&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;lnet_shutdown_lndni()&lt;/tt&gt; -&amp;gt; &lt;tt&gt;lnet_clear_zombies_nis_locked()&lt;/tt&gt; drops &lt;tt&gt;ln_api_mutex&lt;/tt&gt; while it waits for NI refs and around &lt;tt&gt;lnd_shutdown()&lt;/tt&gt;;&lt;/li&gt;
+	&lt;li&gt;only then &lt;tt&gt;lnet_peer_net_unbind()&lt;/tt&gt; moves every peer_ni with &lt;tt&gt;lpni_net == net&lt;/tt&gt; back to the remote peer_ni list and zeroes its credits.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;In step 2 a concurrent &lt;tt&gt;net add&lt;/tt&gt; of the same net takes &lt;tt&gt;ln_api_mutex&lt;/tt&gt;, finds the net ID unique and publishes a new net. Its &lt;tt&gt;lnet_peer_net_added()&lt;/tt&gt; binds only the peer_nis on the remote list, so it misses the ones still bound to the old net. Step 3 then zeroes their credits and detaches them while the new net is live. If the new net has already sent to them, the reset breaks the credit/txq invariant.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Fix"&gt;&lt;/a&gt;Fix&lt;/h3&gt;
+&lt;p&gt;Keep a net on a new list, &lt;tt&gt;the_lnet.ln_net_dying&lt;/tt&gt;, until its peer cleanup or unbind is done, and refuse with -EBUSY a net add for a net ID that is still there. &lt;tt&gt;ln_net_zombie&lt;/tt&gt; is not used for it: &lt;tt&gt;lnet_shutdown_lndnets()&lt;/tt&gt; walks that list and would shut such a net down a second time. The new net can then be published only after the rollback, and &lt;tt&gt;lnet_peer_net_added()&lt;/tt&gt; binds all the peer_nis with fresh credits. The same applies to a net add racing &lt;tt&gt;lnetctl net del&lt;/tt&gt; of the same net.&lt;/p&gt;
+
+&lt;p&gt;New sanity-lnet test_295 pauses the rollback of a failed net add after the LND shutdown, with &lt;tt&gt;ln_api_mutex&lt;/tt&gt; dropped, and adds the same net concurrently.&lt;/p&gt;
+
+&lt;p&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-21536" title="lnet: deadlock between net add (ioctl) and net delete" class="issue-link" data-issue-key="LU-21536"&gt;LU-21536&lt;/a&gt; (&lt;a href="https://review.whamcloud.com/72512" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/72512&lt;/a&gt;, open) changes the same &lt;tt&gt;ln_api_mutex&lt;/tt&gt; drop in &lt;tt&gt;lnet_clear_zombies_nis_locked()&lt;/tt&gt; for a different deadlock; it does not close this window.&lt;/p&gt;
+
+&lt;p&gt;Ported from LUS-13656&lt;/p&gt;</description>
+                <environment />
+        <key id="101745">LU-21739</key>
+            <summary>lnet: failed net add can unbind peer_nis of a re-added net</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="3" iconUrl="https://jira.whamcloud.com/images/icons/priorities/major.svg">Major</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="shadow">Alexey Lyashkov</assignee>
+                                    <reporter username="shadow">Alexey Lyashkov</reporter>
+                        <labels>
+                            <label>lnet</label>
+                    </labels>
+                <created>Thu, 24 Dec 2026 09:38:18 +0000</created>
+                <updated>Thu, 24 Dec 2026 13:01:50 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="510189" author="gerrit" created="Thu, 24 Dec 2026 13:01:50 +0000">&lt;p&gt;"Alexey Lyashkov &amp;lt;alexey.lyashkov@hpe.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73331" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73331&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21739" title="lnet: failed net add can unbind peer_nis of a re-added net" class="issue-link" data-issue-key="LU-21739"&gt;LU-21739&lt;/a&gt; lnet: keep a dying net until peer_nis are unbound&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 2ca5e1980093ebc4f8937f6ce683381b9b1f6f2c&lt;/p&gt;</comment>
+                    </comments>
+                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i076rb:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

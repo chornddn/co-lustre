@@ -7,42 +7,41 @@ Branch:     master
 Status:     NEW
 Owner:      Andreas Dilger
 Created:    2026-12-23 07:58:21.000000000
-Updated:    2026-12-23 19:58:24.000000000
-Patch Set:  2
-Insertions: +172
-Deletions:  -9
-Comments:   3 (2 unresolved)
-Hashtags:   pw_shepherd
+Updated:    2026-12-24 12:20:04.000000000
+Patch Set:  3
+Insertions: +84
+Deletions:  -19
+Comments:   6 (0 unresolved)
+Hashtags:   pw_shepherd, 218_review_priority
 
 --- Labels ---
   Code-Review: (no votes)
-  Patch-Lock: (no votes)
-  Verified: Maloo: +1; jenkins: +1
+  Patch-Lock: Andreas Dilger: +1
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Chris Horn, Gerrit AI review for Lustre
-  REVIEWER: Mikhail Pershin, Alex Zhuravlev
+  REVIEWER: Andreas Dilger, Mikhail Pershin, Alex Zhuravlev
 
 --- Commit Message ---
 LU-21254 target: fix races of the update replay abort
 
 distribute_txn_abort_replay() takes each distribute transaction with
-a lower batchid off the commit list, and puts its list ref.  Each such
-transaction can still be in progress:
+a lower batchid off the commit lists, and puts its list ref.  Fix the
+races with the other users of those lists:
 
-- A transaction could write its update records while the abort and
-  the cancel ran.  One that took its batchid after the abort wrote
-  them to the update llogs that the cancel then retired, although its
-  batchid was above the committed batchid.  One that took its batchid
-  before the abort could write them to the new update llogs, below
-  the committed batchid, where nothing cancels them.  Hold off new
-  batchids from the abort until the cancel is done, and wait until
-  each transaction with a batchid has written its records.  Its
-  records are then in the retired update llogs, and the abort gives
-  up their replay, as for each other record there.  Add
-  distribute_txn_abort_replay_end() for the end of the cancel in
-  lod_llog_cancel().  A new distribute transaction on the MDT waits
-  while the cancel runs.
+- The commit thread took committed transactions off tdtd_list to its
+  own list, and cancelled their update records later.  The abort did
+  not see that list.  In recovery, the commit thread cancels the
+  records of committed transactions that the update replay adds.
+  When the recovery thread aborted at that time, the commit thread
+  could cancel such records through the catalog that
+  lod_llog_cancel() closed or replaced: a use of a freed catalog
+  handle, or a cancel in a retired plain llog that clears a slot of
+  the new catalog.  Move that list to tdtd_cancel_list, cancel the
+  records of one transaction at a time under tdtd_batchid_mutex, and
+  take the transactions with a lower batchid off tdtd_cancel_list in
+  the abort too.
 - distribute_txn_assign_batchid() added the tmt to the list before it
   took the list ref.  An abort in that time put the list ref before
   it was taken, and freed the tmt that its creator still used.  Take
@@ -50,19 +49,18 @@ transaction can still be in progress:
   distribute_txn_insert_by_batchid() does.
 - top_trans_stop() calls the commit callback of a master sub thandle
   that did not start only if the tmt is on the commit list.  For a
-  tmt that is off the list, the ref of that callback leaked.  Mark the
-  sub thandle when the callback is registered, and test the mark.
+  tmt that the abort, or the commit thread at umount, took off the
+  list, the ref of that callback leaked.  Mark the sub thandle when
+  the callback is registered, and test the mark.
 
-Also set the committed batchid in memory after the abort with
-OBDF_NO_TRANSNO.  Otherwise the commit thread could write a lower
-batchid, which it chose before the abort, over the batchid of the
-abort.
+The patch relies on https://review.whamcloud.com/71274 ("LU-21289 lod:
+cancel update llogs only in recovery thread"): no other thread then
+writes update records during the abort, thus the abort needs to hold
+off no new transaction.  The last two races then need a distribute
+transaction that another MDT thread starts in recovery.
 
-Add replay-single test_122c, which cancels the update llogs while a
-remote mkdir waits after it took its batchid.  The cancel must wait
-for the mkdir.
-
-Test-Parameters: testlist=replay-single mdtcount=4 mdscount=2 env=ONLY="122a 122b 122c",ONLY_REPEAT=10
+Test-Parameters: testlist=replay-single mdtcount=4 mdscount=2 env=ONLY="122a 122b",ONLY_REPEAT=10
+Fixes: b054fcd7852f ("LU-16159 lod: cancel update llogs upon recovery abort")
 Fixes: ed88a9092e98 ("LU-21254 lod: give up update replay before the llog cancel")
 Signed-off-by: Andreas Dilger <adilger@thelustrecollective.com>
 Assisted-by: ClaudeCode:claude-opus-5-5 ltvm llm_code_and_review_tools
@@ -132,3 +130,41 @@ The race fixes look correct to me. One concern inline about how long new distrib
 Patch Set 2:
 
 (1 comment)
+
+--- Message (Mikhail Pershin, 2026-12-24 08:59:19.000000000) ---
+Patch Set 2: Code-Review+1
+
+--- Message (Andreas Dilger, 2026-12-24 09:12:17.000000000) ---
+Uploaded patch set 3.
+
+Outdated Votes:
+* Code-Review+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Andreas Dilger, 2026-12-24 09:12:41.000000000) ---
+Patch Set 2:
+
+(3 comments)
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-24 09:16:17.000000000) ---
+Patch Set 3:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-24 09:21:32.000000000) ---
+Patch Set 3:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-12-24 09:44:01.000000000) ---
+Patch Set 3: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140685/ : SUCCESS
+
+--- Message (Andreas Dilger, 2026-12-24 12:16:08.000000000) ---
+Patch Set 3: Patch-Lock+1
+
+--- Message (Andreas Dilger, 2026-12-24 12:20:04.000000000) ---
+Hashtag added: 218_review_priority
