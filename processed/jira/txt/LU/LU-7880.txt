@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Andreas Dilger
 Reporter:   Andreas Dilger
 Created:    Tue, 15 Mar 2016 02:41:14 +0000
-Updated:    Sat, 28 Nov 2026 22:29:04 +0000
+Updated:    Thu, 24 Dec 2026 05:40:39 +0000
 Labels:     medium, usability
 Links:      Gantt End to Start: has to be done before LU-21348; Related: is related to  LU-18456; Related: is related to  LU-10018; Related: is related to LU-10070; Related: is related to LU-9; Related: is related to LU-21001; Related: is related to LU-10158
 
@@ -21,138 +21,10 @@ The OSS and MDS already collect these statistics for presentation via /proc and 
 
 The stats should be fetched and printed with lfs df --stats command for all targets, but not necessarily for regular statfs() requests. With LU-10018 "MDT as a statfs() proxy", the MDT_STATFS request now has an mdt_body in the request which can be used to request different behaviour for the RPC.
 
---- Comment (bzzz, Wed, 12 Dec 2018 13:53:15 +0000) ---
-do I understand correctly, that OFD should track performance on its own? something like a separate thread (or timer-driven callback) collecting stats from OSD and maintaining a history of average/peak throughput, RPC rate?
+--- Comment (gerrit, Thu, 24 Dec 2026 05:40:39 +0000) ---
+"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/59547/
 
-AFAIU, we don't track average for last few seconds, just average since start or reset.
-
---- Comment (adilger, Wed, 3 Apr 2019 17:04:47 +0000) ---
-We already track stats on the OST and MDT for RPCs, read/write calls with min/max duration, read_bytes/write_bytes with sums. It should be fairly straight forward to use the existing stats counters to generate peak performance and decaying average performance, either directly or by doing simple delta calculations when statfs is called (eg. save the last time and last stats and do a simple rate calculation over the past minute or whatever).  The MDS is already calling statfs in the background every 5s so that is often enough to keep this updated.
-
---- Comment (nrutman, Wed, 4 Oct 2023 15:21:21 +0000) ---
-I suppose you can get instantaneous rates for the last 5 seconds if you only record the stats when called by the MDT. I think 60-second averages are more useful so we don't have to poll statfs so often; I suppose we could only record the stats if the timestamp of the last record is greater than 60 seconds, so we would effectively have 60-second epochs.
-
---- Comment (adilger, Wed, 5 Mar 2025 02:03:22 +0000) ---
-The MDS is already polling the OSTs at 5s intervals in order to fetch the free blocks and inode counters to make QOS object allocation decisions. Including the RPC performance counters in obd_statfs will not add significant overhead to this operation.
-
-Returning a 5-second running average for the "current" performance, and "peak" performance ever seen since mount seems reasonable, though I'm open to suggestions.
-
---- Comment (JIRAUSER19544, Tue, 13 May 2025 01:35:22 +0000) ---
-Before starting the implementation, I want to clarify a few design considerations. Please correct me if question doesn't make sense.
-
-	Where can I find this logic? "The MDS is already polling the OSTs at 5s intervals".
-
-	Where to calculate: Each target maintains their own metrics and fill obd_statfs in ofd_statfs() and mdt_statfs()? Also, each target records one last stats.
-
-	struct obd_statfs Changes: Are we adding 8 fields (peak, avg) X (read, write) X (io, bandwidth)? 
-
-	Time Window: 5 seconds, or make it configurable?
-
-Any guidance or suggestions on these points would be greatly appreciated.
-
---- Comment (adilger, Tue, 13 May 2025 06:32:42 +0000) ---
-"The MDS is already polling the OSTs at 5s intervals" - this is done via the "LOD->OSP" code on the MDS:
-	
-		lod_qos_statfs_update()->lod_statfs_and_check()
-
-		 
-
-	
-	
-
-	yes
-
-	hmm, yes, except when I wrote this ticket many years ago there were more than 8 reserved fields, and now there are only 7 left.  All fields need to fit into u32 values comfortably, so units should be chosen carefully.  If KB/s this would only give 4 TB/s peak, and that may not be large enough in the future.
-
-	time interval is already configurable by lod.*.qos_maxage.  However, note that every MDT (10-100 today) needs to fetch this information from every OST (8-1000+), so it shouldn't be done too frequently.  However, that part is mostly irrelevant, since the statfs() data will be fetched on demand at the client
-
---- Comment (JIRAUSER19544, Wed, 14 May 2025 20:58:53 +0000) ---
-In order to reuse the current polling mechanism, I suppose we need to figure how to fit 8 metrics into 7(or less) fields.
-
-Maybe compress “average read/write io count” into one u32 field? The max would be 65536, in 5 sec. Does that sounds acceptable?
-
---- Comment (adilger, Thu, 15 May 2025 09:38:46 +0000) ---
-Actually, it should be possible to increase the size of the obd_statfs structure in the STATFS RPC relatively easily, so long as the nodes handling it do not try to access beyond the actual size requested/replied.  I don't think a 16-bit value would be granular enough, no matter what units are chosen.
-
---- Comment (JIRAUSER19544, Wed, 28 May 2025 22:08:29 +0000) ---
-.I'm trying to populate and cache the new fields in obd_statfs:
-
-__u32           os_read_bytes_peak;
-__u32           os_write_bytes_peak;
-__u32           os_read_io_peak;
-__u32           os_write_io_peak;
-__u32           os_read_bytes_avg;
-__u32           os_write_bytes_avg;
-__u32           os_read_io_avg;
-__u32           os_write_io_avg;
-
-If I understood correctly, the logic shuold be in ofd_statfs()->tgt_statfs_internal().
-
-What confused me is that I found tgd_osfs cached in tg_grants_data, and obd_osfs cached in obd_device. Which one should I use?
-
-Another question is that, I'm going to add an argument, obd_device,  to tgt_statfs_internal(), so I can get obd_stats. Please correct me if I was wrong.
-
-Two other questions need design decision:
-
-	To get the first average value, how about  lprocfs_counter.lc_sum/(current_time - mount_time)? Where can I get the mount_time for ofd/mdt?
-
-	For decaying average, what's the decay factor a? Is it configurable?
-
-time_delta = current_time - obd->obd_osfs_age
-
-new_avg = new_sample/time_delta
-
-new_d_avg = old_d_avg * a + new_avg * (1-a)
-
---- Comment (adilger, Thu, 29 May 2025 15:54:18 +0000) ---
-The statfs data is cached at each level of the stack, so that reading from multiple "kbytesfree", "kbytestotal", "filesfree", etc. parameters doesn't generate separate RPCs for each one. 
-
-I don't think it matters which one you use. Depending on where the stats are available, you could fill in the stats at one level and they will be accessible up the stack. 
-
-Each of the main lprocfs stats structures has its own timestamp since it was last reset (eg. lprocfs_stats.ls_init), which is printed by lprocfs_stats_header(), so that should be used instead of the mount time. This ensures the time range of the stats matches the values that are accumulated there. 
-
-As for the decay factor, I don't have a fixed number in mind. We typically try to avoid hard-coding constants into the code, but I'm not sure whether this needs to be configurable or not. We need to have both the decay factor as well as the decay interval. If we calculate calculate the stats every 5s to determine "instantaneous" peak IOPS/BW, and the decay by 0.4 after 1 minute, then we need a decay factor of 0.6=a^(60/5), so a=245/256 would work out to be 41% decay after a minute, 93% decay after 5 minutes, which seems reasonable.
-
---- Comment (gerrit, Tue, 3 Jun 2025 21:07:33 +0000) ---
-"George Zhao " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/59547
-
-Subject: LU-7880 ptlrpc: expand obd_statfs size by 64 bits
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: 8db7777311c95fa100daf7acbf9f6f3cd74834af
-
---- Comment (adilger, Tue, 13 Jan 2026 23:19:36 +0000) ---
-Hi georgezhaojobs, are you available to refresh your patch https://review.whamcloud.com/59547 ("LU-7880 ptlrpc: expand obd_statfs size by 64 bits") now that the 2.18 feature landing window is open again?
-
---- Comment (JIRAUSER19544, Tue, 31 Mar 2026 04:58:04 +0000) ---
-Hi @adilger ,
-
-Apologies for the delay. I spent the past year transitioning jobs and recently started working on a cloud storage product.
-
-I am very interested in getting back into Lustre development (heading to LUG 2026 . Please let me know if this feature is still needed. If the community still needs it, I would be happy to refresh my patch and pick up where I left off.
-
---- Comment (gerrit, Wed, 15 Apr 2026 10:43:49 +0000) ---
-"George Zhao " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/65342
-
-Subject: LU-7880 idl: reserve OBD_CONNECT2_PERFSTATS flag
-
-Project: fs/lustre-release
-
-Branch: master
-
-Current Patch Set: 1
-
-Commit: ca577693b64e9854458444a7ca109817712c6102
-
---- Comment (gerrit, Thu, 30 Apr 2026 16:37:32 +0000) ---
-"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/65342/
-
-Subject: LU-7880 idl: reserve OBD_CONNECT2_PERFSTATS flag
+Subject: LU-7880 ptlrpc: expand obd_statfs size by 48 bytes
 
 Project: fs/lustre-release
 
@@ -160,7 +32,59 @@ Branch: master
 
 Current Patch Set: 
 
-Commit: 7d1af96017be5d85ca6727c31ef682a6488b112d
+Commit: 6ec56b40a9c64e20b4eda1e3aeffd4b06a28d811
+
+--- Comment (gerrit, Sat, 28 Nov 2026 22:29:04 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71646
+
+Subject: LU-7880 target: DO NOT REVIEW placeholder for 59547+71366
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 493474ee39e11f92dc5c9fe1bdbe03b9bea1cbbd
+
+--- Comment (gerrit, Sat, 28 Nov 2026 05:26:54 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71628
+
+Subject: LU-7880 target: return request wait time in statfs
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 0b16bec955884689c90bf461354120359ee3104a
+
+--- Comment (gerrit, Tue, 24 Nov 2026 09:26:02 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71367
+
+Subject: LU-7880 utils: show target load with lfs df --stats
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: abf5b091d75e730289dac2b5a3652364a5fe0d3a
+
+--- Comment (gerrit, Tue, 24 Nov 2026 09:26:02 +0000) ---
+"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71366
+
+Subject: LU-7880 target: return target load in statfs
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 4f4be3bc539853925475a9862aa2447f85cf3272
 
 --- Comment (adilger, Fri, 5 Jun 2026 22:14:59 +0000) ---
 The next part of this feature is the data path from userspace applications via llapi_obd_statfs() to populate struct obd_statfs returned to userspace with OS_STATFS_PERFSTATS set to indicate that the extra fields contain valid data.
@@ -195,10 +119,23 @@ The OBD_STATFS_* names are better than LL_STATFS_*, IMHO, and would be better to
 
 It would be good to make a separate patch to move the existing OBD_STATFS_* flags into a named enum like "enum obd_statfs_req_flags" in lustre_user.h preserving the existing LL_STATFS_* values, and then adding the non-duplicate values and use this as the type in the various statfs functions that use these values, instead of using a plain "u32 flags" variables (or in the case of "struct obd_info" it has a __u64 for some reason).  It looks like this will also need an OBD_STATFS_PERFSTATS flag there.
 
---- Comment (gerrit, Tue, 24 Nov 2026 09:26:02 +0000) ---
-"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71366
+--- Comment (gerrit, Thu, 30 Apr 2026 16:37:32 +0000) ---
+"Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/65342/
 
-Subject: LU-7880 target: return target load in statfs
+Subject: LU-7880 idl: reserve OBD_CONNECT2_PERFSTATS flag
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 
+
+Commit: 7d1af96017be5d85ca6727c31ef682a6488b112d
+
+--- Comment (gerrit, Wed, 15 Apr 2026 10:43:49 +0000) ---
+"George Zhao " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/65342
+
+Subject: LU-7880 idl: reserve OBD_CONNECT2_PERFSTATS flag
 
 Project: fs/lustre-release
 
@@ -206,25 +143,22 @@ Branch: master
 
 Current Patch Set: 1
 
-Commit: 4f4be3bc539853925475a9862aa2447f85cf3272
+Commit: ca577693b64e9854458444a7ca109817712c6102
 
---- Comment (gerrit, Tue, 24 Nov 2026 09:26:02 +0000) ---
-"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71367
+--- Comment (JIRAUSER19544, Tue, 31 Mar 2026 04:58:04 +0000) ---
+Hi @adilger ,
 
-Subject: LU-7880 utils: show target load with lfs df --stats
+Apologies for the delay. I spent the past year transitioning jobs and recently started working on a cloud storage product.
 
-Project: fs/lustre-release
+I am very interested in getting back into Lustre development (heading to LUG 2026 . Please let me know if this feature is still needed. If the community still needs it, I would be happy to refresh my patch and pick up where I left off.
 
-Branch: master
+--- Comment (adilger, Tue, 13 Jan 2026 23:19:36 +0000) ---
+Hi georgezhaojobs, are you available to refresh your patch https://review.whamcloud.com/59547 ("LU-7880 ptlrpc: expand obd_statfs size by 64 bits") now that the 2.18 feature landing window is open again?
 
-Current Patch Set: 1
+--- Comment (gerrit, Tue, 3 Jun 2025 21:07:33 +0000) ---
+"George Zhao " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/59547
 
-Commit: abf5b091d75e730289dac2b5a3652364a5fe0d3a
-
---- Comment (gerrit, Sat, 28 Nov 2026 05:26:54 +0000) ---
-"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71628
-
-Subject: LU-7880 target: return request wait time in statfs
+Subject: LU-7880 ptlrpc: expand obd_statfs size by 64 bits
 
 Project: fs/lustre-release
 
@@ -232,17 +166,96 @@ Branch: master
 
 Current Patch Set: 1
 
-Commit: 0b16bec955884689c90bf461354120359ee3104a
+Commit: 8db7777311c95fa100daf7acbf9f6f3cd74834af
 
---- Comment (gerrit, Sat, 28 Nov 2026 22:29:04 +0000) ---
-"Andreas Dilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/71646
+--- Comment (adilger, Thu, 29 May 2025 15:54:18 +0000) ---
+The statfs data is cached at each level of the stack, so that reading from multiple "kbytesfree", "kbytestotal", "filesfree", etc. parameters doesn't generate separate RPCs for each one. 
 
-Subject: LU-7880 target: DO NOT REVIEW placeholder for 59547+71366
+I don't think it matters which one you use. Depending on where the stats are available, you could fill in the stats at one level and they will be accessible up the stack. 
 
-Project: fs/lustre-release
+Each of the main lprocfs stats structures has its own timestamp since it was last reset (eg. lprocfs_stats.ls_init), which is printed by lprocfs_stats_header(), so that should be used instead of the mount time. This ensures the time range of the stats matches the values that are accumulated there. 
 
-Branch: master
+As for the decay factor, I don't have a fixed number in mind. We typically try to avoid hard-coding constants into the code, but I'm not sure whether this needs to be configurable or not. We need to have both the decay factor as well as the decay interval. If we calculate calculate the stats every 5s to determine "instantaneous" peak IOPS/BW, and the decay by 0.4 after 1 minute, then we need a decay factor of 0.6=a^(60/5), so a=245/256 would work out to be 41% decay after a minute, 93% decay after 5 minutes, which seems reasonable.
 
-Current Patch Set: 1
+--- Comment (JIRAUSER19544, Wed, 28 May 2025 22:08:29 +0000) ---
+.I'm trying to populate and cache the new fields in obd_statfs:
 
-Commit: 493474ee39e11f92dc5c9fe1bdbe03b9bea1cbbd
+__u32           os_read_bytes_peak;
+__u32           os_write_bytes_peak;
+__u32           os_read_io_peak;
+__u32           os_write_io_peak;
+__u32           os_read_bytes_avg;
+__u32           os_write_bytes_avg;
+__u32           os_read_io_avg;
+__u32           os_write_io_avg;
+
+If I understood correctly, the logic shuold be in ofd_statfs()->tgt_statfs_internal().
+
+What confused me is that I found tgd_osfs cached in tg_grants_data, and obd_osfs cached in obd_device. Which one should I use?
+
+Another question is that, I'm going to add an argument, obd_device,  to tgt_statfs_internal(), so I can get obd_stats. Please correct me if I was wrong.
+
+Two other questions need design decision:
+
+	To get the first average value, how about  lprocfs_counter.lc_sum/(current_time - mount_time)? Where can I get the mount_time for ofd/mdt?
+
+	For decaying average, what's the decay factor a? Is it configurable?
+
+time_delta = current_time - obd->obd_osfs_age
+
+new_avg = new_sample/time_delta
+
+new_d_avg = old_d_avg * a + new_avg * (1-a)
+
+--- Comment (adilger, Thu, 15 May 2025 09:38:46 +0000) ---
+Actually, it should be possible to increase the size of the obd_statfs structure in the STATFS RPC relatively easily, so long as the nodes handling it do not try to access beyond the actual size requested/replied.  I don't think a 16-bit value would be granular enough, no matter what units are chosen.
+
+--- Comment (JIRAUSER19544, Wed, 14 May 2025 20:58:53 +0000) ---
+In order to reuse the current polling mechanism, I suppose we need to figure how to fit 8 metrics into 7(or less) fields.
+
+Maybe compress “average read/write io count” into one u32 field? The max would be 65536, in 5 sec. Does that sounds acceptable?
+
+--- Comment (adilger, Tue, 13 May 2025 06:32:42 +0000) ---
+"The MDS is already polling the OSTs at 5s intervals" - this is done via the "LOD->OSP" code on the MDS:
+	
+		lod_qos_statfs_update()->lod_statfs_and_check()
+
+		 
+
+	
+	
+
+	yes
+
+	hmm, yes, except when I wrote this ticket many years ago there were more than 8 reserved fields, and now there are only 7 left.  All fields need to fit into u32 values comfortably, so units should be chosen carefully.  If KB/s this would only give 4 TB/s peak, and that may not be large enough in the future.
+
+	time interval is already configurable by lod.*.qos_maxage.  However, note that every MDT (10-100 today) needs to fetch this information from every OST (8-1000+), so it shouldn't be done too frequently.  However, that part is mostly irrelevant, since the statfs() data will be fetched on demand at the client
+
+--- Comment (JIRAUSER19544, Tue, 13 May 2025 01:35:22 +0000) ---
+Before starting the implementation, I want to clarify a few design considerations. Please correct me if question doesn't make sense.
+
+	Where can I find this logic? "The MDS is already polling the OSTs at 5s intervals".
+
+	Where to calculate: Each target maintains their own metrics and fill obd_statfs in ofd_statfs() and mdt_statfs()? Also, each target records one last stats.
+
+	struct obd_statfs Changes: Are we adding 8 fields (peak, avg) X (read, write) X (io, bandwidth)? 
+
+	Time Window: 5 seconds, or make it configurable?
+
+Any guidance or suggestions on these points would be greatly appreciated.
+
+--- Comment (adilger, Wed, 5 Mar 2025 02:03:22 +0000) ---
+The MDS is already polling the OSTs at 5s intervals in order to fetch the free blocks and inode counters to make QOS object allocation decisions. Including the RPC performance counters in obd_statfs will not add significant overhead to this operation.
+
+Returning a 5-second running average for the "current" performance, and "peak" performance ever seen since mount seems reasonable, though I'm open to suggestions.
+
+--- Comment (nrutman, Wed, 4 Oct 2023 15:21:21 +0000) ---
+I suppose you can get instantaneous rates for the last 5 seconds if you only record the stats when called by the MDT. I think 60-second averages are more useful so we don't have to poll statfs so often; I suppose we could only record the stats if the timestamp of the last record is greater than 60 seconds, so we would effectively have 60-second epochs.
+
+--- Comment (adilger, Wed, 3 Apr 2019 17:04:47 +0000) ---
+We already track stats on the OST and MDT for RPCs, read/write calls with min/max duration, read_bytes/write_bytes with sums. It should be fairly straight forward to use the existing stats counters to generate peak performance and decaying average performance, either directly or by doing simple delta calculations when statfs is called (eg. save the last time and last stats and do a simple rate calculation over the past minute or whatever).  The MDS is already calling statfs in the background every 5s so that is often enough to keep this updated.
+
+--- Comment (bzzz, Wed, 12 Dec 2018 13:53:15 +0000) ---
+do I understand correctly, that OFD should track performance on its own? something like a separate thread (or timer-driven callback) collecting stats from OSD and maintaining a history of average/peak throughput, RPC rate?
+
+AFAIU, we don't track average for last few seconds, just average since start or reset.
