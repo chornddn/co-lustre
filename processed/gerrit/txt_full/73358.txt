@@ -1,0 +1,233 @@
+Change:     73358
+Subject:    LU-21593 clio: store a quota-refused write whole or stop clean
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/73358
+Change-Id:  I136b2bac4b2e6b8887180328cf69dc6372d92a1a
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      Hongchao Zhang
+Created:    2026-12-25 12:49:13.000000000
+Updated:    2026-12-25 13:14:57.000000000
+Patch Set:  1
+Insertions: +659
+Deletions:  -79
+Comments:   1 (1 unresolved)
+
+--- Labels ---
+  Code-Review: (no votes)
+  Patch-Lock: (no votes)
+  Verified: jenkins: +1
+
+--- Commit Message ---
+LU-21593 clio: store a quota-refused write whole or stop clean
+
+A striped write which crosses a quota limit inside itself used
+to fail with -EDQUOT while some of its RPCs stored their part
+anyway: the stored parts extend the file and leave holes behind
+them, and the caller is told that nothing was written. A retried
+append then writes after the leftover data.
+
+Split the handling by what the caller has been promised. A write
+which stops at the first refused RPC can report the contiguous
+prefix it stored: submit such a write one RPC at a time and stop
+at the refusal, with the size and the count in agreement. This
+is the ordered mode; it is used for append, for a write whose
+quota ID is already near its limit on one of the targets of the
+write, and whenever the layout cannot tell. The sync fallback of
+a buffered write which the cache accepted only in part submits
+one RPC per target chunk and stops at the first refusal too.
+A failed sync batch clips every page back to a full page before
+the caller discards it. The quota redo is an expected reply and
+logs at D_RPCTRACE, not D_ERROR.
+
+Otherwise send each refused RPC once more with OBD_BRW_NOQUOTA,
+so the write is stored whole and no hole is left. The refused
+RPC is the one which reached the limit only when the client had
+already cached the flag for the ID. The refusal updates the
+quota IDs cached on the client by osc_quota_setdq(), which
+obd_quota_chkdq() consults, so the later writes are ordered and
+the overrun does not grow past the writes which were already
+queued. The flag is cached per target as before and cleared
+by a later reply from the target.
+
+The OSC sees the refusal in the RPC reply and redoes the request
+with osc_brw_redo_request(), so the pages are still pinned there
+and direct IO, parallel DIO and AIO are covered by the same path.
+The quota redo is sent at once, not with the resend backoff, and
+does not count as a resend.
+
+An ordered write submits one RPC per sub-DIO: lov_rpc_max_bytes()
+limits each page array to the payload of one RPC, so the RPC size
+and count stay the same, while each RPC costs one sub-DIO setup
+and a target lookup. Normal writes are not affected; the ordered
+path could cache the target limits later. For AIO, an ordered
+non-append write waits for each sub-DIO in turn, so a near-limit
+quota flag or an uncheckable layout makes it serial; a normal
+non-append AIO write with a known layout and no near-limit flag
+stays parallel.
+
+A page accepted into the OSC cache by a buffered write is sent
+with OBD_BRW_NOQUOTA and OBD_BRW_ASYNC; the targets ignore the
+root project quota for a NOQUOTA page, so writeback cannot fail
+on quota. OBD_BRW_NOQUOTA is set in the page flags only; oap_cmd
+no longer carries it. Extents with different retry modes do not
+share an RPC. Project quota follows the other quotas:
+CAP_SYS_RESOURCE writes are still limited by root_prj_enable,
+while accepted pages and one completion retry bypass the root
+project quota. A non-zero project ID does not force ordered
+writes.
+
+Known limits: a write which reaches the limit inside itself can
+overrun the limit by its own size. An ID already over its limit
+before any target flags it, for example the first write after a
+mount or after the target cleared the flag, stores its whole
+write as well. Writes already queued on one or more clients can
+overrun it too, until the refusal flags the IDs on each target.
+Data-on-MDT, append and group-locked writes are ordered. mmap
+writes keep returning SIGBUS past the quota.
+
+Add sanity-quota test_104: a write which is completed past the
+limit, ordered writes with zero and non-zero prefixes, a
+buffered write using the sync fallback, and a project quota
+write using the normal completion path. The root project quota
+case is not covered by test_104.
+
+Test-Parameters: testlist=sanity,sanity-quota
+Fixes: cba07b68f938 ("LU-13798 llite: parallelize direct i/o issuance")
+Signed-off-by: Hongchao Zhang <hongchao@whamcloud.com>
+Assisted-by: DeepSeek:V4.1-Flash-1017 ltvm llm_code_and_review_tools
+Change-Id: I136b2bac4b2e6b8887180328cf69dc6372d92a1a
+
+--- Review History ---
+
+--- Message (Hongchao Zhang, 2026-12-25 12:49:13.000000000) ---
+Uploaded patch set 1.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-25 12:53:02.000000000) ---
+Patch Set 1:
+
+(1 comment)
+
+1 code warning(s).
+If you believe the warnings are incorrect, please leave a comment with your explanations as a reply to the warning.
+
+--- Message (wc-checkpatch, 2026-12-25 13:00:39.000000000) ---
+Patch Set 1:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-12-25 13:13:32.000000000) ---
+Patch Set 1: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140785/ : SUCCESS
+
+--- Message (Maloo, 2026-12-25 13:14:57.000000000) ---
+Patch Set 1:
+
+#### The following sessions will be run for Build 140785 (patch #1):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- custom on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140785&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140785#redirect

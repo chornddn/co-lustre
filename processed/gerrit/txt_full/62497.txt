@@ -1,5 +1,5 @@
 Change:     62497
-Subject:    LU-7266 ldlm: introduce pressure-based SLV
+Subject:    LU-7266 ldlm: drive scalar SLV from pool pressure
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/62497
 Change-Id:  If8a6f247127576965ae45c349a4ab04fb286615a
 Project:    fs/lustre-release
@@ -7,79 +7,59 @@ Branch:     master
 Status:     NEW
 Owner:      kg.xu
 Created:    2025-11-12 09:27:39.000000000
-Updated:    2026-10-07 04:21:18.000000000
-Patch Set:  28
-Insertions: +2191
-Deletions:  -68
-Comments:   794 (11 unresolved)
+Updated:    2026-12-25 09:18:24.000000000
+Patch Set:  29
+Insertions: +413
+Deletions:  -114
+Comments:   795 (11 unresolved)
 
 --- Labels ---
-  Code-Review: wc-checkpatch: -1
-  Verified: jenkins: +1; Maloo: -1
+  Code-Review: (no votes)
+  Patch-Lock: (no votes)
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Oleg Drokin, Lustre RISC-V Builder, Gerrit AI review for Lustre
   REVIEWER: Andreas Dilger, Vitaly Fertman, Qian Yingjin, Patrick Farrell, Timothy Day, kg.xu, Keguang Xu
 
 --- Commit Message ---
-LU-7266 ldlm: introduce pressure-based SLV
+LU-7266 ldlm: drive scalar SLV from pool pressure
 
-Legacy SLV/CLV reacts to server pressure indirectly and can delay
-lock reclaim. This change introduces a pressure-based SLV path:
-server sends packed pressure in SLV, and client converts it to evict
-quota.
+SLV was adjusted from the grant plan overshoot in each period, so a
+nearly full pool that stopped growing left SLV near its maximum and
+clients kept their unused locks.  The maximum, limit * 36000, was also
+far above what a client could reach, since locks unused for more than
+ns_max_age (600s) are cancelled anyway.  With N equal clients SLV had
+to fall by a further factor of N before any lock was cancelled.
 
-Packed SLV Format:
- * Bits 63..60: format version (current 0x1). Legacy SLV leaves
-   these bits clear.
- * Bits 59..16: reserved for future use.
- * Bits 15..0: pressure in hundredths of a percent, where 10000
-   means 100.00%. Here pressure is total-grant-lock/total-limit.
-   Unlike the previous grant-plan-based scalar SLV.
+Drive SLV from pool pressure (granted/limit) instead, once a second:
+- above 60% (smoothed), cap SLV at granted * 600 and lower it by 1/16
+  per period, growing to 1/4 at 70%.  Pause while the number of
+  granted locks is falling, so that clients do not cancel too many.
+- below 55% (current), raise SLV by 1/4 per period so that clients
+  stop cancelling.  It is not reset to the maximum at once, or the
+  next pressure period would have to search for a working SLV again.
+- in between, keep SLV unchanged.
 
-Rationale:
-- Percentage-based eviction scales with client lock footprint, so
-  larger lock holders evict more locks under pressure while smaller
-  clients are not over-penalized.
-- Gradual rollout is gated by packed-capable export coverage,
-  avoiding a mixed-upgrade case where only a small subset of new
-  clients absorbs repeated reclaim pressure.
-- Client eviction uses segmented pressure-to-evict mapping, so
-  reclaim is mild at low pressure and stronger at high pressure. At
-  relatively low pressure, clients react faster to keep pressure in
-  a healthy range; at higher pressure, clients use a longer evict
-  interval because each round evicts more locks, reducing oscillation
-  and avoiding over-evicting locks that should be retained; at or
-  above the last curve point the interval shortens so high-pressure
-  reclaim stays frequent.
+Lower the SLV maximum to limit * 600.  The wire format and the client
+cancel policy are unchanged, so existing clients benefit as well.
 
-Key updates:
-- add OBD_CONNECT2_POOL_SLV_PACKED negotiation and packed SLV helpers
-- add slv_mode (legacy_slv / pressure_rollout), rollout threshold,
-  and client evict-curve sysfs controls
-- pressure_rollout pools use ldlm.lock_pool_limit_mem_pct (default
-  30% of RAM / LDLM_LOCK_MEM_OVERHEAD) instead of LDLM_POOL_HOST_L
-- keep dual SLV state (legacy scalar + pressure scalar) for
-  compatibility, where in pressure path; add quota-based client
-  reclaim policy: ldlm_cancel_pressure_policy
-- fall back to legacy_slv on mixed-filesystem server nodes
-- keep legacy behavior for old clients and pre-threshold rollout
-  stages
-- add sanity-ldlm-pool.sh, sanity 124aa, and man pages for the new
-  pool parameters
+Size the server pools from the new ldlm.lock_pool_limit_mem_pct
+tunable (default 30% of RAM), using the same per-lock memory estimate
+as ldlm_reclaim, so that by default a full pool budget matches the
+reclaim hard limit.  This raises the default budget from 50 to about
+385 locks per MB of RAM.  Size the handle hash from the same default.
 
-Performance impact:
-CPU overhead should be negligible.
-- The server recomputes pressure once per second per pool. On the
-  client, pool recalc runs on the ~10s timer and when unused locks
-  are decrefed.
-- On the packed pressure path, reclaim no longer performs per-lock
-  arithmetic during LRU scanning, so lock-heavy workloads should see
-  unchanged or slightly lower CPU usage.
+Add sanity test_124aa to check that SLV drops under pressure,
+returns to its maximum below 55%, and that the client keeps the rest
+of its locks.
 
-Assisted-by: Cursor:auto/codex5.5
-Signed-off-by: Keguang Xu <squalfof@gmail.com>
+Also use 64-bit math for grant_plan, which overflowed for pools of
+over 429M locks, and fit test_124a to the new SLV maximum.
+
 Signed-off-by: Keguang Xu <kxu@ddn.com>
+Assisted-by: Cursor:auto
+Assisted-by: Augment:Opus-5.6
 Change-Id: If8a6f247127576965ae45c349a4ab04fb286615a
 
 --- Review History ---
@@ -10249,3 +10229,141 @@ Patch Set 28:
 Patch Set 28:
 
 (1 comment)
+
+--- Message (Keguang Xu, 2026-12-25 08:49:42.000000000) ---
+Uploaded patch set 29.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-25 08:53:22.000000000) ---
+Patch Set 29:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-25 08:56:22.000000000) ---
+Patch Set 29:
+
+(1 comment)
+
+2 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-25 09:17:59.000000000) ---
+Patch Set 29: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140781/ : SUCCESS
+
+--- Message (Maloo, 2026-12-25 09:18:24.000000000) ---
+Patch Set 29:
+
+#### The following sessions will be run for Build 140781 (patch #29):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140781&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140781#redirect
