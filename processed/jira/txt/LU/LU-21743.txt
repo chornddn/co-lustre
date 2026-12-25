@@ -1,0 +1,72 @@
+Key:        LU-21743
+Summary:    lod: "lfs mkdir -c -1" sets a default LMV that stripes every subdirectory on one MDT (regression from LU-18891)
+Link:       https://jira.whamcloud.com/browse/LU-21743
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Artem Blagodarenko
+Created:    Fri, 25 Dec 2026 15:32:29 +0000
+Updated:    Fri, 25 Dec 2026 15:33:23 +0000
+Links:      Related: is related to  LU-18891
+
+--- Description ---
+Since LU-18891 (commit f5f479270034, "llite: allow testing up to 2000-stripe dirs", first in 2.17.54) changed lod_object::ldo_dir_stripe_count from _u16 to _s16, a directory created with "lfs mkdir -c -1" (or "lfs setdirstripe -c -1") gets a default LMV pinned to its own MDT, with stripe count -1:
+
+# lfs setdirstripe -c -1 /mnt/lustre/d
+# lfs getdirstripe -D /mnt/lustre/d
+lmv_stripe_count: -1 lmv_stripe_offset: 1 lmv_hash_type: none lmv_max_inherit: 3 lmv_max_inherit_rr: 0
+
+The default comes from the LU-13560 code in lod_ah_init() that gives a directory made by "lfs mkdir c 1" a default LMV keeping its subdirectories on the same MDT. It checks lc>ldo_dir_stripe_count ; with the signed field, -1 ("every MDT") and the overstripe factors -2..-5 pass that check too, and the offset -1 is replaced with the current MDT index.
+
+As a result, every subdirectory created in such a directory, for three levels (max_inherit 3), is itself a directory striped over all MDTs, and all of them have their master stripe on the same MDT. Lustre 2.17.0 is not affected (the field was unsigned there, so -1 was 65535 and failed the check).
+
+Measured (master v2_17_90-65-ga48467463c, 4 MDTs on 2 MDS VMs, 1 client, ldiskfs, 3,000 mkdir calls from one process in a directory made by "lfs setdirstripe -c -1"; two runs each):
+
+ 
+unpatched master
+with the fix
+
+mkdir/s
+240-257
+1,396-1,517
+
+mkdir latency p50
+3.76-4.08 ms
+636-670 us
+
+mkdir latency p99
+18.3-19.5 ms
+0.91-1.11 ms
+
+new subdirectories striped
+100% (4 stripes each)
+0% (plain)
+
+placement of new subdirectories
+100% on the parent's MDT
+23-26% on each MDT
+
+jbd2 checkpoints on the busy MDS
+23-24
+0
+
+Serial "mkdir" from a shell loop (400 subdirectories) took 5.3-7.4 ms per directory unpatched and 2.2-2.5 ms with the fix. A directory created on 2.17.54+ before the fix keeps the pinned default; "lfs setdirstripe -d " removes it, and "lfs setdirstripe -D -c 1 -i -1 " is a workaround on unpatched servers.
+
+The fix applies the LU-13560 default only to stripe counts 0 and 1, and adds a check to sanity test_412: after "lfs mkdir -c -1" the directory must have no default LMV pinned to an MDT, and its new subdirectories must not be striped. With the fix, sanity test_412 including the new check passed in 2 of 2 runs (4 MDTs). On unpatched master the probes above saw exactly what the check rejects (default offset = the MDT index, subdirectories with 4 stripes).
+
+Found by dyntest (benchmark and DNE placement probes).
+
+--- Comment (gerrit, Fri, 25 Dec 2026 15:33:07 +0000) ---
+"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73360
+
+Subject: LU-21743 lod: no pinned default LMV for "lfs mkdir -c -1"
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 6371fc46fc8bd48c89e8748f0258a83553e9df89

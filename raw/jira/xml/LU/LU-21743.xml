@@ -1,0 +1,133 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21743] lod: "lfs mkdir -c -1" sets a default LMV that stripes every subdirectory on one MDT (regression from LU-18891)</title>
+                <link>https://jira.whamcloud.com/browse/LU-21743</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;Since &lt;a href="https://jira.whamcloud.com/browse/LU-18891" title="increase default DNE MDT &amp;quot;lfs setdirstripe --max-inherit-rr&amp;quot;" class="issue-link" data-issue-key="LU-18891"&gt;LU-18891&lt;/a&gt; (commit f5f479270034, "llite: allow testing up to 2000-stripe dirs", first in 2.17.54) changed &lt;tt&gt;lod_object::ldo_dir_stripe_count&lt;/tt&gt; from &lt;tt&gt;_&lt;em&gt;u16&lt;/tt&gt; to &lt;tt&gt;&lt;/em&gt;_s16&lt;/tt&gt;, a directory created with "&lt;tt&gt;lfs mkdir -c -1&lt;/tt&gt;" (or "&lt;tt&gt;lfs setdirstripe -c -1&lt;/tt&gt;") gets a default LMV pinned to its own MDT, with stripe count -1:&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;# lfs setdirstripe -c -1 /mnt/lustre/d
+# lfs getdirstripe -D /mnt/lustre/d
+lmv_stripe_count: -1 lmv_stripe_offset: 1 lmv_hash_type: none lmv_max_inherit: 3 lmv_max_inherit_rr: 0
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;The default comes from the &lt;a href="https://jira.whamcloud.com/browse/LU-13560" title="'lfs mkdir -i N' should be 'sticky' on a particular MDT" class="issue-link" data-issue-key="LU-13560"&gt;&lt;del&gt;LU-13560&lt;/del&gt;&lt;/a&gt; code in &lt;tt&gt;lod_ah_init()&lt;/tt&gt; that gives a directory made by "&lt;tt&gt;lfs mkdir &lt;del&gt;c 1&lt;/tt&gt;" a default LMV keeping its subdirectories on the same MDT. It checks &lt;tt&gt;lc&lt;/del&gt;&amp;gt;ldo_dir_stripe_count &amp;lt; 2&lt;/tt&gt;; with the signed field, -1 ("every MDT") and the overstripe factors -2..-5 pass that check too, and the offset -1 is replaced with the current MDT index.&lt;/p&gt;
+
+&lt;p&gt;As a result, every subdirectory created in such a directory, for three levels (max_inherit 3), is itself a directory striped over all MDTs, and all of them have their master stripe on the same MDT. Lustre 2.17.0 is not affected (the field was unsigned there, so -1 was 65535 and failed the check).&lt;/p&gt;
+
+&lt;p&gt;&lt;b&gt;Measured&lt;/b&gt; (master v2_17_90-65-ga48467463c, 4 MDTs on 2 MDS VMs, 1 client, ldiskfs, 3,000 mkdir calls from one process in a directory made by "lfs setdirstripe -c -1"; two runs each):&lt;/p&gt;
+
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;&amp;nbsp;&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;unpatched master&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;with the fix&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;mkdir/s&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;240-257&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;1,396-1,517&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;mkdir latency p50&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;3.76-4.08 ms&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;636-670 us&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;mkdir latency p99&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;18.3-19.5 ms&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;0.91-1.11 ms&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;new subdirectories striped&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;100% (4 stripes each)&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;0% (plain)&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;placement of new subdirectories&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;100% on the parent's MDT&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;23-26% on each MDT&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;jbd2 checkpoints on the busy MDS&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;23-24&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;0&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;p&gt;Serial "mkdir" from a shell loop (400 subdirectories) took 5.3-7.4 ms per directory unpatched and 2.2-2.5 ms with the fix. A directory created on 2.17.54+ before the fix keeps the pinned default; "lfs setdirstripe -d &amp;lt;dir&amp;gt;" removes it, and "lfs setdirstripe -D -c 1 -i -1 &amp;lt;dir&amp;gt;" is a workaround on unpatched servers.&lt;/p&gt;
+
+&lt;p&gt;The fix applies the &lt;a href="https://jira.whamcloud.com/browse/LU-13560" title="'lfs mkdir -i N' should be 'sticky' on a particular MDT" class="issue-link" data-issue-key="LU-13560"&gt;&lt;del&gt;LU-13560&lt;/del&gt;&lt;/a&gt; default only to stripe counts 0 and 1, and adds a check to sanity test_412: after "lfs mkdir -c -1" the directory must have no default LMV pinned to an MDT, and its new subdirectories must not be striped. With the fix, sanity test_412 including the new check passed in 2 of 2 runs (4 MDTs). On unpatched master the probes above saw exactly what the check rejects (default offset = the MDT index, subdirectories with 4 stripes).&lt;/p&gt;
+
+&lt;p&gt;Found by dyntest (benchmark and DNE placement probes).&lt;/p&gt;</description>
+                <environment />
+        <key id="101749">LU-21743</key>
+            <summary>lod: "lfs mkdir -c -1" sets a default LMV that stripes every subdirectory on one MDT (regression from LU-18891)</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="ablagodarenko">Artem Blagodarenko</reporter>
+                        <labels>
+                    </labels>
+                <created>Fri, 25 Dec 2026 15:32:29 +0000</created>
+                <updated>Fri, 25 Dec 2026 15:33:23 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="510282" author="gerrit" created="Fri, 25 Dec 2026 15:33:07 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73360" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73360&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21743" title="lod: &amp;quot;lfs mkdir -c -1&amp;quot; sets a default LMV that stripes every subdirectory on one MDT (regression from LU-18891)" class="issue-link" data-issue-key="LU-21743"&gt;LU-21743&lt;/a&gt; lod: no pinned default LMV for "lfs mkdir -c -1"&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 6371fc46fc8bd48c89e8748f0258a83553e9df89&lt;/p&gt;</comment>
+                    </comments>
+                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="88878">LU-18891</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i076s7:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>
