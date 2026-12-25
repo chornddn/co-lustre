@@ -1,0 +1,97 @@
+Key:        LU-21741
+Summary:    expired_lock_main() evicts clients when ldlm_canceld has unread scp_req_incoming backlog
+Link:       https://jira.whamcloud.com/browse/LU-21741
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Christopher Davis
+Created:    Thu, 24 Dec 2026 22:24:39 +0000
+Updated:    Thu, 24 Dec 2026 22:48:31 +0000
+
+--- Description ---
+When an MDS experiences heavy metadata lock-cancellation load and the
+
+ldlm_canceld service falls behind on draining its incoming request queue
+
+(scp_req_incoming), clients holding a blocked LDLM lock can be evicted by
+
+expired_lock_main() even though they sent their LDLM_CANCEL reply on time.
+
+Observed server symptoms:
+
+	'ldlm_canceld' is processing requests too slowly ... (reqs waiting=61751 active=0 ...)
+
+	ptlrpc_at_send_early_reply(): Already past deadline, not sending early reply
+
+	ptlrpc_server_handle_request(): Request took longer than estimated
+
+	expired_lock_main(): lock callback timer expired after 153s: evicting client
+
+Root cause:
+
+1. While an LDLM_CANCEL sits unread in scp_req_incoming (not yet processed
+
+   by ptlrpc_server_handle_req_in()), it has not been unwrapped, added to
+
+   the AT timed list (no early replies -> client times out, reconnects,
+
+   and resends, amplifying the queue), classified as high-priority by
+
+   ldlm_cancel_hpreq_check(), or linked onto exp->exp_hp_rpcs.
+
+2. When expired_lock_main() checks whether the client is still making
+
+   progress, ldlm_lock_busy() only inspects exp->exp_hp_rpcs. Because the
+
+   client's in-time LDLM_CANCEL is still unread in scp_req_incoming,
+
+   ldlm_lock_busy() returns false and expired_lock_main() evicts the
+
+   client.
+
+3. In addition, ptlrpc_threads_need_create() only checks scp_nreqs_active
+
+   (not scp_nreqs_incoming), so a pure incoming-queue backlog (waiting >> 0,
+
+   active == 0) does not trigger service thread autoscaling.
+
+Proposed fix:
+
+Add ldlm_cancel_backlog_busy(time64_t deadline) in ldlm_lockd.c to check
+
+the head of scp_req_incoming across ldlm_cancel_service partitions. Because
+
+scp_req_incoming is FIFO in arrival order, if its oldest unread request has
+
+rq_arrival_mono l_callback_timestamp, a client's in-time cancel
+
+may still be waiting unread. In that case, expired_lock_main() extends the
+
+waiting lock timer by ldlm_bl_timeout(lock) >> 1 (matching ldlm_lock_busy())
+
+instead of evicting the client. Controlled by ldlm.cancel_backlog_prolong
+
+(default 1).
+
+Note: LU-21058 only promotes MDS_CONNECT/OST_CONNECT RPCs past LNet peer
+
+tx credits and does not address ldlm_canceld incoming-queue evictions.
+
+LU-18072 (already on master) only skips the duplicate-cancel scan on
+
+exp_hp_rpcs.
+
+--- Comment (gerrit, Thu, 24 Dec 2026 22:48:31 +0000) ---
+"Chris Davis " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73341
+
+Subject: LU-21741 ldlm: prolong blocked locks during ldlm_canceld backlog
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: da95337f63136318e0ed6a359a0ec0c60a700bdb
