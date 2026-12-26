@@ -1,0 +1,28 @@
+Key:        LU-21749
+Summary:    llite: fsync of a volatile file sends MDS_SYNC (a forced MDT commit) for every lfs migrate / mirror / HSM restore
+Link:       https://jira.whamcloud.com/browse/LU-21749
+Type:       Improvement
+Priority:   Minor
+Status:     Open
+Resolution: Unresolved
+Assignee:   Ravindra Singh
+Reporter:   Ravindra Singh
+Created:    Sat, 26 Dec 2026 05:02:32 +0000
+Updated:    Sat, 26 Dec 2026 05:03:21 +0000
+Labels:     hsm, llite, migrate, performance
+Links:      Blocker: is blocked by LU-21748
+
+--- Description ---
+lfs migrate, lfs mirror and the HSM copytool fsync their volatile file before the layout swap. Because the inode was just created, that fsync sends MDS_SYNC (LU-11404; on master lli_need_sync_to_mds, LU-16049) and forces an MDT journal commit for every file, and parallel migrations serialise on it. A volatile file is a nameless orphan until the swap, which is a later transaction on the same MDT, so commit ordering already puts the create on disk no later than the swap.
+
+Evidence (one VM, 1 MDT / 2 OSTs, ldiskfs on loop):
+
+	100 files, lfs migrate --non-block -c 1: mdc..stats mds_sync 100 -> 0, mdt..md_stats sync 100 -> 0.
+
+	20000 x 4 KiB, xargs -P 8 -n 64: without the patch 56.7 s mean (49-66 s, noisy), 20000 MDS_SYNC; with it 46.4 s mean, 0 MDS_SYNC (about 18% less wall time, approximate).
+
+Proposal: ll_lookup_it() sets LLIF_VOLATILE when an open-create with MDS_CREATE_VOLATILE succeeds, and fsync skips MDS_SYNC for such inodes (the OST sync is kept). The name alone is not used, because mknod or rename can give a volatile-looking name to a real file.
+
+Dependency and risk: the swap then relies on replay of the uncommitted volatile open-create, so the swap-layouts replay fix must land first. This changes fsync semantics for every volatile user (HSM copytool, mirror tools), so sanity-hsm and sanity-flr must pass and reviewers need to agree on the semantics. sanity test_185c checks that lfs migrate sends no MDS_SYNC, while a new file and a mknod'ed volatile-named file still send one.
+
+Patch on b_es7_0 (WIP until this is agreed): https://review.whamcloud.com/c/ex/lustre-release/+/73379

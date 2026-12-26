@@ -7,17 +7,17 @@ Branch:     master
 Status:     NEW
 Owner:      Hongchao Zhang
 Created:    2026-09-17 09:33:08.000000000
-Updated:    2026-12-14 04:44:33.000000000
-Patch Set:  20
-Insertions: +887
-Deletions:  -81
+Updated:    2026-12-26 07:28:02.000000000
+Patch Set:  21
+Insertions: +822
+Deletions:  -80
 Comments:   180 (0 unresolved)
 Hashtags:   pw_shepherd
 
 --- Labels ---
   Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: Maloo: +1; jenkins: +1
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Gerrit AI review for Lustre
@@ -26,80 +26,93 @@ Hashtags:   pw_shepherd
 --- Commit Message ---
 LU-19804 quota: enforce projquota on PROJINHERIT rename
 
-When renaming a file into a directory with the project inherit flag,
-it will inherit the new project ID, then the project quota should be
-enforced on this project ID.
+When renaming a file into a directory with the project inherit
+flag, it will inherit the new project ID, then the project quota
+should be enforced on this project ID.
 
-This patch reserves the quota space before the rename and releases
-it after the rename completes. If the rename overwrites the last
-link of a file charged to the same project, the space freed by
-unlinking that file in the same transaction is credited to the
-reservation.
+This patch reserves the quota space before the rename and
+releases it after the rename completes. If the rename overwrites
+the last link of a file charged to the same project, the blocks
+of that file that the MDT knows about (its local or DoM blocks)
+are credited to the reservation. The data on the OSTs is not
+visible on the MDT, so it is not credited and the reservation
+stays conservative: such a rename can fail with -EDQUOT even
+though the space is freed.
 
-The reservation is released when the MDT transaction commits, while
-the OST objects change project ID later, when the osp sync thread
-replays the setattr, so the check is per rename: back-to-back
-renames can exceed the limit, while concurrent ones are checked
-together. A chgrp reservation has the same window.
+The reservation is released when the MDT transaction commits,
+while the OST objects change project ID later, when the osp sync
+thread replays the setattr, so the check is per rename:
+back-to-back renames can exceed the limit, while concurrent ones
+are checked together. A chgrp reservation has the same window.
 
 The size and blocks of the object are not known on the MDT, since
-the data lives on the OSTs, so the client sends them in the rename
-request, but only for the renames that are charged. The MDT charges
-the largest of the client values and of the MDT inode attributes. A
-strict SOM is exact and is used instead of both. A client that sends
-nothing, which is an old client or one that could not refresh its
-attributes, is charged the largest of the MDT inode attributes and
-of the lazy SOM (LSOM) read from trusted.som. The lazy SOM is not a
-lower bound: a punch frees blocks that neither a close nor a
-truncate reports, so its block count can be above the real one, and
-it is only a fallback. A client that sends nothing for a file that
-was never closed leaves only the MDT inode blocks, which are about
-0 for a file whose data is on the OSTs, so such a rename is not
-held back.
+the data lives on the OSTs, so the client fills them in the
+rename request and sets the valid bit only for the renames that
+are charged. The MDT charges the larger block count of the client
+values and of the MDT inode attributes, or their larger size when
+neither has blocks. A strict SOM is exact and is used instead of
+both. A client that sends nothing, which is an old client or one
+that could not refresh its attributes, is charged the same way
+from the MDT inode attributes and the lazy SOM (LSOM) read from
+trusted.som. The lazy SOM is not a lower bound: a punch frees
+blocks that neither a close nor a truncate reports, so its block
+count can be above the real one, and it is only a fallback. A
+client that sends nothing for a file that was never closed leaves
+only the MDT inode blocks, which are about 0 for a file whose
+data is on the OSTs, so such a rename is not held back.
 
 trusted.hsm and trusted.som are read with a synchronous RPC when
-the source object is on another MDT, so they are skipped when there
-is nothing to charge and the client sent its values.
+the source object is on another MDT, so they are skipped when
+there is nothing to charge and the client sent its values.
 
-A file released by HSM has no data in the filesystem anymore, only
-the size and blocks of what was archived are kept in the inode and
-in the SOM, so moving it does not consume any project space. The
-state is read from trusted.hsm and the space is charged again when
-the file is recalled.
+A file released by HSM has no data in the filesystem anymore,
+only the size and blocks of what was archived are kept in the
+inode and in the SOM, so moving it does not consume any project
+space. The state is read from trusted.hsm and the space is
+charged again when the file is recalled.
 
 Before the rename, the client writes back its dirty pages and
 glimpses the OSTs, so that the block count it sends is the one
-already allocated. Without the writeback, the pages not written out
-yet are counted as the LU-417 placeholder of one block, and a large
-file is charged about one block. A file being restored is skipped:
-the glimpse would wait for the restore while the rename holds the
-parent directory locks, and the MDT charges nothing for a file that
-is still HSM released.
+already allocated. Without the writeback, the pages not written
+out yet are counted as the LU-417 placeholder of one block, and a
+large file is charged about one block. A file being restored is
+skipped: the glimpse would wait for the restore while the rename
+holds the parent directory locks, and the MDT charges nothing for
+a file that is still HSM released. The client can not tell
+whether the MDS uses the values or whether quota is enforced, so
+it does this for every such rename, including to an old MDS or a
+target project without a quota limit; a connect flag that would
+let it skip that is left for a later patch.
 
-Data that has not reached the OST is not accounted. The MDT can not
-see pages that are dirty in another client's cache, that become
-dirty again after this writeback, or that are left over from a
-failed writeback. Such data is written out after the rename with the
-project ID the client still has cached, and the project ID change on
-the OST does not enforce quota, so it is never charged to the new
-project. Rename can not stop other writers, so only the space
-already allocated on the OSTs is checked.
+Data that has not reached the OST is not accounted. The MDT can
+not see pages that are dirty in another client's cache, that
+become dirty again after this writeback, or that are left over
+from a failed writeback. Such data is written out after the
+rename with the project ID the client still has cached, and the
+project ID change on the OST does not enforce quota, so it is
+never charged to the new project. Rename can not stop other
+writers, so only the space already allocated on the OSTs is
+checked.
 
-The size and blocks the client sends also raise the lazy SOM of the
-source object, in the same transaction as the rename: a rename can
-not be replayed if only part of it was committed, so the update can
-not run in a transaction of its own. A strict or stale SOM is left
-alone, and a file without a SOM gets one from its next close, as
-mdt_lsom_update() does. The SOM is read again under the object write
-lock: a value a close raised in between is kept, and the update is
-skipped when a truncate lowered it since it was read, so a stale
-value is never written back. A close that read the SOM before this
-update can still write its smaller value afterwards, since
-mdt_lsom_update() reads it before taking mot_som_mutex, so the lazy
-SOM can stay lower than the value seen here until the next close or
-truncate. The values are the cached ones of the client, without a
-lock, so they can leave the lazy SOM larger than the real size
-until the next truncate.
+The size and blocks the client sends also raise the lazy SOM of
+the source object, in the same transaction as the rename: a
+rename can not be replayed if only part of it was committed, so
+the update can not run in a transaction of its own. A strict or
+stale SOM is left alone, and a file without a SOM gets one from
+its next close, as mdt_lsom_update() does. A remote source object
+is not raised: the read of its SOM would be a synchronous RPC
+inside the transaction, and the MDT that owns it raises the SOM
+on the next close. For a local source object the SOM is read
+again under the object write lock: a value a close raised in
+between is kept, and the update is skipped when a truncate
+lowered it since it was read, so a stale value is never written
+back. A close that read the SOM before this update can still
+write its smaller value afterwards, since mdt_lsom_update() reads
+it before taking mot_som_mutex, so the lazy SOM can stay lower
+than the value seen here until the next close or truncate. The
+values are the cached ones of the client, without a lock, so they
+can leave the lazy SOM larger than the real size until the next
+truncate.
 
 MDS_RENAME_SIZE_VALID reuses the bit of the obsolete MDS_SOM flag
 instead of taking a new one, since a rename request never carries
@@ -107,20 +120,21 @@ the close-time meaning of that bit, so no additional bit of the
 32-bit mds_op_bias is consumed.
 
 The mdd_attr_set() group quota code is refactored onto the new
-mdd_quota_reserve()/mdd_quota_commit_or_release() helpers, which are
-shared with the rename path, qsd_reserve_or_free_quota() also gets a
-bypass so that root renames charged to a project ID are not enforced
-against PRJQUOTA when the active nodemap grants ignore_root_prjquota
-role and the QSD's root_prj_enable is off. The space reserved for a
-group change is now the largest of the value sent by the client and
-of the MDT inode attributes, so a chgrp can reserve a little more
-under the new group than before, and be refused with -EDQUOT where
-it used to succeed.
+mdd_quota_reserve()/mdd_quota_commit_or_release() helpers, which
+are shared with the rename path, qsd_reserve_or_free_quota() also
+gets a bypass so that root renames charged to a project ID are
+not enforced against PRJQUOTA when the active nodemap grants
+ignore_root_prjquota role and the QSD's root_prj_enable is off.
+The space reserved for a group change is now the larger block
+count of the value sent by the client and of the MDT inode
+attributes, or their larger size when neither has blocks, so a
+chgrp can reserve a little more under the new group than before,
+and be refused with -EDQUOT where it used to succeed.
 
-The test_101 is added in sanity-quota, it also checks that a rename
-raises the LSOM of the source object, that the data kept on the MDT
-is charged, and that a punched file whose LSOM still holds the freed
-blocks can be moved.
+The test_101 is added in sanity-quota, it also checks that a
+rename raises the LSOM of the source object, that the data kept
+on the MDT is charged, and that a punched file whose LSOM still
+holds the freed blocks can be moved.
 
 Fixes: 88c26912a323 ("LU-13176 mdd: rename file with different project ID")
 Test-Parameters: testlist=sanity serverversion=2.16
@@ -4076,3 +4090,142 @@ Looks reasonable overall; no correctness defects found. Two optional points inli
 Patch Set 20:
 
 (3 comments)
+
+--- Message (Hongchao Zhang, 2026-12-26 05:41:02.000000000) ---
+Uploaded patch set 21.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-26 05:44:36.000000000) ---
+Patch Set 21:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-26 05:46:31.000000000) ---
+Patch Set 21:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-12-26 06:16:59.000000000) ---
+Patch Set 21: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140819/ : SUCCESS
+
+--- Message (Maloo, 2026-12-26 06:18:27.000000000) ---
+Patch Set 21:
+
+#### The following sessions will be run for Build 140819 (patch #21):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- custom on el9.4-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- custom on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140819&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140819#redirect
+
+--- Message (Gerrit AI review for Lustre, 2026-12-26 07:28:02.000000000) ---
+Patch Set 21:
+
+Looks good to me.

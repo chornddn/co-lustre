@@ -1,0 +1,36 @@
+Key:        LU-21748
+Summary:    MDS_SWAP_LAYOUTS is not recovery-safe: a resend swaps the layouts back and a replay is refused
+Link:       https://jira.whamcloud.com/browse/LU-21748
+Type:       Bug
+Priority:   Major
+Status:     Open
+Resolution: Unresolved
+Assignee:   Ravindra Singh
+Reporter:   Ravindra Singh
+Created:    Sat, 26 Dec 2026 05:02:31 +0000
+Updated:    Sat, 26 Dec 2026 05:03:21 +0000
+Labels:     migrate, recovery, replay, swap_layouts
+Links:      Blocker: is blocking LU-21749
+
+--- Description ---
+MDS_SWAP_LAYOUTS is IS_MUTABLE and gets a transno, but it is neither reconstructed on resend nor allowed to replay (master and b_es7_0).
+
+Resend. mdt_swap_layouts() has no mdt_check_resent() / reconstruct path, unlike MDS_REINT. If the reply is lost, the client resends with MSG_RESENT and the MDT swaps again, giving each file its old layout back. lfs swap_layouts / llapi_fswap_layouts() returns success with the layouts unchanged, and lfs migrate --block leaves the file on its old layout while closing the volatile file destroys the new objects.
+
+Replay. tgt_filter_recovery_request() does not list MDS_SWAP_LAYOUTS, so during recovery the MDT rejects the replay as "not permitted during recovery" (-EAGAIN) and the client drops it. If the MDT fails before the swap commits, the file is back on its old layout after recovery, the replayed close of the volatile file destroys the new objects, and data written after lfs migrate --block / lfs swap_layouts returned is lost.
+
+Reproducers (new replay-single tests):
+
+	test_227: drop the first MDS_SWAP_LAYOUTS reply (new OBD_FAIL_MDS_SWAP_LAYOUTS_NET_REP 0x17b); without the fix it fails with "resend: stripe count 1, not 2".
+
+	test_228: lfs migrate -block and non-block on a 64 MiB file across an mds1 failover; without the fix it fails with "-block: stripe count 1, not 2".
+
+Fix:
+
+	Resend: call mdt_check_resent() in mdt_swap_layouts() as MDS_REINT does. The swap transaction already saves reply data via tgt_last_rcvd_update(), so a resent request gets its saved status and transno back and is not swapped again. Old clients that do not use a modify-RPC slot still double-swap.
+
+	Replay: add case MDS_SWAP_LAYOUTS: to the queue-for-replay list in tgt_filter_recovery_request().
+
+Known gap: the --non-block swap is a close carrying the lease handle and is still not replayed, because mdc_free_open() drops it with the lease open; test_228 accepts either layout there.
+
+Patches on b_es7_0: https://review.whamcloud.com/c/ex/lustre-release/+/73377 (resend), https://review.whamcloud.com/c/ex/lustre-release/+/73378 (replay). Master ports to follow.

@@ -7,17 +7,17 @@ Branch:     master
 Status:     NEW
 Owner:      Markus Hilger
 Created:    2026-11-10 10:24:13.000000000
-Updated:    2026-12-24 06:54:20.000000000
-Patch Set:  11
-Insertions: +400
+Updated:    2026-12-26 07:22:01.000000000
+Patch Set:  12
+Insertions: +225
 Deletions:  -10
-Comments:   52 (0 unresolved)
-Hashtags:   pw_shepherd, pw_halt
+Comments:   53 (0 unresolved)
+Hashtags:   pw_shepherd
 
 --- Labels ---
-  Code-Review: Patrick Farrell: +1; wc-checkpatch: -1
+  Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: Maloo: -1; jenkins: +1
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Gerrit AI review for Lustre
@@ -28,58 +28,34 @@ LU-21159 llite: fall back to buffered IO on hybrid DIO ENOMEM
 
 An unaligned buffered read() or write() that hybrid IO switches to
 DIO takes all bounce pages of a sub_dio from the OBD page pool at
-once.  The pool returns -EINVAL for more than it can hold and -ENOMEM
-without waiting when other IO holds its pages, and the LU-19536 retry
-only helps when earlier sub_dios of the call are in flight.  On a 4 GB
-client one 300 MiB write at offset 1, or four concurrent 100 MiB
-unaligned writes, failed.
+once.  The pool returned -EINVAL for more than it can hold and
+-ENOMEM without waiting when other IO held its pages, and the
+LU-19536 retry only helps when earlier sub_dios of the call are in
+flight.  On a 4 GB client one 300 MiB write at offset 1, or four
+concurrent 100 MiB unaligned writes, failed.
 
-Redo a hybrid-switched IO that fails with -ENOMEM as buffered IO from
-ll_file_io_generic(), with the iterator and ki_pos restored, since a
-failed DIO reports no bytes for chunks already done.  Leave out
-O_APPEND, which would append those chunks twice, so an unaligned
-O_APPEND write can still fail with -ENOMEM.  Clear IOCB_DIRECT
-afterwards so the next iovec of do_loop_readv_writev() is not taken
-for O_DIRECT.  Let OBD_FAIL_LLITE_FORCE_BIO_AS_DIO switch only IO that
-is not O_DIRECT already, as the switch check does, so neither applies
-to an application's own O_DIRECT IO.
+Redo a hybrid-switched IO that fails with -ENOMEM as buffered IO, as
+LU-21602 does for refused P2P DMA memory.  A failed DIO reports no
+bytes even for stripe chunks already done, so redo all of it from the
+saved iterator and ki_pos.  Do not redo an O_APPEND write, which would
+append those chunks twice, nor a write to an encrypted file.  Its
+writeback takes ciphertext pages from the same pool, and without them
+drops the data after write() returned success.  Both still fail with
+-ENOMEM when the pool is short, as before.
 
-Cap an unaligned sub_dio in ll_direct_IO() at a quarter of the pool
-(LL_UDIO_POOL_FRACTION), sized with the new exported
-obd_pool_get_max_objects(). This also fixes the -EINVAL.  End a
-capped sub_dio on a page boundary, so that no page is split between
-two sub_dios: a page of an encrypted file is sent from its start up
-to the last encryption unit written, so the sub_dio that sends a
-shared page last overwrites the other's bytes in it.  Make that
-boundary a multiple of the largest power of two up to the cap and
-DT_MAX_BRW_SIZE, as MAX_DIO_SIZE is, since the OSC cuts the RPCs of a
-sub_dio from its start and would misalign all of them otherwise.
+Do not switch an unaligned IO to DIO if it needs more than half of the
+pool, sized with the new exported obd_pool_get_max_objects().  This
+fixes the -EINVAL, also for the two kinds of writes above.
 
-GSS bulk privacy (krb5p, skpi) takes the pages of each RPC from the
-same pool, and an RPC that finds too few free pages waits until pages
-are freed.  If the bounce pages of the sub_dios waiting for that RPC
-hold them, nothing frees them, and the IO hangs unkillable with
-ptlrpcd spinning.  Capped sub_dios in flight can take nearly all of
-the pool, so the 300 MiB write above would hang there instead of
-failing.  Wait for the sub_dios the call submitted since its last
-wait before their bounce pages exceed half of the pool, or a quarter
-for a write to an encrypted file, whose RPCs take their ciphertext
-pages from the pool too.  This does not cover a file with several
-stripes, where each call does one stripe chunk, or concurrent IO,
-which can hang the same way without this change.
+Clear IOCB_DIRECT after a switched IO, so that the next iovec of
+do_loop_readv_writev() is not taken for O_DIRECT and gets the same
+fallback.
 
-The cap gives an unaligned DIO more sub_dios, so fix the error path
-of cl_sub_dio_alloc(): a failed copy of the iovec left the count of
-the parent raised, and the DIO waited for it forever.
-
-Add sanity test_119A using OBD_FAIL_LLITE_DIO_BUFFER_ALLOC, with a
-hybrid IO larger than half of the pool at the end, and sanity-sec
-test_48e for an unaligned DIO larger than the cap to an encrypted
-file.
+Add sanity test_119A using OBD_FAIL_LLITE_DIO_BUFFER_ALLOC.
 
 Fixes: 985f49cf2e63 ("LU-17422 clio: use page pools for UDIO/hybrid")
-Fixes: d011e65a8936 ("LU-13805 llite: Add copy of iovec to sub-dio")
 Signed-off-by: Markus Hilger <markus.hilger@megware.com>
+Assisted-by: ClaudeCode:claude-opus-5-6
 Change-Id: Ifcce08ce12f294fb6eba6495ad6705236fc2092a
 
 --- Review History ---
@@ -2086,3 +2062,165 @@ Patch Set 11: Code-Review-1
 
 This change cannot be cherry-picked to master.
 Please rebase the change locally and upload the rebased commit for review.
+
+--- Message (Markus Hilger, 2026-12-26 02:16:38.000000000) ---
+Uploaded patch set 12.
+
+Outdated Votes:
+* Code-Review+1, Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Markus Hilger, 2026-12-26 02:16:49.000000000) ---
+Patch Set 12:
+
+release
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-26 02:19:55.000000000) ---
+Patch Set 12:
+
+Code-wise looks good to me.
+
+--- Message (patrick bot, 2026-12-26 02:22:25.000000000) ---
+Patch Set 12:
+
+(1 comment)
+
+--- Message (patrick bot, 2026-12-26 02:27:25.000000000) ---
+Hashtag removed: pw_halt
+
+--- Message (wc-checkpatch, 2026-12-26 02:28:56.000000000) ---
+Patch Set 12:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-12-26 02:45:36.000000000) ---
+Patch Set 12: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140800/ : SUCCESS
+
+--- Message (Maloo, 2026-12-26 02:46:17.000000000) ---
+Patch Set 12:
+
+#### The following sessions will be run for Build 140800 (patch #12):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140800&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140800#redirect
+
+--- Message (Markus Hilger, 2026-12-26 02:56:49.000000000) ---
+Patch Set 12:
+
+PS12: Rebased onto master and cut down to what LU-21159 describes.
+
+- Dropped the sub_dio cap, the half-pool wait and the cl_sub_dio_alloc() fix. ll_direct_IO() is unchanged now, so O_DIRECT behaves as on master.
+- An unaligned buffered IO that needs more than half of the page pool is not switched to DIO any more.
+- The redo after ENOMEM uses the via_hybrid_fallback path from LU-21602.
+- O_APPEND writes and writes to encrypted files are not redone and can still fail with ENOMEM, as on master.
+- test_119A is now a .ltsh file.
+
+While testing I found some older DIO bugs outside this patch: a page pool hang, a deadlock in the ENOMEM retry and a leaked sub_dio count.
+
+--- Message (Gerrit AI review for Lustre, 2026-12-26 07:22:01.000000000) ---
+Patch Set 12:
+
+Looks good to me.

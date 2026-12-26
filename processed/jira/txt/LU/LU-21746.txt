@@ -1,0 +1,40 @@
+Key:        LU-21746
+Summary:    lfs migrate: per-file fixed overhead (64 MiB mlock, double layout read, sparse probe) dominates small-file migration
+Link:       https://jira.whamcloud.com/browse/LU-21746
+Type:       Improvement
+Priority:   Minor
+Status:     Open
+Resolution: Unresolved
+Assignee:   Ravindra Singh
+Reporter:   Ravindra Singh
+Created:    Sat, 26 Dec 2026 05:02:30 +0000
+Updated:    Sat, 26 Dec 2026 05:03:22 +0000
+Labels:     lfs, migrate, performance
+Links:      Related: is related to  LU-18455; Related: is related to  LU-21747; Related: is related to LU-21745
+
+--- Description ---
+For every file, migrate_copy_data() allocates, faults in, mlock()}}s and frees a 64 MiB buffer (LU-16587, LU-19131). It also reads the source layout a second time, calls {{llapi_file_is_sparse() (SEEK_END plus SEEK_HOLE, one OST_SEEK RPC per stripe), and calls posix_fadvise(DONTNEED) on an O_DIRECT fd. For a 4 KiB file this fixed cost is most of the work.
+
+Evidence (VM, ldiskfs on loop, 1 MDT / 2 OSTs, 20000 x 4 KiB files, one serial lfs migrate run, 2 runs each):
+
+before
+after
+
+272.6 s mean (265.6 / 279.6)
+139.3 s mean (136.5 / 142.2), 1.96x faster
+
+strace -c: before, 20000 mlock calls took 107.9 s (5.4 ms each, 95.9% of syscall time) plus 40015 lseek; after, 1 mlock and only SEEK_SET.
+
+Proposed fix:
+
+	Keep one page-aligned buffer for the life of the process, sized to the file (capped at the previous size) and grown only when needed, so mlock() is paid once per growth.
+
+	Pass the layout lfs_migrate() already holds down to the copy.
+
+	A migrate-local sparse check returns early via fstat() when the allocated blocks cover st_size; really sparse or compressed files still get SEEK_HOLE. llapi_file_is_sparse() itself is unchanged. Only migrate treats a file covered by preallocated-but-unwritten blocks as dense, so it is copied in full (same data).
+
+	Skip fadvise when the source is O_DIRECT; round the -W buffer to a multiple of the stripe size instead of a power of two.
+
+sanity test_56xn asserts at most 2 mlock calls over 2000 small files, a sparse file, a 100 MiB file and a DoM file, no SEEK_HOLE for dense files, and intact data.
+
+Patch on b_es7_0: https://review.whamcloud.com/c/ex/lustre-release/+/73371 (overlaps the migrate_copy_data() lines that 1MiB of encrypted file with key loaded corrupts data" class="issue-link" data-issue-key="LU-20896">LU-20896 change 70531 touches; whichever lands second needs a rebase).
