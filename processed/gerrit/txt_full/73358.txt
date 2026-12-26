@@ -7,11 +7,11 @@ Branch:     master
 Status:     NEW
 Owner:      Hongchao Zhang
 Created:    2026-12-25 12:49:13.000000000
-Updated:    2026-12-26 06:33:49.000000000
-Patch Set:  1
-Insertions: +659
-Deletions:  -79
-Comments:   7 (7 unresolved)
+Updated:    2026-12-26 11:52:28.000000000
+Patch Set:  2
+Insertions: +660
+Deletions:  -80
+Comments:   16 (2 unresolved)
 
 --- Labels ---
   Code-Review: (no votes)
@@ -34,40 +34,42 @@ Split the handling by what the caller has been promised. A write
 which stops at the first refused RPC can report the contiguous
 prefix it stored: submit such a write one RPC at a time and stop
 at the refusal, with the size and the count in agreement. This
-is the ordered mode; it is used for append, for a write whose
-quota ID is already near its limit on one of the targets of the
-write, and whenever the layout cannot tell. The sync fallback of
-a buffered write which the cache accepted only in part submits
-one RPC per target chunk and stops at the first refusal too.
-A failed sync batch clips every page back to a full page before
-the caller discards it. The quota redo is an expected reply and
-logs at D_RPCTRACE, not D_ERROR.
+is the ordered mode; it is used for a write whose quota ID is
+already near its limit on one of the targets of the write, and
+whenever the layout cannot tell. Every sync fallback of a
+buffered write submits one RPC per target chunk and stops at the
+first refusal too. A failed sync batch clips every page back to
+a full page before the caller discards it. The quota redo is an
+expected reply and logs at D_RPCTRACE, not D_ERROR.
 
 Otherwise send each refused RPC once more with OBD_BRW_NOQUOTA,
-so the write is stored whole and no hole is left. The refused
-RPC is the one which reached the limit only when the client had
-already cached the flag for the ID. The refusal updates the
-quota IDs cached on the client by osc_quota_setdq(), which
-obd_quota_chkdq() consults, so the later writes are ordered and
-the overrun does not grow past the writes which were already
-queued. The flag is cached per target as before and cleared
-by a later reply from the target.
+so the write is stored whole and no hole is left. Several RPCs
+of a parallel write can be refused, and each one is completed
+past the limit. The refusal updates the quota IDs cached on the
+client by osc_quota_setdq(), which obd_quota_chkdq() consults,
+so later writes are ordered and the overrun does not grow past
+the writes already queued. The flag is cached per target as
+before and cleared by a later reply from the target.
 
-The OSC sees the refusal in the RPC reply and redoes the request
-with osc_brw_redo_request(), so the pages are still pinned there
-and direct IO, parallel DIO and AIO are covered by the same path.
-The quota redo is sent at once, not with the resend backoff, and
-does not count as a resend.
+The OSC sees the refusal in the RPC reply and redoes the
+request with osc_brw_redo_request(), so the pages are still
+pinned there and direct IO, parallel DIO and AIO are covered by
+the same path. The redo is skipped if the request may not be
+resent or the import reconnected since it was sent. The quota
+redo is sent at once, not with the resend backoff, and does
+not count as a resend.
 
-An ordered write submits one RPC per sub-DIO: lov_rpc_max_bytes()
-limits each page array to the payload of one RPC, so the RPC size
-and count stay the same, while each RPC costs one sub-DIO setup
-and a target lookup. Normal writes are not affected; the ordered
-path could cache the target limits later. For AIO, an ordered
-non-append write waits for each sub-DIO in turn, so a near-limit
-quota flag or an uncheckable layout makes it serial; a normal
-non-append AIO write with a known layout and no near-limit flag
-stays parallel.
+An ordered write submits one RPC per sub-DIO and waits for it
+before submitting the next, so its RPCs are serial; each RPC
+also costs one sub-DIO setup and a target lookup. A write with a
+near-limit quota ID or an uncheckable layout is ordered; other
+writes keep the RPC concurrency they had, including append and
+group-locked DIO writes when no quota ID is flagged. Those two
+use the same NOQUOTA retry as other writes when their quota ID
+is not flagged, so a refused RPC is completed instead of
+serializing every RPC. For AIO, an ordered non-append write
+waits for each sub-DIO in turn, while a normal non-append AIO
+write with a known layout and no near-limit flag stays parallel.
 
 A page accepted into the OSC cache by a buffered write is sent
 with OBD_BRW_NOQUOTA and OBD_BRW_ASYNC; the targets ignore the
@@ -77,8 +79,7 @@ no longer carries it. Extents with different retry modes do not
 share an RPC. Project quota follows the other quotas:
 CAP_SYS_RESOURCE writes are still limited by root_prj_enable,
 while accepted pages and one completion retry bypass the root
-project quota. A non-zero project ID does not force ordered
-writes.
+project quota.
 
 Known limits: a write which reaches the limit inside itself can
 overrun the limit by its own size. An ID already over its limit
@@ -86,14 +87,17 @@ before any target flags it, for example the first write after a
 mount or after the target cleared the flag, stores its whole
 write as well. Writes already queued on one or more clients can
 overrun it too, until the refusal flags the IDs on each target.
-Data-on-MDT, append and group-locked writes are ordered. mmap
-writes keep returning SIGBUS past the quota.
+Data-on-MDT writes are ordered; append and group-locked DIO
+writes are ordered only when a target flagged the quota ID or
+the layout cannot be checked. mmap writes keep returning SIGBUS
+past the quota.
 
 Add sanity-quota test_104: a write which is completed past the
 limit, ordered writes with zero and non-zero prefixes, a
 buffered write using the sync fallback, and a project quota
-write using the normal completion path. The root project quota
-case is not covered by test_104.
+write using the normal completion path. test_1g allows the
+first 1MB write past a pool limit to complete; later writes
+still stop at the refusal.
 
 Test-Parameters: testlist=sanity,sanity-quota
 Fixes: cba07b68f938 ("LU-13798 llite: parallelize direct i/o issuance")
@@ -243,3 +247,195 @@ Patch Set 1:
 AI code review results below, please doublecheck
 
 Some concerns, see inline comments. The main one is that O_APPEND and group-locked DIO writes are now always ordered, which serializes their RPCs regardless of quota state; the rest are minor items that can ride along on the refresh.
+
+--- Message (Maloo, 2026-12-26 08:32:33.000000000) ---
+Patch Set 1:
+
+Failed enforced test review-dne-part-1 on RHEL 10.2 / x86_64 uploaded by Onyx Autotest from onyx-158vm17: https://testing.whamcloud.com/test_sessions/2b4bdd37-f73b-4ff4-bd7b-c337aaca03bc ran 3 tests.  1 tests failed: sanity.
+
+--- Message (Autotest, 2026-12-26 08:42:10.000000000) ---
+Patch Set 1:
+
+Onyx Autotest retesting enforced review-dne-part-1 session on el10.2-x86_64/ldiskfs servers and clients for build 140785 patch 1. Requested by hongchao.zhang because of LU-19927.
+
+--- Message (Maloo, 2026-12-26 09:03:40.000000000) ---
+Patch Set 1:
+
+Failed enforced test review-dne-part-7 on RHEL 10.2 / x86_64 uploaded by Onyx Autotest from onyx-158vm90: https://testing.whamcloud.com/test_sessions/09eda037-520d-4973-b7e3-84c2cee147cf ran 9 tests.  1 tests failed: sanity-quota.
+
+--- Message (Autotest, 2026-12-26 09:05:15.000000000) ---
+Patch Set 1:
+
+Trevis Autotest retesting enforced review-dne-part-7 session on el10.2-x86_64/ldiskfs servers and clients for build 140785 patch 1. Requested by hongchao.zhang because of LU-21672.
+
+--- Message (Maloo, 2026-12-26 09:36:38.000000000) ---
+Patch Set 1:
+
+Failed enforced test custom-1001 on RHEL 9.8 / x86_64 uploaded by Trevis Autotest from trevis-156vm148: https://testing.whamcloud.com/test_sessions/b3decbc5-1e54-495d-86ae-524435e12577 ran 4 tests.  1 tests failed: sanity-quota.
+
+--- Message (Autotest, 2026-12-26 09:40:59.000000000) ---
+Patch Set 1:
+
+Trevis Autotest retesting enforced custom session on el9.8-x86_64/ldiskfs servers and clients for build 140785 patch 1. Requested by hongchao.zhang because of LU-21672.
+The following test parameters were specified: testlist=sanity,sanity-quota.
+
+--- Message (Hongchao Zhang, 2026-12-26 10:31:30.000000000) ---
+Uploaded patch set 2.
+
+Outdated Votes:
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Hongchao Zhang, 2026-12-26 10:31:40.000000000) ---
+Patch Set 1:
+
+(7 comments)
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-26 10:34:28.000000000) ---
+Patch Set 2:
+
+Code-wise looks good to me, 1 warnings less than parent.
+
+--- Message (wc-checkpatch, 2026-12-26 10:39:43.000000000) ---
+Patch Set 2:
+
+Looks good to me.
+
+--- Message (jenkins, 2026-12-26 10:57:02.000000000) ---
+Patch Set 2: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140831/ : SUCCESS
+
+--- Message (Autotest, 2026-12-26 10:57:56.000000000) ---
+Patch Set 1:
+
+Onyx Autotest is abandoning the following sessions because: later build 140831 found
+- Enforced review-dne-part-3 on el10.2-x86_64/ldiskfs servers and clients
+
+--- Message (Maloo, 2026-12-26 10:58:07.000000000) ---
+Patch Set 2:
+
+#### The following sessions will be run for Build 140831 (patch #2):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- custom on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140831&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140831#redirect
+
+--- Message (Gerrit AI review for Lustre, 2026-12-26 11:13:49.000000000) ---
+Patch Set 2:
+
+(2 comments)
+
+AI code review results below, please doublecheck
+
+Mostly good. The main question is the always-ordered parity/DoM case inline, which serializes writes that cannot be refused for quota. The other item is a minor cleanup for whenever the patch is next refreshed.
+
+--- Message (Maloo, 2026-12-26 11:52:28.000000000) ---
+Patch Set 2:
+
+Failed enforced test review-dne-zfs-subtest-change on RHEL 9.8 / x86_64 uploaded by Onyx Autotest from onyx-158vm38: https://testing.whamcloud.com/test_sessions/b423be4e-970a-4a4b-8c18-ec78811d6166 ran 3 tests.  1 tests failed: sanity-quota.
