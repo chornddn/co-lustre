@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Michael Guo
 Reporter:   Michael Guo
 Created:    Mon, 19 Oct 2026 16:25:14 +0000
-Updated:    Tue, 15 Dec 2026 20:25:58 +0000
+Updated:    Fri, 25 Dec 2026 20:15:50 +0000
 Links:      Related: is related to LU-21587
 Attachments: client-side-fail-loc.patch, client-side-fix.patch, server-side-fix.patch
 
@@ -40,6 +40,57 @@ lctl set_param fail_loc=0; sync 
 	MDS: plain (failover) restart 
 
 Also attaching my tentative fix patches here
+
+--- Comment (gerrit, Fri, 25 Dec 2026 20:15:50 +0000) ---
+"Patrick Farrell " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73365
+
+Subject: LU-20993 mdt: check client's last_committed on open replay
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: fa85e4f84c131168e1a97ad64b318913d2e042b7
+
+--- Comment (paf0186, Fri, 25 Dec 2026 19:44:35 +0000) ---
+The server change from this ticket (71436, commit 153327832b) can lose a newly created file when two MDTs fail over together. Autotest has hit it three times since it landed, in replay-single test_70e. With ZFS servers both failover-zfs-part-1 runs we have with the commit failed, after 41 passes without it, and today it failed with ldiskfs on current master:
+
+https://testing.whamcloud.com/test_sets/4998d756-ee0b-4c21-bd7b-686c3c2b167b (ZFS)
+
+https://testing.whamcloud.com/test_sets/b97afae4-115d-45fb-8436-76e2fdf809cb (ZFS)
+
+https://testing.whamcloud.com/test_sets/3ceef96a-f6ef-49d3-b993-2ba6e8e31179 (ldiskfs)
+
+The new check in mdt_reint_open() refuses an open replay if its transno is at or below obd_last_committed, because the create must then have committed. In DNE recovery that value can move before the client's replays are handled. MDT0001 sends its update records again, and MDT0000 runs them without queueing them behind the replays. They get new transnos, starting with the ones that were lost in the failover. Once they commit, last_committed is past creates that never reached disk, so the open replay gets -ENOENT and the file is gone. From the MDT0000 log of the first run:
+
+RECOVERY: service lustre-MDT0000, 4 recoverable clients, last_transno 751619314523
+(two OUT_UPDATEs from MDT0001 are handled, "not queueing")
+lustre-MDT0000: transno 751619314527 is committed
+lustre-MDT0000: not re-creating [0x200056eba:0x1d48:0x0] on open replay: transno 751619314524 
+
+I wrote a replay-single test that fails both MDTs and holds the open replay until the updates from MDT0001 have committed, so the timing is forced. Runs where the file was lost:
+
+build
+ldiskfs
+ZFS
+
+master (a48467463c)
+10 of 10
+10 of 10
+
+master with 153327832b reverted
+0 of 10
+0 of 10
+
+master with the change below
+0 of 10
+0 of 10
+
+I think the check should use the client's own value, req->rq_export->exp_last_committed, instead of obd_last_committed. The updates of other MDTs do not move it, and test_204 still passes with it (5 of 5 on ldiskfs, 4 of 4 on ZFS). From reading the code there are a few narrow cases where that value can be too low after a restart. The unlinked file would then be re-created, as before 71436.
+
+This was all on one node with 2 MDTs. I have not run test_70e itself or the full replay-single suite with the change. I have a patch and the test if this looks like the right direction.
 
 --- Comment (gerrit, Tue, 15 Dec 2026 20:25:58 +0000) ---
 "Oleg Drokin " merged in patch https://review.whamcloud.com/c/fs/lustre-release/+/71436/
