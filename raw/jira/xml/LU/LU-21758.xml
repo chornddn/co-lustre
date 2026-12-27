@@ -1,0 +1,123 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21758] ldlm: failed lock replay can be skipped after reconnect, causing post-recovery -ESTALE</title>
+                <link>https://jira.whamcloud.com/browse/LU-21758</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;h3&gt;&lt;a name="Summary"&gt;&lt;/a&gt;Summary&lt;/h3&gt;
+
+&lt;p&gt;During OST recovery, a non-evicted client can receive &lt;tt&gt;ost_write rc = -116&lt;/tt&gt; (&lt;tt&gt;-ESTALE&lt;/tt&gt;) immediately after the target exits recovery, with no server error or LBUG logged.&lt;/p&gt;
+
+&lt;p&gt;The root cause is a client-side race in &lt;tt&gt;replay_lock_interpret()&lt;/tt&gt; (&lt;tt&gt;lustre/ldlm/ldlm_request.c&lt;/tt&gt;): &lt;tt&gt;imp-&amp;gt;imp_replay_inflight&lt;/tt&gt; is decremented &lt;b&gt;before&lt;/b&gt; &lt;tt&gt;ptlrpc_connect_import()&lt;/tt&gt; is called on a failed lock-replay RPC. If &lt;tt&gt;ldlm_lock_replay_thread()&lt;/tt&gt; (or another completing replay RPC) runs in that window and sees &lt;tt&gt;imp_replay_inflight == 0&lt;/tt&gt;, the import advances to &lt;tt&gt;LUSTRE_IMP_REPLAY_WAIT&lt;/tt&gt;, saves &lt;tt&gt;imp-&amp;gt;imp_replay_state = LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt;, and sends the final recovery ping (&lt;tt&gt;MSG_LOCK_REPLAY_DONE&lt;/tt&gt;). The subsequent reconnect then resumes at &lt;tt&gt;LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt; without resending the failed lock. Once recovery completes, a subsequent &lt;tt&gt;OST_WRITE&lt;/tt&gt; under the un-replayed extent lock hits &lt;tt&gt;ofd_rw_hpreq_check()&lt;/tt&gt; with &lt;tt&gt;pa.lpa_locks_cnt == 0&lt;/tt&gt; and silently fails with &lt;tt&gt;-ESTALE&lt;/tt&gt; (&lt;tt&gt;-116&lt;/tt&gt;).&lt;/p&gt;
+
+&lt;p&gt;Affected: &lt;tt&gt;master&lt;/tt&gt; (2.17.90), &lt;tt&gt;b2_16&lt;/tt&gt;, and &lt;tt&gt;b2_14&lt;/tt&gt; (same ordering in &lt;tt&gt;replay_lock_interpret()&lt;/tt&gt;).&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="RaceSequence"&gt;&lt;/a&gt;Race Sequence&lt;/h3&gt;
+
+&lt;ol&gt;
+	&lt;li&gt;Client is in &lt;tt&gt;LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt; replaying extent locks.&lt;/li&gt;
+	&lt;li&gt;A lock-replay RPC fails (&lt;tt&gt;rc != ELDLM_OK&lt;/tt&gt;). &lt;tt&gt;replay_lock_interpret()&lt;/tt&gt; immediately executes &lt;tt&gt;atomic_dec(&amp;amp;imp-&amp;gt;imp_replay_inflight)&lt;/tt&gt; and &lt;tt&gt;wake_up(&amp;amp;imp-&amp;gt;imp_replay_waitq)&lt;/tt&gt; before checking &lt;tt&gt;rc&lt;/tt&gt; or calling &lt;tt&gt;ptlrpc_connect_import()&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;Before &lt;tt&gt;replay_lock_interpret()&lt;/tt&gt; reaches &lt;tt&gt;ptlrpc_connect_import()&lt;/tt&gt;, &lt;tt&gt;ldlm_lock_replay_thread()&lt;/tt&gt; (or another replay RPC) calls &lt;tt&gt;ptlrpc_import_recovery_state_machine()&lt;/tt&gt;, observes &lt;tt&gt;imp_replay_inflight == 0&lt;/tt&gt;, transitions the import from &lt;tt&gt;LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt; to &lt;tt&gt;LUSTRE_IMP_REPLAY_WAIT&lt;/tt&gt;, and sends the final ping (&lt;tt&gt;MSG_LOCK_REPLAY_DONE&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;import_set_state_nolock()&lt;/tt&gt; sets &lt;tt&gt;imp-&amp;gt;imp_replay_state = LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt; upon entering &lt;tt&gt;LUSTRE_IMP_REPLAY_WAIT&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;&lt;tt&gt;replay_lock_interpret()&lt;/tt&gt; now calls &lt;tt&gt;ptlrpc_connect_import()&lt;/tt&gt;. On reconnect, &lt;tt&gt;ptlrpc_connect_interpret()&lt;/tt&gt; restores &lt;tt&gt;imp-&amp;gt;imp_state&lt;/tt&gt; from &lt;tt&gt;imp-&amp;gt;imp_replay_state&lt;/tt&gt; (&lt;tt&gt;LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt;) with &lt;tt&gt;imp_replay_inflight == 0&lt;/tt&gt;, skipping &lt;tt&gt;ldlm_replay_locks()&lt;/tt&gt; and advancing straight to &lt;tt&gt;LUSTRE_IMP_REPLAY_WAIT&lt;/tt&gt; -&amp;gt; &lt;tt&gt;LUSTRE_IMP_RECOVER&lt;/tt&gt; -&amp;gt; &lt;tt&gt;LUSTRE_IMP_FULL&lt;/tt&gt;.&lt;/li&gt;
+	&lt;li&gt;The OST finishes recovery with 0 evictions, never having received the failed lock. The client sends &lt;tt&gt;OST_WRITE&lt;/tt&gt; under that cached lock; &lt;tt&gt;ofd_rw_hpreq_check()&lt;/tt&gt; finds &lt;tt&gt;lpa_locks_cnt == 0&lt;/tt&gt; and returns &lt;tt&gt;-ESTALE&lt;/tt&gt; (&lt;tt&gt;-116&lt;/tt&gt;).&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;h3&gt;&lt;a name="RelatedTickets"&gt;&lt;/a&gt;Related Tickets&lt;/h3&gt;
+
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-21722" title="ptlrpc: reconnect during REPLAY_WAIT resets imp_replay_state to REPLAY and triggers server exp_lock_replay_needed LBUG" class="issue-link" data-issue-key="LU-21722"&gt;LU-21722&lt;/a&gt;:&lt;/b&gt; Fixes &lt;tt&gt;import_set_state_nolock()&lt;/tt&gt; resetting &lt;tt&gt;imp_replay_state&lt;/tt&gt; to &lt;tt&gt;LUSTRE_IMP_REPLAY&lt;/tt&gt; on reconnect from &lt;tt&gt;REPLAY_WAIT&lt;/tt&gt;. Once &lt;a href="https://jira.whamcloud.com/browse/LU-21722" title="ptlrpc: reconnect during REPLAY_WAIT resets imp_replay_state to REPLAY and triggers server exp_lock_replay_needed LBUG" class="issue-link" data-issue-key="LU-21722"&gt;LU-21722&lt;/a&gt; lands, the invariant that &lt;tt&gt;REPLAY_WAIT&lt;/tt&gt; is only entered after all lock replays succeeded becomes even more important: without this fix, a failed lock replay that loses the &lt;tt&gt;imp_replay_inflight&lt;/tt&gt; race is permanently skipped rather than re-replayed.&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;&lt;a href="https://jira.whamcloud.com/browse/LU-21573" title="llite: LU-15459 discards non-ENOSPC async write errors, close()/fsync() return 0 after silent data loss" class="issue-link" data-issue-key="LU-21573"&gt;LU-21573&lt;/a&gt;:&lt;/b&gt; Tracks the client &lt;tt&gt;osc&lt;/tt&gt;/&lt;tt&gt;llite&lt;/tt&gt; bug where the resulting &lt;tt&gt;-ESTALE&lt;/tt&gt; writeback error was silently cleared before &lt;tt&gt;close()&lt;/tt&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;h3&gt;&lt;a name="ProposedFix"&gt;&lt;/a&gt;Proposed Fix&lt;/h3&gt;
+
+&lt;p&gt;In &lt;tt&gt;replay_lock_interpret()&lt;/tt&gt; (&lt;tt&gt;lustre/ldlm/ldlm_request.c&lt;/tt&gt;), call &lt;tt&gt;ptlrpc_connect_import()&lt;/tt&gt; on failure &lt;b&gt;before&lt;/b&gt; decrementing &lt;tt&gt;imp-&amp;gt;imp_replay_inflight&lt;/tt&gt; and waking &lt;tt&gt;imp_replay_waitq&lt;/tt&gt;, so the import leaves &lt;tt&gt;LUSTRE_IMP_REPLAY_LOCKS&lt;/tt&gt; before any other thread can observe &lt;tt&gt;imp_replay_inflight == 0&lt;/tt&gt;. After decrementing, call &lt;tt&gt;ptlrpc_import_recovery_state_machine(imp)&lt;/tt&gt; when &lt;tt&gt;rc == ELDLM_OK || imp-&amp;gt;imp_state == LUSTRE_IMP_REPLAY&lt;/tt&gt; so a reconnect already waiting in &lt;tt&gt;LUSTRE_IMP_REPLAY&lt;/tt&gt; for the last in-flight replay advances cleanly.&lt;/p&gt;
+
+&lt;div class="code panel" style="border-width: 1px;"&gt;&lt;div class="codeContent panelContent"&gt;
+&lt;pre class="code-c"&gt;out:
+	if (rc != ELDLM_OK || CFS_FAIL_CHECK(OBD_FAIL_PTLRPC_FAIL_REPLAY))
+		ptlrpc_connect_import(req-&amp;gt;rq_import);
+
+	/*
+	 * Drop imp_replay_inflight only after a failed replay has moved the
+	 * &lt;span class="code-keyword"&gt;import&lt;/span&gt; out of REPLAY_LOCKS. Otherwise another thread can see no
+	 * replay in flight &lt;span class="code-keyword"&gt;and&lt;/span&gt; tell the server that all locks were replayed,
+	 * &lt;span class="code-keyword"&gt;and&lt;/span&gt; the reconnect then resumes past &lt;span class="code-keyword"&gt;this&lt;/span&gt; lock without resending it.
+	 */
+	atomic_dec(&amp;amp;imp-&amp;gt;imp_replay_inflight);
+	wake_up(&amp;amp;imp-&amp;gt;imp_replay_waitq);
+	&lt;span class="code-comment"&gt;/* a reconnect may already be waiting in REPLAY &lt;span class="code-keyword"&gt;for&lt;/span&gt; &lt;span class="code-keyword"&gt;this&lt;/span&gt; request */&lt;/span&gt;
+	if (rc == ELDLM_OK || imp-&amp;gt;imp_state == LUSTRE_IMP_REPLAY)
+		ptlrpc_import_recovery_state_machine(imp);
+
+	RETURN(rc);
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;h3&gt;&lt;a name="Verification"&gt;&lt;/a&gt;Verification&lt;/h3&gt;
+
+&lt;p&gt;Reproduced deterministically on &lt;tt&gt;master&lt;/tt&gt; (2.17.90) and 2.16 using a &lt;tt&gt;replay-ost-single&lt;/tt&gt; test that drops one lock replay on &lt;tt&gt;ost1&lt;/tt&gt; (&lt;tt&gt;OBD_FAIL_LDLM_LOCK_REPLAY&lt;/tt&gt;) and widens the window in &lt;tt&gt;replay_lock_interpret()&lt;/tt&gt;:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;&lt;b&gt;Without fix:&lt;/b&gt; Import transitions &lt;tt&gt;REPLAY_LOCKS -&amp;gt; REPLAY_WAIT -&amp;gt; CONNECTING -&amp;gt; REPLAY_LOCKS -&amp;gt; REPLAY_WAIT -&amp;gt; RECOVER -&amp;gt; FULL&lt;/tt&gt;, OST finishes recovery with 0 evictions, and &lt;tt&gt;ost_write&lt;/tt&gt; fails with &lt;tt&gt;rc = -116&lt;/tt&gt; (&lt;tt&gt;ofd_rw_hpreq_check&lt;/tt&gt; &lt;tt&gt;lpa_locks_cnt == 0&lt;/tt&gt;).&lt;/li&gt;
+	&lt;li&gt;&lt;b&gt;With fix:&lt;/b&gt; Import transitions &lt;tt&gt;REPLAY_LOCKS -&amp;gt; CONNECTING -&amp;gt; REPLAY -&amp;gt; REPLAY_LOCKS -&amp;gt; REPLAY_WAIT -&amp;gt; RECOVER -&amp;gt; FULL&lt;/tt&gt;, the failed lock is re-replayed, &lt;tt&gt;ost_write&lt;/tt&gt; succeeds (&lt;tt&gt;rc = 0&lt;/tt&gt;, 0 &lt;tt&gt;-116&lt;/tt&gt;), and &lt;tt&gt;recovery-small&lt;/tt&gt; &lt;tt&gt;52 131 147 148 153 170&lt;/tt&gt; (including &lt;a href="https://jira.whamcloud.com/browse/LU-18154" title="Client can permanently hang in lustre recovery on race condition in replay_locks " class="issue-link" data-issue-key="LU-18154"&gt;&lt;del&gt;LU-18154&lt;/del&gt;&lt;/a&gt; &lt;tt&gt;test_170&lt;/tt&gt;) all pass.&lt;/li&gt;
+&lt;/ul&gt;
+</description>
+                <environment />
+        <key id="101764">LU-21758</key>
+            <summary>ldlm: failed lock replay can be skipped after reconnect, causing post-recovery -ESTALE</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="chrd">Christopher Davis</reporter>
+                        <labels>
+                    </labels>
+                <created>Sun, 27 Dec 2026 00:43:31 +0000</created>
+                <updated>Sun, 27 Dec 2026 00:52:07 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="510332" author="gerrit" created="Sun, 27 Dec 2026 00:52:07 +0000">&lt;p&gt;"Chris Davis &amp;lt;chrd@google.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73480" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73480&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21758" title="ldlm: failed lock replay can be skipped after reconnect, causing post-recovery -ESTALE" class="issue-link" data-issue-key="LU-21758"&gt;LU-21758&lt;/a&gt; ldlm: keep imp_replay_inflight until reconnect&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: cae2f0945ba9fcee4ab38daecb4d7932a80c20c7&lt;/p&gt;</comment>
+                    </comments>
+                    <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i076vj:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

@@ -1,0 +1,83 @@
+Key:        LU-21758
+Summary:    ldlm: failed lock replay can be skipped after reconnect, causing post-recovery -ESTALE
+Link:       https://jira.whamcloud.com/browse/LU-21758
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Christopher Davis
+Created:    Sun, 27 Dec 2026 00:43:31 +0000
+Updated:    Sun, 27 Dec 2026 00:52:07 +0000
+
+--- Description ---
+Summary
+
+During OST recovery, a non-evicted client can receive ost_write rc = -116 (-ESTALE) immediately after the target exits recovery, with no server error or LBUG logged.
+
+The root cause is a client-side race in replay_lock_interpret() (lustre/ldlm/ldlm_request.c): imp->imp_replay_inflight is decremented before ptlrpc_connect_import() is called on a failed lock-replay RPC. If ldlm_lock_replay_thread() (or another completing replay RPC) runs in that window and sees imp_replay_inflight == 0, the import advances to LUSTRE_IMP_REPLAY_WAIT, saves imp->imp_replay_state = LUSTRE_IMP_REPLAY_LOCKS, and sends the final recovery ping (MSG_LOCK_REPLAY_DONE). The subsequent reconnect then resumes at LUSTRE_IMP_REPLAY_LOCKS without resending the failed lock. Once recovery completes, a subsequent OST_WRITE under the un-replayed extent lock hits ofd_rw_hpreq_check() with pa.lpa_locks_cnt == 0 and silently fails with -ESTALE (-116).
+
+Affected: master (2.17.90), b2_16, and b2_14 (same ordering in replay_lock_interpret()).
+
+Race Sequence
+
+	Client is in LUSTRE_IMP_REPLAY_LOCKS replaying extent locks.
+
+	A lock-replay RPC fails (rc != ELDLM_OK). replay_lock_interpret() immediately executes atomic_dec(&imp->imp_replay_inflight) and wake_up(&imp->imp_replay_waitq) before checking rc or calling ptlrpc_connect_import().
+
+	Before replay_lock_interpret() reaches ptlrpc_connect_import(), ldlm_lock_replay_thread() (or another replay RPC) calls ptlrpc_import_recovery_state_machine(), observes imp_replay_inflight == 0, transitions the import from LUSTRE_IMP_REPLAY_LOCKS to LUSTRE_IMP_REPLAY_WAIT, and sends the final ping (MSG_LOCK_REPLAY_DONE).
+
+	import_set_state_nolock() sets imp->imp_replay_state = LUSTRE_IMP_REPLAY_LOCKS upon entering LUSTRE_IMP_REPLAY_WAIT.
+
+	replay_lock_interpret() now calls ptlrpc_connect_import(). On reconnect, ptlrpc_connect_interpret() restores imp->imp_state from imp->imp_replay_state (LUSTRE_IMP_REPLAY_LOCKS) with imp_replay_inflight == 0, skipping ldlm_replay_locks() and advancing straight to LUSTRE_IMP_REPLAY_WAIT -> LUSTRE_IMP_RECOVER -> LUSTRE_IMP_FULL.
+
+	The OST finishes recovery with 0 evictions, never having received the failed lock. The client sends OST_WRITE under that cached lock; ofd_rw_hpreq_check() finds lpa_locks_cnt == 0 and returns -ESTALE (-116).
+
+Related Tickets
+
+	LU-21722: Fixes import_set_state_nolock() resetting imp_replay_state to LUSTRE_IMP_REPLAY on reconnect from REPLAY_WAIT. Once LU-21722 lands, the invariant that REPLAY_WAIT is only entered after all lock replays succeeded becomes even more important: without this fix, a failed lock replay that loses the imp_replay_inflight race is permanently skipped rather than re-replayed.
+
+	LU-21573: Tracks the client osc/llite bug where the resulting -ESTALE writeback error was silently cleared before close().
+
+Proposed Fix
+
+In replay_lock_interpret() (lustre/ldlm/ldlm_request.c), call ptlrpc_connect_import() on failure before decrementing imp->imp_replay_inflight and waking imp_replay_waitq, so the import leaves LUSTRE_IMP_REPLAY_LOCKS before any other thread can observe imp_replay_inflight == 0. After decrementing, call ptlrpc_import_recovery_state_machine(imp) when rc == ELDLM_OK || imp->imp_state == LUSTRE_IMP_REPLAY so a reconnect already waiting in LUSTRE_IMP_REPLAY for the last in-flight replay advances cleanly.
+
+out:
+	if (rc != ELDLM_OK || CFS_FAIL_CHECK(OBD_FAIL_PTLRPC_FAIL_REPLAY))
+		ptlrpc_connect_import(req->rq_import);
+
+	/*
+	 * Drop imp_replay_inflight only after a failed replay has moved the
+	 * import out of REPLAY_LOCKS. Otherwise another thread can see no
+	 * replay in flight and tell the server that all locks were replayed,
+	 * and the reconnect then resumes past this lock without resending it.
+	 */
+	atomic_dec(&imp->imp_replay_inflight);
+	wake_up(&imp->imp_replay_waitq);
+	/* a reconnect may already be waiting in REPLAY for this request */
+	if (rc == ELDLM_OK || imp->imp_state == LUSTRE_IMP_REPLAY)
+		ptlrpc_import_recovery_state_machine(imp);
+
+	RETURN(rc);
+
+Verification
+
+Reproduced deterministically on master (2.17.90) and 2.16 using a replay-ost-single test that drops one lock replay on ost1 (OBD_FAIL_LDLM_LOCK_REPLAY) and widens the window in replay_lock_interpret():
+
+	Without fix: Import transitions REPLAY_LOCKS -> REPLAY_WAIT -> CONNECTING -> REPLAY_LOCKS -> REPLAY_WAIT -> RECOVER -> FULL, OST finishes recovery with 0 evictions, and ost_write fails with rc = -116 (ofd_rw_hpreq_check lpa_locks_cnt == 0).
+
+	With fix: Import transitions REPLAY_LOCKS -> CONNECTING -> REPLAY -> REPLAY_LOCKS -> REPLAY_WAIT -> RECOVER -> FULL, the failed lock is re-replayed, ost_write succeeds (rc = 0, 0 -116), and recovery-small 52 131 147 148 153 170 (including LU-18154 test_170) all pass.
+
+--- Comment (gerrit, Sun, 27 Dec 2026 00:52:07 +0000) ---
+"Chris Davis " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73480
+
+Subject: LU-21758 ldlm: keep imp_replay_inflight until reconnect
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: cae2f0945ba9fcee4ab38daecb4d7932a80c20c7
