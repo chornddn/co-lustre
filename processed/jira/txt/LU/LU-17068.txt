@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   WC Triage
 Reporter:   Maloo
 Created:    Thu, 31 Aug 2023 08:28:53 +0000
-Updated:    Tue, 15 Dec 2026 20:50:42 +0000
+Updated:    Mon, 28 Dec 2026 15:15:26 +0000
 
 --- Description ---
 This issue was created by maloo for Xinliang Liu 
@@ -34,6 +34,25 @@ servers: https://build.whamcloud.com/job/lustre-reviews/97465 - 4.18.0-477.15.1.
 VVVVVVV DO NOT REMOVE LINES BELOW, Added by Maloo for auto-association VVVVVVV
 
 sanity test_398k - file is not 0 bytes in size
+
+--- Comment (panda, Mon, 28 Dec 2026 15:15:26 +0000) ---
+I agree about the truncate. The patch we have now does not do it: it reports a short write up to the first failed chunk and leaves the file size alone.
+
+Using the grant helps with ENOSPC, and most of it is already there. Since LU-19536, a regular DIO extent without grant is sent and waited for in osc_queue_dio_pages(). But its error is only recorded in the sync anchor, and the chunks after it are still sent, so the file grows past the failed one.
+
+I tried a small change on master (f317f670a0): ll_direct_IO_impl() checks the anchor before each chunk of a non-AIO write and stops if an earlier chunk has failed. With it test_398k and test_398l pass without changes (3 of 3 runs, both fail without it), and the other 119* and 398* tests give the same results. A write that has enough grant is not serialized.
+
+This is not enough on its own, for two reasons:
+
+	In test_398l the first 1 MiB is stored, but dd still reports 0 bytes copied.
+
+	A chunk can fail for a reason other than missing grant, and then the later chunks are already in flight. I made the OST refuse one RPC of an 8 MiB write (fail_loc 0x80000215) while the client had more than 40 MB of grant on each OST. The write returned the error with 0 bytes, and the file size was 8 MiB in 5 of 6 runs, with and without the change. An OST I/O error or an eviction should give the same result.
+
+So I would do both, as two patches: stop after a failed chunk, and report a short write for any error. After an error of the second kind the file can still have data past the reported end, as lockless parallel DIO has no safe way to undo it.
+
+https://review.whamcloud.com/73358 (LU-21593) handles the same problem for EDQUOT only, so the short write should fit together with its ordered writes.
+
+Does this sound right to you?
 
 --- Comment (adilger, Tue, 15 Dec 2026 20:50:42 +0000) ---
 I do not like the idea of "truncate on error", since there are legitimate/common cases for Lustre with parallel writes from multiple clients, and discarding all of the writes is bad.  Using a punch of only the writes submitted by this client would be less risky, but that also risks the case where the DIO is overwriting some existing data, and the punch (or truncate) could delete data that previously existed.

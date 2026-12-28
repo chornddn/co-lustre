@@ -37,11 +37,29 @@ sanity test_398k - file is not 0 bytes in size&lt;/p&gt;</description>
                         <labels>
                     </labels>
                 <created>Thu, 31 Aug 2023 08:28:53 +0000</created>
-                <updated>Tue, 15 Dec 2026 20:50:42 +0000</updated>
+                <updated>Mon, 28 Dec 2026 15:15:26 +0000</updated>
                                                                                 <due />
                             <votes>0</votes>
                                     <watches>3</watches>
                                                                             <comments>
+                            <comment id="510455" author="panda" created="Mon, 28 Dec 2026 15:15:26 +0000">&lt;p&gt;I agree about the truncate. The patch we have now does not do it: it reports a short write up to the first failed chunk and leaves the file size alone.&lt;/p&gt;
+
+&lt;p&gt;Using the grant helps with ENOSPC, and most of it is already there. Since &lt;a href="https://jira.whamcloud.com/browse/LU-19536" title="fault_in_iov_iter_readable() with a spinlock held" class="issue-link" data-issue-key="LU-19536"&gt;&lt;del&gt;LU-19536&lt;/del&gt;&lt;/a&gt;, a regular DIO extent without grant is sent and waited for in osc_queue_dio_pages(). But its error is only recorded in the sync anchor, and the chunks after it are still sent, so the file grows past the failed one.&lt;/p&gt;
+
+&lt;p&gt;I tried a small change on master (f317f670a0): ll_direct_IO_impl() checks the anchor before each chunk of a non-AIO write and stops if an earlier chunk has failed. With it test_398k and test_398l pass without changes (3 of 3 runs, both fail without it), and the other 119* and 398* tests give the same results. A write that has enough grant is not serialized.&lt;/p&gt;
+
+&lt;p&gt;This is not enough on its own, for two reasons:&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;In test_398l the first 1 MiB is stored, but dd still reports 0 bytes copied.&lt;/li&gt;
+	&lt;li&gt;A chunk can fail for a reason other than missing grant, and then the later chunks are already in flight. I made the OST refuse one RPC of an 8 MiB write (fail_loc 0x80000215) while the client had more than 40 MB of grant on each OST. The write returned the error with 0 bytes, and the file size was 8 MiB in 5 of 6 runs, with and without the change. An OST I/O error or an eviction should give the same result.&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;So I would do both, as two patches: stop after a failed chunk, and report a short write for any error. After an error of the second kind the file can still have data past the reported end, as lockless parallel DIO has no safe way to undo it.&lt;/p&gt;
+
+&lt;p&gt;&lt;a href="https://review.whamcloud.com/73358" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/73358&lt;/a&gt; (&lt;a href="https://jira.whamcloud.com/browse/LU-21593" title="llite: failed striped write still stores data and grows the file" class="issue-link" data-issue-key="LU-21593"&gt;LU-21593&lt;/a&gt;) handles the same problem for EDQUOT only, so the short write should fit together with its ordered writes.&lt;/p&gt;
+
+&lt;p&gt;Does this sound right to you?&lt;/p&gt;</comment>
                             <comment id="509522" author="adilger" created="Tue, 15 Dec 2026 20:50:42 +0000">&lt;p&gt;I &lt;b&gt;do not&lt;/b&gt; like the idea of "truncate on error", since there are legitimate/common cases for Lustre with parallel writes from multiple clients, and discarding &lt;b&gt;all&lt;/b&gt; of the writes is bad.  Using a punch of only the writes submitted by this client would be less risky, but that also risks the case where the DIO is overwriting some existing data, and the punch (or truncate) could delete data that previously existed.&lt;/p&gt;
 
 &lt;p&gt;A better solution would be to only allow the client to submit parallel DIO writes when it has enough grant for each OSC in the parallel batch, and only serialize the writes when one or more OSCs has no grant?  That avoids the "most likely" &lt;tt&gt;&amp;#45;ENOSPC&lt;/tt&gt; error (though not &lt;em&gt;every&lt;/em&gt; error), and only imposes serialization overhead if the OST is nearly out of space (or at least no grant is available to this client anymore).  AFAIK the DIO writes (and reads, as with BIO) are continually refreshing the client grant, so it should never be short when there is space available on the OSTs.&lt;/p&gt;
