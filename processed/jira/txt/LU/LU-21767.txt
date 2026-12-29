@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   WC Triage
 Reporter:   Emoly Liu
 Created:    Mon, 28 Dec 2026 07:35:55 +0000
-Updated:    Mon, 28 Dec 2026 07:36:02 +0000
+Updated:    Tue, 29 Dec 2026 01:51:31 +0000
 Links:      Related: is related to  LU-21738
 
 --- Description ---
@@ -32,7 +32,7 @@ Seen on b_es7_0 (2.16.0-ddn69) with 4 MDTs and LU-21738 (https://review.whamclou
 
 Cause
 
-This is the deadlock of LU-21738 on another path. The config log applies trash_can_enable=1 during the mount, and trash_can_enable_store() calls ldo_trash_init(). LU-21738 returns -EINPROGRESS from mdt_trash_can_init() only while mdt_postrecov() is still to start the setup thread, that is when mdt_trash_init_on_startup is set. With notcu it is 0, so mdt_trash_can_init() starts the setup thread and waits for it. The thread looks up .lustre/trash on MDT0000 through OSP and gets -ENOENT until this mount goes on.
+This is the deadlock of LU-21738 on another path. The config log applies trash_can_enable=1 during the mount, and trash_can_enable_store() calls ldo_trash_init(). LU-21738 returns -EINPROGRESS from mdt_trash_can_init() only while mdt_postrecov() is still to start the setup thread, that is when mdt_trash_init_on_startup is set. With notcu it is 0, so mdt_trash_can_init() starts the setup thread and waits for it. The mount waits in lustre_process_log(), so lod_prepare() has not run yet and lod_initialized is 0. Then lod_fld_lookup() maps every FID to the local MDT, so the thread looks up .lustre/trash (LU_TRASH_FID, on MDT0000) in the local OSD of this MDT, does not find it, and retries with -ENOENT. No RPC is sent to MDT0000: the OSP import to it is FULL. lod_prepare() only runs from mdt_prepare() after the config log is processed, that is after this wait returns, so the mount never completes. MDT0000 has .lustre/trash locally, so the local lookup finds it there.
 
 To decide
 
@@ -45,3 +45,16 @@ What a persistent trash_can_enable=1 should do on an MDT mounted with notcu:
 Either way the mount must not wait for the setup thread. MDT0000 has the trash locally and is not affected.
 
 Found in the reviews of LU-21738.
+
+--- Comment (emoly.liu, Tue, 29 Dec 2026 01:51:31 +0000) ---
+Corrected the cause in the description. The trash setup thread does not reach MDT0000 through OSP: the mount waits in the config log processing before lod_prepare(), so lod_initialized is 0 and lod_fld_lookup() maps LU_TRASH_FID to the local MDT. The lookup in the local OSD then fails with -ENOENT on every retry. A trace of the hung notcu mount on MDT0001 shows this, with the OSP import to MDT0000 FULL and no RPC sent:
+
+mdt_trash_init()
+  mdt_object_find([0x200000002:0x4:0x0])
+    lod_object_init()
+      lod_fld_lookup()          rc = 0 (local MDT)
+    osd_fid_lookup()            local OI, not found
+mdt_trash_init() leaving via put_parent: rc = -2
+mdt_trash_setup_thread(): lustre-MDT0001: Trash dir not ready: rc = -2
+
+The comment in mdt_trash_setup_thread() ("the other MDTs reach it through OSP and get -ENOENT until MDT0000 is up") does not fit this case either: MDT0000 is up here.

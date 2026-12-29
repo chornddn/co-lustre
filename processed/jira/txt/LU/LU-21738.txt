@@ -8,7 +8,7 @@ Resolution: Unresolved
 Assignee:   Emoly Liu
 Reporter:   Emoly Liu
 Created:    Thu, 24 Dec 2026 09:25:25 +0000
-Updated:    Mon, 28 Dec 2026 07:36:02 +0000
+Updated:    Tue, 29 Dec 2026 02:00:41 +0000
 Links:      Related: is related to  LU-21318; Related: is related to LU-21767
 
 --- Description ---
@@ -19,7 +19,7 @@ llog_process+0x18/0x2c [obdclass]
 class_config_parse_llog+0x1f0/0x3c0 [obdclass]
 mgc_process_cfg_log+0x1f4/0x550 [mgc]
 
-and the llog processing thread waits in trash_can_enable_store() -> mdt_trash_can_init(). The trash setup thread loops on Trash dir setup failed: rc = -2.
+and the llog processing thread waits in trash_can_enable_store() -> mdt_trash_can_init(). The trash setup thread loops on Trash dir setup failed: rc = -2. With LU-21729, it logs Trash dir not ready: rc = -2 at D_HA instead, and Trash dir setup still waiting after Ns: rc = -2 once after 60 seconds.
 
 Steps
 
@@ -55,11 +55,13 @@ Cause
 
 	As the trash is not set up yet (mdd_trash_inited is false), it calls ldo_trash_init(). mdt_trash_can_init() starts the trash setup thread and waits for it (lu_generic_thread_wait()).
 
-	The setup thread looks up .lustre/trash (LU_TRASH_FID), which is on MDT0000. On another MDT it is reached through OSP, and it gets -ENOENT until this mount goes on.
+	The setup thread looks up .lustre/trash (LU_TRASH_FID), which is on MDT0000. But the mount waits in lustre_process_log(), so lod_prepare() has not run and lod_initialized is 0. Then lod_fld_lookup() maps every FID to the local MDT, and the thread looks up LU_TRASH_FID in the local OSD of this MDT, does not find it, and retries with -ENOENT. No RPC is sent to MDT0000.
 
-	So the mount waits for the thread, and the thread waits for the mount.
+	lod_prepare() only runs from mdt_prepare() after the config log is processed. So the mount waits for the thread, and the thread waits for the mount.
 
-	MDT0000 has the trash locally, so the setup ends and its mount is not affected. With set_param -P, the parameter is applied after the mount, when the thread is not waited for during the mount.
+	MDT0000 has the trash locally, so the local lookup finds it, the setup ends and its mount is not affected.
+
+	The params log of set_param -P is also processed during the mount, right after the config log. But process_param2_config() only sends a uevent for an mdd.* record, and udev runs lctl set_param in user space. The mount does not wait for it, and that write ends once the mount has gone on and the trash is set up.
 
 The wait was added by LU-18456 (966ae7fd16e4 "tcu: delay to create trash dir"), so that Trash Can is never enabled before the trash is set up. Not waiting is not enough by itself: with trash_can_enable=1 and no trash, an unlink reaches mdd_trash_param_prep() with a NULL mdd_trash and hits LASSERT(mtp->mtp_topobj != NULL). This is the same rule as  BUG: kernel NULL pointer dereference" class="issue-link" data-issue-key="LU-21267">LU-21267, where .Trash lookups before the setup crashed the MDS.
 
@@ -73,6 +75,23 @@ Notes
 
 	lctl conf_param is to be removed in 3.0.53, and set_param -P does not hit this. But conf_param still works on 2.16, and PERM_CMD in test-framework.sh defaults to it.
 
-	sanityn trash_setup_persistent() uses conf_param so that the settings are in effect during recovery (LU-21318). With the uid type disabled (LU-21477), set_param -P gives the same result: 117sa, 117sb, 117sc and 120hb pass in 3 rounds. The existing tests only restart mds1, which is why they did not hang.
+	sanityn trash_setup_persistent() uses conf_param so that the settings are in effect during recovery (LU-21318). The patch keeps it: set_param -P is applied by udev with no ordering against recovery. The existing tests only restart mds1, which is why they did not hang.
 
 	Related: LU-21729 (EX-16925, busy loop of the same setup thread), EX-17532.
+
+--- Comment (emoly.liu, Tue, 29 Dec 2026 02:00:41 +0000) ---
+Corrected the description:
+
+	Cause: the trash setup thread does not reach MDT0000 through OSP. The mount waits in the config log processing before lod_prepare(), so lod_initialized is 0 and lod_fld_lookup() maps LU_TRASH_FID to the local MDT. The lookup in the local OSD fails with -ENOENT on every retry. A trace of a hung MDT0001 mount (the same deadlock, LU-21767) shows this, with the OSP import to MDT0000 FULL and no RPC sent:
+
+mdt_trash_init()
+  mdt_object_find([0x200000002:0x4:0x0])
+    lod_object_init()
+      lod_fld_lookup()          rc = 0 (local MDT)
+    osd_fid_lookup()            local OI, not found
+mdt_trash_init() leaving via put_parent: rc = -2
+mdt_trash_setup_thread(): lustre-MDT0001: Trash dir not ready: rc = -2
+
+	set_param -P: the params log is processed during the mount too, right after the config log (LCFG_LOG_START in mgc_process_config()). It does not hang because process_param2_config() only sends a uevent for an mdd.* record, and udev runs lctl set_param, which the mount does not wait for.
+
+	Added the console messages after LU-21729, and updated the note on trash_setup_persistent(): patch set 2 keeps conf_param there.

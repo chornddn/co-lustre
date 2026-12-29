@@ -28,7 +28,7 @@ mgc_process_log+0x664/0x870 [mgc]
 
 &lt;h3&gt;&lt;a name="Cause"&gt;&lt;/a&gt;Cause&lt;/h3&gt;
 
-&lt;p&gt;This is the deadlock of &lt;a href="https://jira.whamcloud.com/browse/LU-21738" title="TCU: MDT0001+ mount hangs with trash_can_enable=1 set by conf_param" class="issue-link" data-issue-key="LU-21738"&gt;LU-21738&lt;/a&gt; on another path. The config log applies &lt;tt&gt;trash_can_enable=1&lt;/tt&gt; during the mount, and &lt;tt&gt;trash_can_enable_store()&lt;/tt&gt; calls &lt;tt&gt;ldo_trash_init()&lt;/tt&gt;. &lt;a href="https://jira.whamcloud.com/browse/LU-21738" title="TCU: MDT0001+ mount hangs with trash_can_enable=1 set by conf_param" class="issue-link" data-issue-key="LU-21738"&gt;LU-21738&lt;/a&gt; returns -EINPROGRESS from &lt;tt&gt;mdt_trash_can_init()&lt;/tt&gt; only while &lt;tt&gt;mdt_postrecov()&lt;/tt&gt; is still to start the setup thread, that is when &lt;tt&gt;mdt_trash_init_on_startup&lt;/tt&gt; is set. With &lt;tt&gt;notcu&lt;/tt&gt; it is 0, so &lt;tt&gt;mdt_trash_can_init()&lt;/tt&gt; starts the setup thread and waits for it. The thread looks up &lt;tt&gt;.lustre/trash&lt;/tt&gt; on MDT0000 through OSP and gets -ENOENT until this mount goes on.&lt;/p&gt;
+&lt;p&gt;This is the deadlock of &lt;a href="https://jira.whamcloud.com/browse/LU-21738" title="TCU: MDT0001+ mount hangs with trash_can_enable=1 set by conf_param" class="issue-link" data-issue-key="LU-21738"&gt;LU-21738&lt;/a&gt; on another path. The config log applies &lt;tt&gt;trash_can_enable=1&lt;/tt&gt; during the mount, and &lt;tt&gt;trash_can_enable_store()&lt;/tt&gt; calls &lt;tt&gt;ldo_trash_init()&lt;/tt&gt;. &lt;a href="https://jira.whamcloud.com/browse/LU-21738" title="TCU: MDT0001+ mount hangs with trash_can_enable=1 set by conf_param" class="issue-link" data-issue-key="LU-21738"&gt;LU-21738&lt;/a&gt; returns -EINPROGRESS from &lt;tt&gt;mdt_trash_can_init()&lt;/tt&gt; only while &lt;tt&gt;mdt_postrecov()&lt;/tt&gt; is still to start the setup thread, that is when &lt;tt&gt;mdt_trash_init_on_startup&lt;/tt&gt; is set. With &lt;tt&gt;notcu&lt;/tt&gt; it is 0, so &lt;tt&gt;mdt_trash_can_init()&lt;/tt&gt; starts the setup thread and waits for it. The mount waits in &lt;tt&gt;lustre_process_log()&lt;/tt&gt;, so &lt;tt&gt;lod_prepare()&lt;/tt&gt; has not run yet and &lt;tt&gt;lod_initialized&lt;/tt&gt; is 0. Then &lt;tt&gt;lod_fld_lookup()&lt;/tt&gt; maps every FID to the local MDT, so the thread looks up &lt;tt&gt;.lustre/trash&lt;/tt&gt; (&lt;tt&gt;LU_TRASH_FID&lt;/tt&gt;, on MDT0000) in the local OSD of this MDT, does not find it, and retries with -ENOENT. No RPC is sent to MDT0000: the OSP import to it is FULL. &lt;tt&gt;lod_prepare()&lt;/tt&gt; only runs from &lt;tt&gt;mdt_prepare()&lt;/tt&gt; after the config log is processed, that is after this wait returns, so the mount never completes. MDT0000 has &lt;tt&gt;.lustre/trash&lt;/tt&gt; locally, so the local lookup finds it there.&lt;/p&gt;
 
 &lt;h3&gt;&lt;a name="Todecide"&gt;&lt;/a&gt;To decide&lt;/h3&gt;
 
@@ -55,11 +55,27 @@ mgc_process_log+0x664/0x870 [mgc]
                         <labels>
                     </labels>
                 <created>Mon, 28 Dec 2026 07:35:55 +0000</created>
-                <updated>Mon, 28 Dec 2026 07:36:02 +0000</updated>
+                <updated>Tue, 29 Dec 2026 01:51:31 +0000</updated>
                                                                                 <due />
                             <votes>0</votes>
                                     <watches>1</watches>
-                                                                                <issuelinks>
+                                                                            <comments>
+                            <comment id="510464" author="emoly.liu" created="Tue, 29 Dec 2026 01:51:31 +0000">&lt;p&gt;Corrected the cause in the description. The trash setup thread does not reach MDT0000 through OSP: the mount waits in the config log processing before &lt;tt&gt;lod_prepare()&lt;/tt&gt;, so &lt;tt&gt;lod_initialized&lt;/tt&gt; is 0 and &lt;tt&gt;lod_fld_lookup()&lt;/tt&gt; maps &lt;tt&gt;LU_TRASH_FID&lt;/tt&gt; to the local MDT. The lookup in the local OSD then fails with -ENOENT on every retry. A trace of the hung &lt;tt&gt;notcu&lt;/tt&gt; mount on MDT0001 shows this, with the OSP import to MDT0000 FULL and no RPC sent:&lt;/p&gt;
+
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;mdt_trash_init()
+  mdt_object_find([0x200000002:0x4:0x0])
+    lod_object_init()
+      lod_fld_lookup()          rc = 0 (local MDT)
+    osd_fid_lookup()            local OI, not found
+mdt_trash_init() leaving via put_parent: rc = -2
+mdt_trash_setup_thread(): lustre-MDT0001: Trash dir not ready: rc = -2
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;The comment in &lt;tt&gt;mdt_trash_setup_thread()&lt;/tt&gt; ("the other MDTs reach it through OSP and get -ENOENT until MDT0000 is up") does not fit this case either: MDT0000 is up here.&lt;/p&gt;</comment>
+                    </comments>
+                <issuelinks>
                             <issuelinktype id="10011">
                     <name>Related</name>
                                             <outwardlinks description="is related to ">

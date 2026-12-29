@@ -7,14 +7,14 @@ Branch:     master
 Status:     NEW
 Owner:      Qian Yingjin
 Created:    2024-07-17 03:53:37.000000000
-Updated:    2026-12-24 06:54:11.000000000
-Patch Set:  14
-Insertions: +1086
-Deletions:  -141
-Comments:   250 (29 unresolved)
+Updated:    2026-12-29 07:00:33.000000000
+Patch Set:  15
+Insertions: +1441
+Deletions:  -151
+Comments:   306 (35 unresolved)
 
 --- Labels ---
-  Code-Review: wc-checkpatch: -1; patrick bot: -1
+  Code-Review: (no votes)
   Patch-Lock: (no votes)
   Verified: Maloo: -1; jenkins: +1
 
@@ -28,50 +28,74 @@ LU-16897 ptlrpc: network layer sparse read optimization
 A bulk read of a sparse file sent every hole page from the server
 to the client as a page of zeros.
 
-Add the Network layer Sparse Read Optimization (NSRO).  The server
-does not send the hole pages of a read.  It sends a bitmap of the
-hole pages in the LNet header instead, and the client zeroes these
-pages by itself.
+Add network layer sparse read optimization (NSRO).  Describe hole
+pages in the LNet header instead of sending zeros.  Have the client
+zero those pages locally.
 
 LNet:
-- Add the message type LNET_MSG_SPUT.  It is a PUT with an
-  extended header, struct lnet_hdr_ext, after the LNet header.
-  The extension holds struct kiov_hole_bitmap, which has one bit
-  for each of the LNET_MAX_IOV (256) pages of an MD.  The size of
-  the other LNet messages does not change.
+- Add LNET_MSG_SPUT, a PUT with a variable-length lnet_hdr_ext.
+  Its size includes the 8-byte prefix.  Set LNETHDR_FL_BITMAP to
+  send a 48-byte extension with one bit per KIOV entry.  When all
+  LNET_MAX_IOV entries are holes, set LNETHDR_FL_FULLHOLE and
+  send only the prefix.  Keep the bitmap for shorter all-hole
+  replies since the sink MD can extend past EOF.
+- Check the flags and size before unpacking the extension in
+  socklnd and o2iblnd.  Carry the extension even in an o2iblnd
+  IMMEDIATE with no data so a short read keeps its length.
 - On the sender, the MD is built without the hole pages in its
   KIOV.  On the receiver, lnet_parse_sput() zeroes the hole pages
   and removes them from the KIOV of the matched MD.  The LND then
   transfers only the data pages.
-- Carry the extended header in the lo, socklnd and o2iblnd LNDs.
-  socklnd uses the new message type KSOCK_MSG_LNETEXT.  Other
-  LNDs do not support SPUT.
+- lnet_try_match_md() checks the hole bitmap of a received SPUT
+  against the MD that it matches, and drops a SPUT that does not
+  fit the MD or matches an MD that is used again.
+- Carry the extended header in the lo, socklnd and o2iblnd LNDs,
+  which set the new NI capability ni_sput.  socklnd uses the new
+  message type KSOCK_MSG_LNETEXT, and does not send a SPUT on a
+  V1.x connection.  Other LNDs do not support SPUT: LNet does not
+  give them a SPUT to send, and drops one that they receive.
+- Add LNetSparsePutCapable(), which is true for a peer on a local
+  network when every local NI has ni_sput.
 - Count the SPUT messages in the LNet statistics.  Accept "sput"
   as a message type of the LNet fault rules.
 
 PtlRPC and target:
 - Negotiate the feature between the client and the OST with
-  OBD_CONNECT2_SPARSE.
+  OBD_CONNECT2_SPARSE.  On each connect and reconnect, have the
+  client advertise it only if all local NIs support SPUT.  Check
+  with LNetSparsePutCapable(NULL) so the reply can arrive on any
+  local NI.
 - Add a struct hole_stat argument to obd_preprw(), dt_read_prep()
-  and dbo_read_prep().  osd-ldiskfs counts the hole pages of a
-  read in it.  osd-zfs and osd-wbcfs do not report the holes, so
-  their reads are sent as before.
+  and dbo_read_prep().  osd-ldiskfs counts in it the pages of a
+  read that are entirely in a hole.  A page with only some of its
+  blocks in a hole, when PAGE_SIZE is larger than the block size,
+  is sent as data.  osd-zfs and osd-wbcfs do not report the
+  holes, so their reads are sent as before.
 - tgt_brw_read() prepares a hole bitmap for each MD of the bulk
   with ptlrpc_prep_bulk_hole_bitmap() and marks the hole pages
   through the new add_sparse_kiov_frag() bulk operation.
+- Subtract the skipped hole bytes from the expected bulk length
+  so that a truncated transfer is still detected.
 - Add the target tunables nsro_enable and nsro_hole_kb, with man
   pages.  NSRO is disabled by default.  When it is enabled, a
   read uses it only if the read has at least nsro_hole_kb
-  (default 64) KiB of hole pages.
+  (default 64) KiB of hole pages.  nsro_hole_kb can not be less
+  than one page.
 
 NSRO is not used in the following cases.  The server then sends
 the read as before, with the hole pages zeroed:
 - A short I/O read.
+- A read with bulk protection (rq_pack_bulk).  The protected bulk
+  must include the hole pages.
 - A read into RDMA-only (GPU) pages, which the client marks with
   OBD_BRW_RDMA_ONLY.  The client can not zero the hole pages in
   such memory by CPU.  LNet also drops a SPUT message that
   matches a P2PDMA MD.
 - The client and the server have a different PAGE_SIZE.
+- The server has an LNet interface of an LND that does not
+  support SPUT, or reaches the client through a router, which
+  may not support it.  nsro_enable can not be set either while
+  the server has such an interface.
 
 A different PAGE_SIZE on the client and the server is not
 supported at present.  Each bit of the hole bitmap stands for
@@ -80,9 +104,17 @@ its own pages, so both must use the same page size.
 tgt_read_nsro_enabled() compares the page size that the client
 reported at connect time with the page size of the server.
 
-Add sanity test_880a and test_880b.
+Add sanity tests 880a and 880b for all-hole and mixed reads.
+Compare the data with NSRO off and on, and check the SPUT count,
+including fallback for bulk security and different page sizes.
 
+Test-Parameters: testlist=sanity serverversion=2.16
+Test-Parameters: testlist=sanity clientversion=2.16
+Test-Parameters: testlist=sanity clientarch=aarch64 serverarch=aarch64
+Test-Parameters: testlist=sanity-flr clientarch=aarch64 serverarch=aarch64
+Test-Parameters: testlist=sanity env=SHARED_KEY=true
 Signed-off-by: Qian Yingjin <qian@ddn.com>
+Assisted-by: auggie:GPT-6.3 Astra ltvm llm_code_and_review_tools
 Change-Id: I9c3b4c74fd8762a8040741e77f11efd031e6145a
 
 --- Review History ---
@@ -2585,3 +2617,211 @@ Patch Set 14: Code-Review-1
 
 This change cannot be cherry-picked to master.
 Please rebase the change locally and upload the rebased commit for review.
+
+--- Message (Qian Yingjin, 2026-12-29 03:54:04.000000000) ---
+Uploaded patch set 15.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-29 03:57:17.000000000) ---
+Patch Set 15:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-29 03:58:06.000000000) ---
+Patch Set 15:
+
+(23 comments)
+
+24 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-29 04:19:41.000000000) ---
+Patch Set 15: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140937/ : SUCCESS
+
+--- Message (Maloo, 2026-12-29 04:21:07.000000000) ---
+Patch Set 15: Verified-1
+
+### NOTE: This patch received a -1 score because there are untestable Enforced sessions
+
+#### The following sessions will be run for Build 140937 (patch #15):
+
+#### Enforced:
+
+- review-ldiskfs on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-zfs on el8.10-x86_64/el8.10-x86_64/zfs/zfs
+
+- review-dne-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-ldiskfs-arm on el8.10-x86_64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el8.10-x86_64/el8.10-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs on el8.10-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-subtest-change on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-subtest-change on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- custom on el9.4-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- custom on el9.8-x86_64/el9.4-x86_64/ldiskfs/ldiskfs
+
+- custom on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+#### Optional:
+
+- review-dne-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-3 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-5 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-7 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-2 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-4 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-zfs-part-6 on el9.8-x86_64/el9.8-x86_64/zfs/zfs
+
+- review-dne-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-4 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-zfs-part-1 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-3 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-5 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-zfs-part-7 on el10.2-x86_64/el10.2-x86_64/zfs/zfs
+
+- review-dne-ipv6 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-part-9 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el9.8-x86_64/el9.8-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-1 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-dne-selinux-ssk-part-2 on el10.2-x86_64/el10.2-x86_64/ldiskfs/ldiskfs
+
+- review-ldiskfs-ubuntu on el8.10-x86_64/ubuntu2604-x86_64/ldiskfs/ldiskfs
+
+#### The following sessions were skipped because they are untestable:
+
+#### Untestable Enforced:
+
+- Test-Parameters line #3: custom on el9.8-aarch64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+  - server: el9.8 - aarch64 | lustre-reviews #140937
+
+- Test-Parameters line #4: custom on el9.8-aarch64/rocky9.8-aarch64/ldiskfs/ldiskfs
+
+  - server: el9.8 - aarch64 | lustre-reviews #140937
+
+#### Supported build configurations for lustre-reviews #140937:
+
+#### Clients
+
+  - rocky9.8   - aarch64 - inkernel
+
+  - el10.2     - x86_64  - inkernel
+
+  - el10.3     - x86_64  - inkernel
+
+  - el8.10     - x86_64  - inkernel
+
+  - el9.8      - x86_64  - inkernel
+
+  - el9.9      - x86_64  - inkernel
+
+  - rocky9.8   - x86_64  - inkernel
+
+  - sles15sp7  - x86_64  - inkernel
+
+  - ubuntu2404 - x86_64  - inkernel
+
+  - ubuntu2604 - x86_64  - inkernel
+
+#### Servers
+
+  - el10.2 - x86_64 - inkernel
+
+  - el10.3 - x86_64 - inkernel
+
+  - el8.10 - x86_64 - inkernel
+
+  - el9.8  - x86_64 - inkernel
+
+  - el9.9  - x86_64 - inkernel
+
+---
+
+Maloo Test Queue: https://testing.whamcloud.com/test_queue?jobs=lustre-reviews&builds=140937&commit=Apply+Filter
+
+Maloo Results: https://testing.whamcloud.com/test_sessions/related?jobs=lustre-reviews&builds=140937#redirect
+
+--- Message (Gerrit AI review for Lustre, 2026-12-29 04:39:28.000000000) ---
+Patch Set 15:
+
+(6 comments)
+
+AI code review results below, please doublecheck
+
+Mostly good. I traced the SPUT send/receive paths, the bulk length accounting and the osd-ldiskfs zeroing and found no correctness problems. There are a few minor/style items inline. None of them needs a re-spin; they can be picked up on the next refresh.
+
+--- Message (Qian Yingjin, 2026-12-29 07:00:33.000000000) ---
+Patch Set 15:
+
+(27 comments)
