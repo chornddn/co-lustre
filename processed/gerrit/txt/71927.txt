@@ -7,17 +7,17 @@ Branch:     master
 Status:     NEW
 Owner:      Jinshan Xiong
 Created:    2026-12-01 19:11:25.000000000
-Updated:    2026-12-24 05:57:45.000000000
-Patch Set:  7
-Insertions: +294
-Deletions:  -18
-Comments:   44 (9 unresolved)
+Updated:    2026-12-28 20:34:23.000000000
+Patch Set:  8
+Insertions: +309
+Deletions:  -20
+Comments:   45 (10 unresolved)
 Hashtags:   pw_shepherd
 
 --- Labels ---
-  Code-Review: Chris Horn: +1
+  Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: Maloo: +1; jenkins: +1
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Gerrit AI review for Lustre, patrick bot, Chirag Pandya
@@ -26,92 +26,43 @@ Hashtags:   pw_shepherd
 --- Commit Message ---
 LU-21382 o2iblnd: drain active transfers on HCA removal
 
-When the RDMA core removes an HCA (for example, during VF live
-migration or hot-unplug), kiblnd_hca_remove() queued device teardown
-and closed all connections immediately while RDMA bulk transfers and
-messages were still active on the live HCA:
-- In-flight bulk PUT_REQ/GET_REQ transfers aborted with
-  -ECONNABORTED, causing server OST threads to hit bulk transfer
-  timeouts (up to 100 s) and stalling client I/O.
-- Once kiblnd_dev_drop_hdev() tore down tx pools, kiblnd_send()
-  failed tx allocation with -ENOMEM.  Because lnet_ni_send() sets
-  msg_no_resend on a negative lnd_send() return, Multi-Rail LNet
-  could not resend unpinned traffic (such as LDLM blocking ASTs)
-  onto an alternate NI, risking client eviction.
-- lnet_mark_ping_buffer_for_update() ran only after connections
-  closed, delaying Multi-Rail peer failover.
+When the RDMA core removed an HCA (such as during VF live
+migration or hot-unplug), kiblnd_hca_remove() queued teardown and
+closed connections immediately while transfers were still active.
+In-flight bulk transfers aborted with -ECONNABORTED, tx allocation
+failed with -ENOMEM (preventing Multi-Rail LNet resends), and
+lnet_mark_ping_buffer_for_update() ran only after connections
+closed.
 
-Drain active transfers cleanly in kiblnd_hca_remove() before tearing
-down pools and connections:
-- Mark each matching hdev ibh_removed = 1 (and ibh_draining = 1 when
-  pinned on the held list) and mark its NIs fatal immediately.  Update
-  the LNet ping buffer up front so Multi-Rail peers shift new traffic
-  onto alternate NIs right away, and refresh it again once after
-  kiblnd_close_hca_conns() because draining ACK/REPLY traffic can
-  reset a peer's lpni_ns_status to UP and clean disconnect skips
-  lnet_notify().  Also skip flipping ni_status to UP in
-  lnet_inc_ni_healthv() while ni_fatal_error_on is set so a draining
-  completion cannot overwrite the live ping target back to UP.
-- Guard kiblnd_dev_can_failover(), kiblnd_dev_failover() (at entry
-  and again under write kib_global_lock before swapping ibd_hdev),
-  and kiblnd_startup() with ibh_draining so the failover thread does
-  not drop TX/FMR pools mid-drain.
-- Stop starting new transfers once kiblnd_dev_hca_gone_locked() is
-  true (checked in kiblnd_send() and re-checked under kib_global_lock
-  in kiblnd_launch_tx(), including its open-connection branches): fail
-  new PUT/GET and routed sends (and failed tx allocations when the HCA
-  is gone) with LNET_MSG_STATUS_LOCAL_DROPPED / -ENETDOWN so draining
-  cannot livelock and Multi-Rail LNet resends unpinned messages on
-  another NI.  For optimized GETs (tx_lntmsg[1] != NULL), fail_down
-  sets LNET_MSG_STATUS_LOCAL_ERROR so LNet does not resend the request
-  while finalizing the paired reply.  Allow non-routed ACK/REPLY
-  responses to finish on open connections, and refuse new active and
-  passive connects.
-- In kiblnd_count_hca_busy_conns(), skip unpinned dying hdevs without
-  ibh_draining (avoiding a race with kiblnd_hdev_destroy() freeing
-  ibh_bounce_pool) and check bp_inflight, all four connection tx
-  queues, ibc_early_rxs, and ibc_scheduled/ibc_sched_active under
-  ibs_lock.
-- In kiblnd_hca_drain(), return immediately when no established
-  connections exist; otherwise wait for IBLND_HCA_DRAIN_QUIET_MS
-  (20 ms) of consecutive quiet so returning LNET_MSG_ACKs after
-  PUT_DONE arrive before QP close, bounded by IBLND_HCA_DRAIN_TIMEOUT
-  (5 s).  Then clear ibh_draining, queue failover, and close conns.
+Drain active transfers in kiblnd_hca_remove() before dropping pools
+and closing connections:
+- Mark matching hdevs ibh_removed and ibh_draining, mark their NIs
+  fatal, and update the LNet ping buffer up front (keeping
+  lnet_inc_ni_healthv() from resetting a fatal NI back to UP) and
+  once more after kiblnd_close_hca_conns().
+- Hold off kiblnd_dev_failover() and kiblnd_startup() failover
+  queueing while ibh_draining is set.
+- Reject new non-response sends and connects once the HCA is gone
+  (via lockless ibd_hca_gone in kiblnd_send(), re-checked under
+  kib_global_lock in kiblnd_launch_tx()) with
+  LNET_MSG_STATUS_LOCAL_DROPPED / -ENETDOWN so Multi-Rail can
+  resend unpinned traffic, while letting non-routed ACK/REPLY
+  responses finish on open connections.
+- Poll active connections and bounce pools in kiblnd_hca_drain()
+  until 20 ms of quiet (up to 5 s).  Then kiblnd_hca_remove()
+  clears ibh_draining, queues failover, and closes connections.
 
-Tested with the companion ptlrpc bulk-abort patch using 5-minute
-time-based fio runs (direct=1, libaio, iodepth=16,
-max_rpcs_in_flight=32, 4x 4 MiB seq write + 4x 4 MiB seq read +
-1 MiB randrw) across 3 live OSS HCA unbind/rebind cycles per run
-(10 s, 15 s, 10 s away; 12 cycles and 7.68 TiB timed I/O total,
-0 I/O errors, 0 100 s bulk timeouts):
-
-- Intel irdma RoCEv2 OSS/client pair (2 OSTs, 16 fio jobs, 64 GiB
-  pre-filled working set, auxiliary-bus unbind):
-  * o2ib-only: 1,774 GiB (907 GiB read + 867 GiB write; 6,053 MiB/s
-    avg incl. outages; 7.29-7.36 GiB/s steady state; max clat
-    25.82 s).  Drain finished in 21 / 21 / 21 ms (~1 ms active drain
-    + 20 ms quiet window, 0 conns busy); unbind 174 / 174 / 169 ms,
-    bind 4 ms (9-10 ms to ACTIVE).  Zero-BW stalls: 15 / 24 / 14 s.
-  * Multi-Rail (o2ib + tcp, UDSP preferring o2ib): 1,652 GiB
-    (833 GiB read + 819 GiB write; 5,640 MiB/s avg; 7.04-7.97 GiB/s
-    steady state).  Drain finished in 21 / 21 / 21 ms (~1 ms active
-    drain + 20 ms quiet window, 0 conns busy); unbind 181 / 178 /
-    174 ms, bind 4-5 ms (9-11 ms to ACTIVE).  Zero-BW stalls: 14 /
-    15 / 54 s (cycle 3 waited for the client RPC adaptive timeout of
-    55 s, then restored straight to 8.0 GiB/s).  Zero bulk fallback
-    to tcp (tcp sends 248 -> 421 vs 2.11M on o2ib).
-- 5-node virtual shmrdma cluster (2 OSSes, 8 OSTs, 2 clients, 24 fio
-  jobs, 96 GiB pre-filled working set striped -c -1):
-  * o2ib-only: 2,310 GiB combined (7,857 MiB/s avg; 8.88-9.30 GiB/s
-    steady state); unbind 179 / 172 / 171 ms, bind 12-21 ms; zero-BW
-    stalls 14 / 14 / 10 s; 0 errors.
-  * Multi-Rail (o2ib + tcp, UDSP preferring o2ib): 2,128 GiB combined
-    (7,236 MiB/s avg; 8.26-9.01 GiB/s steady state); unbind 149 /
-    186 / 187 ms, bind 11-21 ms; zero-BW stalls 15 / 20 / 9 s;
-    0 errors; zero bulk fallback to tcp (tcp sends 59 -> 188, recv
-    59 -> 63 vs 1.29M sends on o2ib).
-  * Separate shorter shmrdma runs with unwrapped D_NET logs measured
-    kiblnd_hca_drain() at 24 ms (o2ib-only) and 22 ms (Multi-Rail).
+Tested with the companion ptlrpc bulk-abort patch across 3 live OSS
+HCA unbind/rebind cycles under 5-minute fio direct I/O (16-job
+RoCEv2 pair and 24-job 5-node shmrdma cluster, 7.68 TiB total):
+- Before: active bulk transfers aborted with -ECONNABORTED and 100 s
+  timeouts (RoCEv2 avg dropped from ~8.1 GiB/s to 1.39 GiB/s
+  o2ib-only and 0.88 GiB/s Multi-Rail).
+- After: kiblnd_hca_drain() finished in 21 ms on RoCEv2 (22 to 24 ms
+  on shmrdma), unbind took 149 to 187 ms, 0 I/O errors, 0 100 s
+  timeouts, and 0 bulk fallback to tcp (RoCEv2 avg 6,053 MiB/s
+  o2ib-only and 5,640 MiB/s Multi-Rail, shmrdma avg 7,857 MiB/s
+  o2ib-only and 7,236 MiB/s Multi-Rail).
 
 Test-Parameters: nettype=o2ib testlist=sanity-lnet,sanity
 Fixes: 20d0e32f8dfe ("LU-6132 o2iblnd: release and rebuild an HCA on device removal")
@@ -351,3 +302,36 @@ Patch Set 7: Code-Review+1
 Patch Set 7:
 
 (1 comment)
+
+--- Message (Jinshan Xiong, 2026-12-28 19:54:52.000000000) ---
+Uploaded patch set 8.
+
+Outdated Votes:
+* Code-Review+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (wc-checkpatch, 2026-12-28 20:00:55.000000000) ---
+Patch Set 8:
+
+Looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-28 20:02:55.000000000) ---
+Patch Set 8:
+
+Code-wise looks good to me.
+
+--- Message (jenkins, 2026-12-28 20:20:57.000000000) ---
+Patch Set 8: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/140931/ : SUCCESS
+
+--- Message (Gerrit AI review for Lustre, 2026-12-28 20:34:23.000000000) ---
+Patch Set 8:
+
+(1 comment)
+
+AI code review results below, please doublecheck
+
+Looks good; one optional wording nit inline for whenever the patch is next refreshed, no need to re-spin for it. The drain path has no automated coverage in this patch. If Soft-RoCE is usable in the test setup, a sanity-lnet case that deletes the RDMA link under traffic and checks for no I/O errors would guard this behavior against regressions.
