@@ -1,0 +1,81 @@
+Change:     73696
+Subject:    LU-21727 ptlrpc: fix throttled resend locking and wakeup
+Link:       https://review.whamcloud.com/c/fs/lustre-release/+/73696
+Change-Id:  I38aa6cdba9075a1f70fe781f7ad3c2f1415c5bd8
+Project:    fs/lustre-release
+Branch:     master
+Status:     NEW
+Owner:      Chirag Pandya
+Created:    2026-12-30 08:01:20.000000000
+Updated:    2026-12-30 08:06:45.000000000
+Patch Set:  1
+Insertions: +152
+Deletions:  -17
+Comments:   0 (0 unresolved)
+
+--- Labels ---
+  Code-Review: (no votes)
+  Patch-Lock: (no votes)
+  Verified: (no votes)
+
+--- Reviewers ---
+  REVIEWER: Chris Davis
+
+--- Commit Message ---
+LU-21727 ptlrpc: fix throttled resend locking and wakeup
+
+The network-error resend throttle branch added by LU-13984 in
+ptlrpc_check_set() has two coupled defects:
+
+1. Stalled wakeup and busy-looping: throttling sets req->rq_resend = 1
+   while leaving req->rq_timedout = 1, without advancing req->rq_sent
+   or setting force_timer_recalc = 1.  ptlrpc_set_next_timeout() skips
+   req->rq_timedout before checking (rq_phase == RQ_PHASE_RPC &&
+   rq_resend), returning 0 when no other request needs a timer and
+   leaving ptlrpcd() in wait_woken(..., MAX_SCHEDULE_TIMEOUT) or on a
+   stale cached timeout.  Because req->rq_sent is not advanced,
+   wakeups during the same second also re-enter the throttle branch
+   repeatedly instead of waiting for the 1s delay.
+
+2. Unlocked bitfield write: setting req->rq_resend = 1 under only
+   imp->imp_lock instead of req->rq_lock races on the shared 32-bit
+   client flags word in struct ptlrpc_request with rq_lock-protected
+   updates from events.c callbacks and abort/interrupt paths.
+
+In ptlrpc_check_set(), throttle only when req->rq_net_err &&
+req->rq_timedout && !req->rq_resend and now < req->rq_sent + 1.  Drop
+imp->imp_lock, set req->rq_resend = 1, req->rq_waiting = 0, and
+req->rq_sent = now + 1 under req->rq_lock, and set
+force_timer_recalc = 1.  Advancing rq_sent reuses the delayed-resend
+skip at the top of ptlrpc_check_set(), !req->rq_resend prevents
+re-throttling once now reaches rq_sent, and keeping rq_timedout = 1
+until ptl_send_rpc() clears the flags avoids double-expiry on a late
+client_bulk_callback().  In ptlrpc_set_next_timeout(), skip
+req->rq_timedout only when !(req->rq_phase == RQ_PHASE_RPC &&
+req->rq_resend) so throttled requests schedule a 1s wakeup.
+
+Add sanity subtest 224e to fail outgoing PUTs with LNet drop rules
+under concurrent writes and verify ptlrpcd() does not busy-loop on
+throttled requests.
+
+Test-Parameters: testlist=sanity env=ONLY=224e,ONLY_REPEAT=3
+Fixes: 4103527c1c9b ("LU-13984 ptlrpc: throttle RPC resend if network error")
+Co-developed-by: Chris Davis <chrd@google.com>
+Signed-off-by: Chris Davis <chrd@google.com>
+Signed-off-by: Chirag Pandya <cpio@google.com>
+Change-Id: I38aa6cdba9075a1f70fe781f7ad3c2f1415c5bd8
+
+--- Review History ---
+
+--- Message (Chirag Pandya, 2026-12-30 08:01:20.000000000) ---
+Uploaded patch set 1.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-30 08:05:04.000000000) ---
+Patch Set 1:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-30 08:06:45.000000000) ---
+Patch Set 1:
+
+Looks good to me.
