@@ -1,0 +1,59 @@
+Key:        LU-21787
+Summary:    target: replayed multi-transaction write is lost after a second crash
+Link:       https://jira.whamcloud.com/browse/LU-21787
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Hiroshi Nishida
+Created:    Tue, 29 Dec 2026 22:56:20 +0000
+Updated:    Wed, 30 Dec 2026 00:09:21 +0000
+
+--- Description ---
+A write can be lost if the server crashes twice, although the write had returned to the application.
+
+Cause
+
+A write that does not fit in one transaction is restarted in another one (th_restart_tran in osd_ldiskfs_map_inode_pages()). One example is an RPC with more than 100 new extents.
+
+In replay, tgt_last_rcvd_update() uses the transno of the request for each of these transactions. When the first one commits, last_committed covers the request, and the client drops it from its replay list. If the server crashes again before the last transaction commits, nobody sends the rest of the write again.
+
+In normal operation each transaction gets a new transno and the reply has the last one, so only replay is affected.
+
+How to reproduce
+
+ldiskfs OST, one client:
+
+	Write 256 pieces of 4 KiB with a 4 KiB hole after each one. This is one RPC with 256 extents. Do not sync.
+
+	Reset the OSS before the write commits.
+
+	Mount the OST again with fail_loc=0x1e1 (OBD_FAIL_OFD_COMMITRW_DELAY) and fail_val=3. This gives a 3 second delay before each transaction of the replayed write.
+
+	When the second transaction is waiting, sync the OSS and reset it again.
+
+	Mount the OST, wait for recovery, and read the file.
+
+Result on master: 156 of 256 pieces are lost (100 to 255), and sync on the client returns no error. In the second recovery replayed_requests is 0.
+
+If the second reset comes before the first transaction commits, the write is replayed again and nothing is lost.
+
+Fix
+
+Record only the last transaction of the write in last_rcvd or reply_data. I have a patch.
+
+Tested on ldiskfs only. ZFS was not tested.
+
+--- Comment (gerrit, Wed, 30 Dec 2026 00:09:21 +0000) ---
+"Hiroshi Nishida " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73657
+
+Subject: LU-21787 target: record only last transaction of a write
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 6c59fd7bb45c272d30c018082ec5b2d4c4b06f73

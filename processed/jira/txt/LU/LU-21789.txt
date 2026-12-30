@@ -1,0 +1,181 @@
+Key:        LU-21789
+Summary:    DNE: reduce the cost of metadata operations across MDTs
+Link:       https://jira.whamcloud.com/browse/LU-21789
+Type:       Improvement
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Artem Blagodarenko
+Created:    Tue, 29 Dec 2026 23:45:33 +0000
+Updated:    Tue, 29 Dec 2026 23:47:22 +0000
+Links:      Related: is related to  LU-20808
+
+--- Description ---
+On master (v2_17_90-65-ga48467463c, 2 and 4 MDTs, ldiskfs, TCP) metadata operations that involve two MDTs cost 3 to 16 times the same operation on one MDT (p50, A/B runs on the same hosts):
+
+Operation
+same MDT
+other MDT
+ratio
+
+cold stat
+70 us
+1,122 us
+16x
+
+mkdir
+506 us
+2,853 us
+5.6x
+
+rmdir
+454 us
+1,927 us
+4.2x
+
+rename
+1,389 us
+4,507 us
+3.2x
+
+ls -l, per directory entry
+~545 us
+~1,495 us
+2.7x
+
+Causes found:
+
+	mkdir under a remote parent makes 11 synchronous MDT-to-MDT RPCs. One of the 3 name lookups is redundant (sp_cr_lookup, LU-15830). The parent's attributes and xattrs are read again after every lock because the OSP cache of the remote parent is dropped. Commit-on-share and journal syncs were measured and are not the cause.
+
+	Statahead does not prefetch entries whose inode is on another MDT (-EREMOTE since LU-11681), and one such entry in a batched getattr cancels the rest of the batch (-ECANCELED).
+
+	ls -l of a directory pays one IT_GETXATTR enqueue for system.posix_acl_default, which statahead does not cover; non-directories were also asked for a default ACL.
+
+	With the default statahead settings only two batches are in flight and the reader waits for a whole batch.
+
+	rename orders its two parent locks by FID, so it can lock a stripe of a striped subdirectory before the parent. With an rmdir of that subdirectory and readers of the parent this is a three-party deadlock; it is the hang racer hits on master (rename in mdt_lock_two_dirs(), unlink in mdt_object_stripes_lock()). Reproduced 3 of 3 times within 180 s.
+
+Patches under this ticket (each with its measured effect in the commit message):
+
+	mdt: no third lookup for mkdir under a remote parent (remote mkdir -5.2%)
+
+	llite: no default ACL lookup for non-directories
+
+	mdt: tell the client a directory has no default ACL (local ls -l ~550 -> ~180 us per entry)
+
+	lmv: statahead of entries on another MDT (remote ls -l 1,481 -> 603 us per entry)
+
+	lmv: batch phase 2 of remote statahead per MDT
+
+	mdt: batched statahead of entries on another MDT (MDS requests per entry 3.0 -> 1.0, with the ACL changes 0.01)
+
+	llite: keep several statahead batches in flight (remote ls -l 508 -> 231 us)
+
+	mdt: rename locks the ancestor parent first (deadlock 0 of 12 runs; no cost for sibling renames, -7.6% for renames into stripes of a striped subdirectory)
+
+Related: LU-20808 (fewer cross-MDT RPCs), LU-11681, LU-15830, LU-21743.
+
+--- Comment (gerrit, Tue, 29 Dec 2026 23:47:22 +0000) ---
+"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73655
+
+Subject: LU-21789 mdt: rename locks the ancestor parent first
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: ca481d94559ed0abb6c6a998add9a21e64de0a38
+
+--- Comment (gerrit, Tue, 29 Dec 2026 23:47:16 +0000) ---
+"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73654
+
+Subject: LU-21789 llite: keep several statahead batches in flight
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: a9befc9219df48d5e93493f6ce9c7876da97ef9b
+
+--- Comment (gerrit, Tue, 29 Dec 2026 23:47:12 +0000) ---
+"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73653
+
+Subject: LU-21789 mdt: batched statahead of entries on another MDT
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 491118041f843ffa86047318158b19dcb4f47e32
+
+--- Comment (gerrit, Tue, 29 Dec 2026 23:47:11 +0000) ---
+"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73652
+
+Subject: LU-21789 lmv: batch phase 2 of remote statahead per MDT
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 9a64e147bb5d1de4fcadae0d44e9602328ba126c
+
+--- Comment (gerrit, Tue, 29 Dec 2026 23:47:10 +0000) ---
+"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73651
+
+Subject: LU-21789 lmv: statahead of entries on another MDT
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 8721c628b049dfc49023c6bd128b63a193642f40
+
+--- Comment (gerrit, Tue, 29 Dec 2026 23:47:04 +0000) ---
+"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73650
+
+Subject: LU-21789 mdt: tell the client a directory has no default ACL
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 8004147b619702607be3bdaeb6fbf03350cedbdf
+
+--- Comment (gerrit, Tue, 29 Dec 2026 23:47:04 +0000) ---
+"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73649
+
+Subject: LU-21789 llite: no default ACL lookup for non-directories
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: 2d64598b3fe8e80095a69b93ea32a0abc7fad4ee
+
+--- Comment (gerrit, Tue, 29 Dec 2026 23:46:58 +0000) ---
+"Artem Blagodarenko " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73648
+
+Subject: LU-21789 mdt: no third lookup for mkdir under a remote parent
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: b2e989e82b098298b30c54e2b87b5ef583c92c3a

@@ -1,0 +1,182 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21789] DNE: reduce the cost of metadata operations across MDTs</title>
+                <link>https://jira.whamcloud.com/browse/LU-21789</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;On master (v2_17_90-65-ga48467463c, 2 and 4 MDTs, ldiskfs, TCP) metadata operations that involve two MDTs cost 3 to 16 times the same operation on one MDT (p50, A/B runs on the same hosts):&lt;/p&gt;
+
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;Operation&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;same MDT&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;other MDT&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;ratio&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;cold stat&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;70 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;1,122 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;16x&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;mkdir&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;506 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;2,853 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;5.6x&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;rmdir&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;454 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;1,927 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;4.2x&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;rename&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;1,389 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;4,507 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;3.2x&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;ls -l, per directory entry&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;~545 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;~1,495 us&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;2.7x&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;p&gt;Causes found:&lt;/p&gt;
+&lt;ol&gt;
+	&lt;li&gt;mkdir under a remote parent makes 11 synchronous MDT-to-MDT RPCs. One of the 3 name lookups is redundant (sp_cr_lookup, &lt;a href="https://jira.whamcloud.com/browse/LU-15830" title="distribute mkdir should lookup target name" class="issue-link" data-issue-key="LU-15830"&gt;&lt;del&gt;LU-15830&lt;/del&gt;&lt;/a&gt;). The parent's attributes and xattrs are read again after every lock because the OSP cache of the remote parent is dropped. Commit-on-share and journal syncs were measured and are not the cause.&lt;/li&gt;
+	&lt;li&gt;Statahead does not prefetch entries whose inode is on another MDT (-EREMOTE since &lt;a href="https://jira.whamcloud.com/browse/LU-11681" title="sanity test 65i fails with  'find /mnt/lustre failed' " class="issue-link" data-issue-key="LU-11681"&gt;&lt;del&gt;LU-11681&lt;/del&gt;&lt;/a&gt;), and one such entry in a batched getattr cancels the rest of the batch (-ECANCELED).&lt;/li&gt;
+	&lt;li&gt;ls -l of a directory pays one IT_GETXATTR enqueue for system.posix_acl_default, which statahead does not cover; non-directories were also asked for a default ACL.&lt;/li&gt;
+	&lt;li&gt;With the default statahead settings only two batches are in flight and the reader waits for a whole batch.&lt;/li&gt;
+	&lt;li&gt;rename orders its two parent locks by FID, so it can lock a stripe of a striped subdirectory before the parent. With an rmdir of that subdirectory and readers of the parent this is a three-party deadlock; it is the hang racer hits on master (rename in mdt_lock_two_dirs(), unlink in mdt_object_stripes_lock()). Reproduced 3 of 3 times within 180 s.&lt;/li&gt;
+&lt;/ol&gt;
+
+
+&lt;p&gt;Patches under this ticket (each with its measured effect in the commit message):&lt;/p&gt;
+&lt;ul&gt;
+	&lt;li&gt;mdt: no third lookup for mkdir under a remote parent (remote mkdir -5.2%)&lt;/li&gt;
+	&lt;li&gt;llite: no default ACL lookup for non-directories&lt;/li&gt;
+	&lt;li&gt;mdt: tell the client a directory has no default ACL (local ls -l ~550 -&amp;gt; ~180 us per entry)&lt;/li&gt;
+	&lt;li&gt;lmv: statahead of entries on another MDT (remote ls -l 1,481 -&amp;gt; 603 us per entry)&lt;/li&gt;
+	&lt;li&gt;lmv: batch phase 2 of remote statahead per MDT&lt;/li&gt;
+	&lt;li&gt;mdt: batched statahead of entries on another MDT (MDS requests per entry 3.0 -&amp;gt; 1.0, with the ACL changes 0.01)&lt;/li&gt;
+	&lt;li&gt;llite: keep several statahead batches in flight (remote ls -l 508 -&amp;gt; 231 us)&lt;/li&gt;
+	&lt;li&gt;mdt: rename locks the ancestor parent first (deadlock 0 of 12 runs; no cost for sibling renames, -7.6% for renames into stripes of a striped subdirectory)&lt;/li&gt;
+&lt;/ul&gt;
+
+
+&lt;p&gt;Related: &lt;a href="https://jira.whamcloud.com/browse/LU-20808" title="Reduce DNE Cross-MDT RPCs for DNE operation" class="issue-link" data-issue-key="LU-20808"&gt;LU-20808&lt;/a&gt; (fewer cross-MDT RPCs), &lt;a href="https://jira.whamcloud.com/browse/LU-11681" title="sanity test 65i fails with  'find /mnt/lustre failed' " class="issue-link" data-issue-key="LU-11681"&gt;&lt;del&gt;LU-11681&lt;/del&gt;&lt;/a&gt;, &lt;a href="https://jira.whamcloud.com/browse/LU-15830" title="distribute mkdir should lookup target name" class="issue-link" data-issue-key="LU-15830"&gt;&lt;del&gt;LU-15830&lt;/del&gt;&lt;/a&gt;, &lt;a href="https://jira.whamcloud.com/browse/LU-21743" title="lod: &amp;quot;lfs mkdir -c -1&amp;quot; sets a default LMV that stripes every subdirectory on one MDT (regression from LU-18891)" class="issue-link" data-issue-key="LU-21743"&gt;LU-21743&lt;/a&gt;.&lt;/p&gt;</description>
+                <environment />
+        <key id="101809">LU-21789</key>
+            <summary>DNE: reduce the cost of metadata operations across MDTs</summary>
+                <type id="4" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11310&amp;avatarType=issuetype">Improvement</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="wc-triage">WC Triage</assignee>
+                                    <reporter username="ablagodarenko">Artem Blagodarenko</reporter>
+                        <labels>
+                    </labels>
+                <created>Tue, 29 Dec 2026 23:45:33 +0000</created>
+                <updated>Tue, 29 Dec 2026 23:47:22 +0000</updated>
+                                                                                <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="510529" author="gerrit" created="Tue, 29 Dec 2026 23:47:22 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73655" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73655&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21789" title="DNE: reduce the cost of metadata operations across MDTs" class="issue-link" data-issue-key="LU-21789"&gt;LU-21789&lt;/a&gt; mdt: rename locks the ancestor parent first&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: ca481d94559ed0abb6c6a998add9a21e64de0a38&lt;/p&gt;</comment>
+                            <comment id="510528" author="gerrit" created="Tue, 29 Dec 2026 23:47:16 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73654" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73654&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21789" title="DNE: reduce the cost of metadata operations across MDTs" class="issue-link" data-issue-key="LU-21789"&gt;LU-21789&lt;/a&gt; llite: keep several statahead batches in flight&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: a9befc9219df48d5e93493f6ce9c7876da97ef9b&lt;/p&gt;</comment>
+                            <comment id="510527" author="gerrit" created="Tue, 29 Dec 2026 23:47:12 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73653" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73653&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21789" title="DNE: reduce the cost of metadata operations across MDTs" class="issue-link" data-issue-key="LU-21789"&gt;LU-21789&lt;/a&gt; mdt: batched statahead of entries on another MDT&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 491118041f843ffa86047318158b19dcb4f47e32&lt;/p&gt;</comment>
+                            <comment id="510526" author="gerrit" created="Tue, 29 Dec 2026 23:47:11 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73652" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73652&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21789" title="DNE: reduce the cost of metadata operations across MDTs" class="issue-link" data-issue-key="LU-21789"&gt;LU-21789&lt;/a&gt; lmv: batch phase 2 of remote statahead per MDT&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 9a64e147bb5d1de4fcadae0d44e9602328ba126c&lt;/p&gt;</comment>
+                            <comment id="510525" author="gerrit" created="Tue, 29 Dec 2026 23:47:10 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73651" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73651&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21789" title="DNE: reduce the cost of metadata operations across MDTs" class="issue-link" data-issue-key="LU-21789"&gt;LU-21789&lt;/a&gt; lmv: statahead of entries on another MDT&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 8721c628b049dfc49023c6bd128b63a193642f40&lt;/p&gt;</comment>
+                            <comment id="510524" author="gerrit" created="Tue, 29 Dec 2026 23:47:04 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73650" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73650&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21789" title="DNE: reduce the cost of metadata operations across MDTs" class="issue-link" data-issue-key="LU-21789"&gt;LU-21789&lt;/a&gt; mdt: tell the client a directory has no default ACL&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 8004147b619702607be3bdaeb6fbf03350cedbdf&lt;/p&gt;</comment>
+                            <comment id="510523" author="gerrit" created="Tue, 29 Dec 2026 23:47:04 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73649" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73649&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21789" title="DNE: reduce the cost of metadata operations across MDTs" class="issue-link" data-issue-key="LU-21789"&gt;LU-21789&lt;/a&gt; llite: no default ACL lookup for non-directories&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: 2d64598b3fe8e80095a69b93ea32a0abc7fad4ee&lt;/p&gt;</comment>
+                            <comment id="510522" author="gerrit" created="Tue, 29 Dec 2026 23:46:58 +0000">&lt;p&gt;"Artem Blagodarenko &amp;lt;ablagodarenko@thelustrecollective.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73648" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73648&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21789" title="DNE: reduce the cost of metadata operations across MDTs" class="issue-link" data-issue-key="LU-21789"&gt;LU-21789&lt;/a&gt; mdt: no third lookup for mkdir under a remote parent&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: b2e989e82b098298b30c54e2b87b5ef583c92c3a&lt;/p&gt;</comment>
+                    </comments>
+                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="99508">LU-20808</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i0772f:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>
