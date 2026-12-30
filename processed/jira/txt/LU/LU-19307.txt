@@ -8,22 +8,37 @@ Resolution: Unresolved
 Assignee:   Keguang Xu
 Reporter:   Keguang Xu
 Created:    Thu, 28 Aug 2025 09:27:14 +0000
-Updated:    Tue, 29 Dec 2026 12:48:17 +0000
+Updated:    Wed, 30 Dec 2026 03:34:13 +0000
 Labels:     medium
 Links:      Related: is related to  LU-7266; Related: is related to  LU-11509
 
 --- Description ---
-Fast reads serve data from the client page cache and do not match or refresh the OSC extent lock. A file that stays open and is read only from cache therefore looks idle to the client lock LRU. After lru_max_age the unused extent lock is cancelled, the pages covered by that lock are discarded, and the next read has to fetch the data from the OST again.
+Fast reads serve data from the client page cache and do not match or refresh the OSC extent lock.  A file that stays open and is read only from cache therefore looks idle to the client lock LRU.  The unused extent lock is cancelled after lru_max_age, or earlier when a scan of many other files fills the LRU.  The pages covered by that lock are discarded, and the next read has to fetch the data from the OST again.
 
-This is the remaining gap after LU-11509. That ticket replaced the client lock LRU with LFRU, but LFRU still scores a lock only when the lock itself is used. Cached reads never take that path.
+This is the remaining gap after LU-11509.  That ticket replaced the client lock LRU with LFRU, but LFRU still scores a lock only when the lock itself is used.  Cached reads never take that path.  A single sequential read() of a large file can also raise the score many times and make the lock privileged, after which it does not age.
 
-Record the time of the last fast read on the top cl_object_header, at most once per second. When the client LRU is about to cancel an extent lock that it does not have to cancel, osc_cached_read_time() returns that time. If it is newer than l_last_used and still within lru_max_age, set l_last_used to it and move the lock to the tail of the normal LRU. Do not raise the LFRU score: a privileged lock does not age. The lock is kept again only after a newer cached read, so it ages out when the reads stop. Because the LRU is then no longer strictly ordered by l_last_used, this can take up to twice lru_max_age.
+Record the time of the last fast read on the top cl_object_header, at most once per second.  When the client LRU is about to cancel an extent lock, osc_cached_read_time() returns that time.  If it is newer than l_last_used and still within lru_max_age, set l_last_used to it and move the lock to the tail of the normal LRU.  Do not raise the LFRU score.  The lock is kept again only after a newer cached read, so it ages out when the reads stop.  Because the LRU is then no longer strictly ordered by l_last_used, this can take up to twice lru_max_age.
 
-The timestamp is kept for the file, so a cached read of one stripe also keeps the extent locks of the other stripes. Locks that must be cancelled to shrink the LRU are still cancelled as before.
+A large scan can push the lock through the whole LRU again before the file is read again.  Also protect locks of files read from cache in the last 30 seconds, and keep them without a newer read during that window.  At most 30% of the unused locks are protected, and one LRU scan keeps such locks at most 256 times, so the LRU can still shrink to lru_size.  Clearing the LRU still cancels every unused lock.
+
+The timestamp is kept for the file, so a cached read of one stripe also keeps the extent locks of the other stripes.
+
+LFRU counts lock uses.  This suits MDC locks, but not OSC extent locks, because cached reads do not use them.  Use LFRU by default only for namespaces of type MDC, and LRU for the others.  lock_cache_policy can still be set for each namespace.
 
 Not covered: page faults served from cache, and DoM locks on the MDC.
 
-LFRU also raised the score of an OSC extent lock on every read() that used it, so a single sequential read of a large file could make that lock privileged. Add lfru_idle_interval, the idle time in milliseconds before the next use of a lock raises its LFRU score. The default is 1000 for OSC namespaces and 0 (count every use) for all others, so MDC locks are unchanged.
+--- Comment (gerrit, Wed, 30 Dec 2026 03:34:13 +0000) ---
+"Keguang Xu " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73664
+
+Subject: LU-19307 ldlm: keep extent locks of files read from cache
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: cfc4fe255edd0436f57ec11d6e3de4389259d790
 
 --- Comment (JIRAUSER24100, Tue, 13 Oct 2026 20:22:34 +0000) ---
 Removing the 2.18 fix version as part of 2.18 release preparation: no activity here.  Fix version can be set when this is picked up.

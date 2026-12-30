@@ -1,0 +1,51 @@
+Key:        LU-21791
+Summary:    ptlrpc: ptlrpcd_rcv starves request expiration under steady recovery traffic
+Link:       https://jira.whamcloud.com/browse/LU-21791
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Christopher Davis
+Created:    Wed, 30 Dec 2026 07:09:50 +0000
+Updated:    Wed, 30 Dec 2026 07:18:47 +0000
+
+--- Description ---
+Problem
+
+During rolling server restarts or transient network partitions, client imports can remain stuck in CONNECTING for 10-17+ minutes (causing long I/O stalls and client evictions) even after the server is reachable again. Once unrelated recovery RPC traffic stops, the stuck CONNECT requests expire and recover within ~1 second.
+
+Root Cause
+
+In lustre/ptlrpc/ptlrpcd.c:ptlrpcd(), ptlrpc_expired_set(set) is only invoked when wait_event_idle_timeout() returns 0 (timeout).
+
+All recovery RPCs (rq_send_state != LUSTRE_IMP_FULL, including CONNECT) are handled by the single ptlrpcd_rcv thread. When other imports generate recovery RPCs or replies faster than the ~1s wait timeout, ptlrpcd_check() keeps returning non-zero, wait_event_idle_timeout() never times out, and overdue requests in set are never expired until the recovery stream goes idle.
+
+Relation to LU-15073
+
+This is the same underlying ptlrpcd expiry-starvation mechanism noted in LU-15073 (open as Minor since 2021 with unmerged change https://review.whamcloud.com/45152). Filing a new ticket to reflect the production severity of multi-minute reconnect stalls and evictions during rolling upgrades.
+
+Note that 45152 calls ptlrpc_expired_set() before ptlrpcd_check(), which risks falsely expiring overdue requests whose replies have already arrived and are ready to be drained.
+
+Proposed Fix
+
+Track last_expire_check in ptlrpcd() and call ptlrpc_expired_set(set) at most once per second after ptlrpcd_check() drains ready replies whenever set->set_remaining is non-zero and the wait loop did not already expire the set.
+
+Testing
+
+	Reproduced deterministically in a new sanity subtest (test_224f) that silently drops OSC_REPLY_PORTAL while driving periodic MDC reconnects to keep ptlrpcd_rcv busy: unpatched clients stall in CONNECTING until the MDC load stops; patched clients recover cleanly while under load.
+
+	Verified on a live rolling-upgrade test: client recovery improved from 17m 48.4s with 5 evictions (unpatched) to 28.2s with 0 evictions (patched).
+
+--- Comment (gerrit, Wed, 30 Dec 2026 07:18:47 +0000) ---
+"Chris Davis " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73692
+
+Subject: LU-21791 ptlrpc: expire requests while ptlrpcd is busy
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: b3f3df1a6f12bb223bb8515f0350319b116b590b
