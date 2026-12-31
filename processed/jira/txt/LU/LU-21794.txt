@@ -1,0 +1,62 @@
+Key:        LU-21794
+Summary:    lod: NULL pointer dereference reading qos_ost_weights of a pool with a removed OST
+Link:       https://jira.whamcloud.com/browse/LU-21794
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Jian Yu
+Reporter:   Jian Yu
+Created:    Wed, 30 Dec 2026 20:22:35 +0000
+Updated:    Wed, 30 Dec 2026 22:50:44 +0000
+
+--- Description ---
+lod_tgt_weights_seq_show() and lod_tgt_weights_seq_write() implement the debugfs files qos_ost_weights and qos_mdt_weights, for the whole LOD and for each pool. They have two problems.
+
+1. NULL pointer dereference
+
+They use OST_TGT() or MDT_TGT() for each index in the pool without checking for NULL, and without holding a reference on the target table (lod_getref()).
+
+When an OST is removed from the LOD, lod_putref() removes its index only from ltd_tgt_pool. Named pools keep it. Reading lod.*.pool..qos_ost_weights then crashes the MDS:
+
+Unable to handle kernel NULL pointer dereference at virtual address 0000000000000078
+pc : lod_tgt_weights_seq_show.part.0+0xfc/0x138 [lod]
+ lod_tgt_weights_seq_show+0x28/0x40 [lod]
+ lod_ost_pool_weights_seq_show+0x44/0x90 [lod]
+ seq_read_iter+0x1cc/0x4e0
+ seq_read+0x120/0x198
+ full_proxy_read+0x74/0xd8
+ vfs_read+0xc8/0x358
+
+This is hard to hit. It was reproduced on master (2.17.90-85-gf317f67) only with a debug hook that removes OST0000 from the LOD. The code that removes an OST from a running MDT is lod_del_device(), called for LCFG_LOV_DEL_OBD, and no command was found that sends it. That path also does not stop the OSP threads: when the hook did not stop them first, the MDS hit ASSERTION( imp ) in osp_statfs_update() about one second after the removal (LU-21314 reports the same assertion from "lctl cleanup failover"). So this is mainly a robustness fix.
+
+2. Writing qos_mdt_weights updates the wrong table
+
+lod_tgt_weights_seq_write() always locks lod_ost_descs.ltd_qos.lq_rw_sem and sets LQ_DIRTY in lod_ost_descs, also when it resets the MDT weights. So the MDT weights are changed without their lock, and the OST table is marked dirty instead of the MDT table. No special setup is needed for this one. It was found by reading the code.
+
+Both come from a44956f0d57d ("LU-16501 lod: add qos_ost_weights to debugfs").
+
+--- Comment (yujian, Wed, 30 Dec 2026 22:50:44 +0000) ---
+Creating a file in such a pool crashes too. lod_should_avoid_ost() reads the target before it checks lod_ost_bitmap, and lod_ost_alloc_qos() calls it for each OST in the pool:
+
+Unable to handle kernel NULL pointer dereference at virtual address 0000000000000078
+pc : lod_should_avoid_ost.isra.0+0x60/0x210 [lod]
+ lod_ost_alloc_qos+0x510/0x1500 [lod]
+ lod_comp_prep_create+0xd1c/0x1338 [lod]
+ lod_prepare_create+0x24c/0x378 [lod]
+ lod_declare_striped_create+0xbc/0x4c8 [lod]
+
+This was reproduced on master with the same debug hook, and qos_threshold_rr=0 so that the QOS allocator is used. It comes from fabf3fe7ac06 ("LU-9007 lod: improve obj alloc for FLR file"). The patch for this ticket fixes both crashes.
+
+--- Comment (gerrit, Wed, 30 Dec 2026 22:44:23 +0000) ---
+"Jian Yu " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73750
+
+Subject: LU-21794 lod: check for removed OSTs in pools
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: fca4cb50bceec48f4e54884990b00d7bc44dc2a3
