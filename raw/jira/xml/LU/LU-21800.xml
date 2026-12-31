@@ -1,0 +1,144 @@
+<rss version="0.92"><channel><item>
+            <title>[LU-21800] ZFS 2.4.4 can suspend an OST pool when small files are truncated and rewritten, update to 2.4.5</title>
+                <link>https://jira.whamcloud.com/browse/LU-21800</link>
+                <project id="10000" key="LU">Lustre</project>
+                    <description>&lt;p&gt;Master (2.18.0-RC1) builds against ZFS 2.4.4, which has a regression that can suspend a pool: &lt;a href="https://github.com/openzfs/zfs/issues/19185" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://github.com/openzfs/zfs/issues/19185&lt;/a&gt;. ZFS 2.4.5 fixes it. I can trigger it through Lustre with a widened race window, so I propose to update before 2.18.0 is released.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Thebug"&gt;&lt;/a&gt;The bug&lt;/h3&gt;
+
+&lt;p&gt;ZFS 2.4.4 (commit a6f557c2c, "Fix reads for blocks freed after being cloned") dropped a &lt;tt&gt;BP_IS_HOLE()&lt;/tt&gt; check in &lt;tt&gt;dbuf_read_hole()&lt;/tt&gt;. If a block of a small file (no indirect blocks) is read just while &lt;tt&gt;dnode_sync()&lt;/tt&gt; frees it, ZFS passes a hole to &lt;tt&gt;arc_read()&lt;/tt&gt;, which fails with EINVAL. Depending on the caller, the read returns the error or the pool is suspended. 2.4.5 restores the check (commit 4ce40a6df).&lt;/p&gt;
+
+&lt;p&gt;The ZFS issue has several reports of pools suspended this way in production, on 2.3.9 and 2.4.4.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="EffectonLustre"&gt;&lt;/a&gt;Effect on Lustre&lt;/h3&gt;
+
+&lt;p&gt;Tested with 2.18.0-RC1 on ZFS 2.4.4, all targets on ZFS, client on the same node, 16 processes with O_DIRECT on small files. The third column is the same build with only the check of 2.4.5 added:&lt;/p&gt;
+
+&lt;div class='table-wrap'&gt;
+&lt;table class='confluenceTable'&gt;&lt;tbody&gt;
+&lt;tr&gt;
+&lt;th class='confluenceTh'&gt;Workload&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;2.4.4&lt;/th&gt;
+&lt;th class='confluenceTh'&gt;2.4.4 with the check&lt;/th&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;punch, then read&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;84 of 19200 reads fail with EINVAL&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;no errors, race hit 90 times&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;truncate to 0, then write part of the block&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;2 of 6400 writes fail with EINVAL&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;no errors, race hit 5 times&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td class='confluenceTd'&gt;truncate to 0, then write twice the old size&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;OST pool suspended the first time the race was hit&lt;/td&gt;
+&lt;td class='confluenceTd'&gt;no errors, race hit 2 times&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;/div&gt;
+
+
+&lt;p&gt;The window is very short, so these runs had a test-only delay of 5 ms in &lt;tt&gt;dbuf_read_hole()&lt;/tt&gt;, before &lt;tt&gt;dnode_block_freed()&lt;/tt&gt; and only for objects with a pending free. Without the delay I did not hit the race in short runs (28800 reads, 12800 writes). So this shows that Lustre can hit it, not how often.&lt;/p&gt;
+
+&lt;p&gt;In the third case &lt;tt&gt;osd_grow_blocksize()&lt;/tt&gt; makes ZFS read the old block with &lt;tt&gt;DB_RF_MUST_SUCCEED&lt;/tt&gt;:&lt;/p&gt;
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;dbuf_read_hole+0x3a2/0x3b0 \[zfs]
+dbuf_read_impl.constprop.0+0x53/0x3b0 \[zfs]
+dbuf_read+0x4fa/0x610 \[zfs]
+dmu_buf_will_dirty_flags+0x1bd/0x240 \[zfs]
+dbuf_new_size+0x5f/0x200 \[zfs]
+dnode_set_blksz+0x306/0x310 \[zfs]
+dmu_object_set_blocksize+0x51/0x90 \[zfs]
+osd_grow_blocksize.isra.0+0x2b6/0x3e0 \[osd_zfs]
+osd_write_commit+0xd2/0x9a0 \[osd_zfs]
+ofd_commitrw_write+0x41c/0x1490 \[ofd]
+
+WARNING: Pool 'ost0' has encountered an uncorrectable I/O failure and has been suspended.
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;After that, OST threads and the clients writing to the OST hang. &lt;tt&gt;zpool clear&lt;/tt&gt; hangs as well, and the same error suspends the pool again. The ereport is the one from the ZFS issue: &lt;tt&gt;zio_err = 0x16&lt;/tt&gt;, &lt;tt&gt;zio_flags = 0x1000000 [RAW_COMPRESS]&lt;/tt&gt;, level 0, blkid 0.&lt;/p&gt;
+
+&lt;h3&gt;&lt;a name="Fix"&gt;&lt;/a&gt;Fix&lt;/h3&gt;
+
+&lt;p&gt;Update ZFS to 2.4.5. It has other fixes too, such as a double free of cloned blocks and a use-after-free in the L2ARC read retry: &lt;a href="https://github.com/openzfs/zfs/releases/tag/zfs-2.4.5" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://github.com/openzfs/zfs/releases/tag/zfs-2.4.5&lt;/a&gt;&lt;/p&gt;
+
+&lt;p&gt;&lt;tt&gt;lbuild&lt;/tt&gt; needs a small change for it. The generic &lt;tt&gt;zfs-kmod.spec&lt;/tt&gt; of 2.4.5 builds &lt;tt&gt;kmod-zfs-devel&lt;/tt&gt; only with &lt;tt&gt;--with devel&lt;/tt&gt; (&lt;a href="https://github.com/openzfs/zfs/pull/19099" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://github.com/openzfs/zfs/pull/19099&lt;/a&gt;). &lt;tt&gt;lbuild&lt;/tt&gt; uses that spec on RHEL 8 and openEuler, so with only the version changed, the RHEL 8.10 server build fails:&lt;/p&gt;
+&lt;div class="preformatted panel" style="border-width: 1px;"&gt;&lt;div class="preformattedContent panelContent"&gt;
+&lt;pre&gt;Required zfs osd cannot be built due to missing zfs development headers.
+&lt;/pre&gt;
+&lt;/div&gt;&lt;/div&gt;
+
+&lt;p&gt;With &lt;tt&gt;--with devel&lt;/tt&gt; passed to rpmbuild, the ZFS step of &lt;tt&gt;lbuild&lt;/tt&gt; and osd-zfs build on AlmaLinux 8.10, 9.8, 9.9 and 10.3. openEuler is not tested. I have a patch for both changes.&lt;/p&gt;</description>
+                <environment />
+        <key id="101820">LU-21800</key>
+            <summary>ZFS 2.4.4 can suspend an OST pool when small files are truncated and rewritten, update to 2.4.5</summary>
+                <type id="1" iconUrl="https://jira.whamcloud.com/secure/viewavatar?size=xsmall&amp;avatarId=11303&amp;avatarType=issuetype">Bug</type>
+                                            <priority id="10104" iconUrl="https://jira.whamcloud.com/images/icons/priorities/medium.svg">Medium</priority>
+                        <status id="1" iconUrl="https://jira.whamcloud.com/images/icons/statuses/open.png" description="The issue is open and ready for the assignee to start work on it.">Open</status>
+                    <statusCategory id="2" key="new" colorName="default" />
+                                    <resolution id="-1">Unresolved</resolution>
+                                        <assignee username="markus.hilger">Markus Hilger</assignee>
+                                    <reporter username="markus.hilger">Markus Hilger</reporter>
+                        <labels>
+                            <label>zfs</label>
+                    </labels>
+                <created>Thu, 31 Dec 2026 15:37:50 +0000</created>
+                <updated>Thu, 31 Dec 2026 15:39:59 +0000</updated>
+                                            <version>Lustre 2.18.0</version>
+                                                        <due />
+                            <votes>0</votes>
+                                    <watches>2</watches>
+                                                                            <comments>
+                            <comment id="510626" author="gerrit" created="Thu, 31 Dec 2026 15:39:59 +0000">&lt;p&gt;"Markus Hilger &amp;lt;markus.hilger@megware.com&amp;gt;" uploaded a new patch: &lt;a href="https://review.whamcloud.com/c/fs/lustre-release/+/73806" class="external-link" target="_blank" rel="nofollow noopener"&gt;https://review.whamcloud.com/c/fs/lustre-release/+/73806&lt;/a&gt;&lt;br/&gt;
+Subject: &lt;a href="https://jira.whamcloud.com/browse/LU-21800" title="ZFS 2.4.4 can suspend an OST pool when small files are truncated and rewritten, update to 2.4.5" class="issue-link" data-issue-key="LU-21800"&gt;LU-21800&lt;/a&gt; build: update ZFS to 2.4.5&lt;br/&gt;
+Project: fs/lustre-release&lt;br/&gt;
+Branch: master&lt;br/&gt;
+Current Patch Set: 1&lt;br/&gt;
+Commit: ead623b713fc8bbfa8cc11f51eb977c0b75a9e6e&lt;/p&gt;</comment>
+                    </comments>
+                <issuelinks>
+                            <issuelinktype id="10011">
+                    <name>Related</name>
+                                            <outwardlinks description="is related to ">
+                                        <issuelink>
+            <issuekey id="97586">LU-20276</issuekey>
+        </issuelink>
+                            </outwardlinks>
+                                                        </issuelinktype>
+                    </issuelinks>
+                <attachments>
+                    </attachments>
+                <subtasks>
+                    </subtasks>
+                <customfields>
+                                                                                                                                                                                            <customfield id="customfield_10890" key="com.atlassian.jira.plugins.jira-development-integration-plugin:devsummary">
+                        <customfieldname>Development</customfieldname>
+                        <customfieldvalues>
+                            
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        <customfield id="customfield_10390" key="com.pyxis.greenhopper.jira:gh-lexo-rank">
+                        <customfieldname>Rank</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>1|i0774v:</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                <customfield id="customfield_10090" key="com.pyxis.greenhopper.jira:gh-global-rank">
+                        <customfieldname>Rank (Obsolete)</customfieldname>
+                        <customfieldvalues>
+                            <customfieldvalue>9223372036854775807</customfieldvalue>
+                        </customfieldvalues>
+                    </customfield>
+                                                                                            <customfield id="customfield_10060" key="com.atlassian.jira.plugin.system.customfieldtypes:select">
+                        <customfieldname>Severity</customfieldname>
+                        <customfieldvalues>
+                                <customfieldvalue key="10022">3</customfieldvalue>
+
+                        </customfieldvalues>
+                    </customfield>
+                                                                                                                                                                                                                                                                                                                                                        </customfields>
+    </item></channel></rss>

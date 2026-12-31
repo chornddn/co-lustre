@@ -1,0 +1,84 @@
+Key:        LU-21800
+Summary:    ZFS 2.4.4 can suspend an OST pool when small files are truncated and rewritten, update to 2.4.5
+Link:       https://jira.whamcloud.com/browse/LU-21800
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   Markus Hilger
+Reporter:   Markus Hilger
+Created:    Thu, 31 Dec 2026 15:37:50 +0000
+Updated:    Thu, 31 Dec 2026 15:39:59 +0000
+Labels:     zfs
+Links:      Related: is related to  LU-20276
+
+--- Description ---
+Master (2.18.0-RC1) builds against ZFS 2.4.4, which has a regression that can suspend a pool: https://github.com/openzfs/zfs/issues/19185. ZFS 2.4.5 fixes it. I can trigger it through Lustre with a widened race window, so I propose to update before 2.18.0 is released.
+
+The bug
+
+ZFS 2.4.4 (commit a6f557c2c, "Fix reads for blocks freed after being cloned") dropped a BP_IS_HOLE() check in dbuf_read_hole(). If a block of a small file (no indirect blocks) is read just while dnode_sync() frees it, ZFS passes a hole to arc_read(), which fails with EINVAL. Depending on the caller, the read returns the error or the pool is suspended. 2.4.5 restores the check (commit 4ce40a6df).
+
+The ZFS issue has several reports of pools suspended this way in production, on 2.3.9 and 2.4.4.
+
+Effect on Lustre
+
+Tested with 2.18.0-RC1 on ZFS 2.4.4, all targets on ZFS, client on the same node, 16 processes with O_DIRECT on small files. The third column is the same build with only the check of 2.4.5 added:
+
+Workload
+2.4.4
+2.4.4 with the check
+
+punch, then read
+84 of 19200 reads fail with EINVAL
+no errors, race hit 90 times
+
+truncate to 0, then write part of the block
+2 of 6400 writes fail with EINVAL
+no errors, race hit 5 times
+
+truncate to 0, then write twice the old size
+OST pool suspended the first time the race was hit
+no errors, race hit 2 times
+
+The window is very short, so these runs had a test-only delay of 5 ms in dbuf_read_hole(), before dnode_block_freed() and only for objects with a pending free. Without the delay I did not hit the race in short runs (28800 reads, 12800 writes). So this shows that Lustre can hit it, not how often.
+
+In the third case osd_grow_blocksize() makes ZFS read the old block with DB_RF_MUST_SUCCEED:
+
+dbuf_read_hole+0x3a2/0x3b0 \[zfs]
+dbuf_read_impl.constprop.0+0x53/0x3b0 \[zfs]
+dbuf_read+0x4fa/0x610 \[zfs]
+dmu_buf_will_dirty_flags+0x1bd/0x240 \[zfs]
+dbuf_new_size+0x5f/0x200 \[zfs]
+dnode_set_blksz+0x306/0x310 \[zfs]
+dmu_object_set_blocksize+0x51/0x90 \[zfs]
+osd_grow_blocksize.isra.0+0x2b6/0x3e0 \[osd_zfs]
+osd_write_commit+0xd2/0x9a0 \[osd_zfs]
+ofd_commitrw_write+0x41c/0x1490 \[ofd]
+
+WARNING: Pool 'ost0' has encountered an uncorrectable I/O failure and has been suspended.
+
+After that, OST threads and the clients writing to the OST hang. zpool clear hangs as well, and the same error suspends the pool again. The ereport is the one from the ZFS issue: zio_err = 0x16, zio_flags = 0x1000000 [RAW_COMPRESS], level 0, blkid 0.
+
+Fix
+
+Update ZFS to 2.4.5. It has other fixes too, such as a double free of cloned blocks and a use-after-free in the L2ARC read retry: https://github.com/openzfs/zfs/releases/tag/zfs-2.4.5
+
+lbuild needs a small change for it. The generic zfs-kmod.spec of 2.4.5 builds kmod-zfs-devel only with --with devel (https://github.com/openzfs/zfs/pull/19099). lbuild uses that spec on RHEL 8 and openEuler, so with only the version changed, the RHEL 8.10 server build fails:
+
+Required zfs osd cannot be built due to missing zfs development headers.
+
+With --with devel passed to rpmbuild, the ZFS step of lbuild and osd-zfs build on AlmaLinux 8.10, 9.8, 9.9 and 10.3. openEuler is not tested. I have a patch for both changes.
+
+--- Comment (gerrit, Thu, 31 Dec 2026 15:39:59 +0000) ---
+"Markus Hilger " uploaded a new patch: https://review.whamcloud.com/c/fs/lustre-release/+/73806
+
+Subject: LU-21800 build: update ZFS to 2.4.5
+
+Project: fs/lustre-release
+
+Branch: master
+
+Current Patch Set: 1
+
+Commit: ead623b713fc8bbfa8cc11f51eb977c0b75a9e6e
