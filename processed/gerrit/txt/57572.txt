@@ -7,15 +7,16 @@ Branch:     master
 Status:     NEW
 Owner:      Zhenyu Xu
 Created:    2024-12-23 08:59:24.000000000
-Updated:    2026-08-19 02:40:44.000000000
-Patch Set:  12
-Insertions: +80
-Deletions:  -31
-Comments:   26 (9 unresolved)
+Updated:    2026-12-31 11:38:38.000000000
+Patch Set:  13
+Insertions: +157
+Deletions:  -36
+Comments:   36 (14 unresolved)
 
 --- Labels ---
-  Code-Review: wc-checkpatch: -1
-  Verified: jenkins: +1; Maloo: +1
+  Code-Review: (no votes)
+  Patch-Lock: (no votes)
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Lustre RISC-V Builder
@@ -24,16 +25,33 @@ Comments:   26 (9 unresolved)
 --- Commit Message ---
 LU-18592 lod: protect lod in-memory layout's change
 
-The lod::ldo_flr_state is only meaningful for composite layout, while
-a plain file could get into lod_declare_update_plain()->
-lod_declare_update_extents() and bump into this assertion.
+lod_declare_update_extents() reads and modifies the in-memory layout
+without ldo_layout_mutex, so a concurrent layout reload or free can
+leave ldo_mirrors or ldo_comp_cnt inconsistent and hit:
 
-lod_declare_update_extents() ) ASSERTION(start_index == 0 &&
-	max_comp == lo->ldo_comp_cnt)
+lod_declare_update_extents() ASSERTION(start_index == 0 &&
+        max_comp == lo->ldo_comp_cnt)
 
-And lod_declare_update_extents() would modify lod's layout, it needs
-lod_layout_mutex's protection for consistence.
+Take ldo_layout_mutex around the layout updates in
+lod_declare_update_plain(), lod_declare_update_rdonly(),
+lod_declare_update_write_pending() and
+lod_declare_update_sync_pending(), and around the OST allocation in
+lod_prepare_create(). lod_comp_prep_create() and its allocators now
+expect the caller to hold the mutex, so lod_obj_for_each_stripe() does
+not take it again. The sync pending to write pending transition is
+made under the same lock that write_pending needs.
 
+The FLR state is not meaningful for a plain layout. Reset
+ldo_flr_state to LCM_FL_NONE when the in-core layout is freed, so a
+composite to plain transition cannot leave a stale state behind. Make
+the assertion cover plain layouts regardless of ldo_flr_state with
+(!lo->ldo_is_composite || lo->ldo_flr_state == LCM_FL_NONE): a non-FLR
+layout must always cover all components.
+
+Add sanity-flr test 214 racing layout swaps, SEL writes and mirror
+resync.
+
+Fixes: ff5eb304fa37 ("LU-10070 lod: SEL: Implement basic spillover space")
 Signed-off-by: Bobi Jam <bobijam@whamcloud.com>
 Change-Id: I2b3d32b32efb88317c124a7975dfd9889333bc8a
 
@@ -367,3 +385,39 @@ Patch Set 12: Code-Review-1
 
 This change cannot be cherry-picked to master.
 Please rebase the change locally and upload the rebased commit for review.
+
+--- Message (Zhenyu Xu, 2026-12-31 10:59:05.000000000) ---
+Uploaded patch set 13.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-31 11:02:48.000000000) ---
+Patch Set 13:
+
+Code-wise looks good to me.
+
+--- Message (wc-checkpatch, 2026-12-31 11:05:39.000000000) ---
+Patch Set 13:
+
+(5 comments)
+
+5 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (jenkins, 2026-12-31 11:26:18.000000000) ---
+Patch Set 13: Verified+1
+
+Build Successful 
+
+https://build.whamcloud.com/job/lustre-reviews/141129/ : SUCCESS
+
+--- Message (Gerrit AI review for Lustre, 2026-12-31 11:38:38.000000000) ---
+Patch Set 13:
+
+(5 comments)
+
+AI code review results below, please doublecheck
+
+Some concerns, see inline comments. The new locking looks consistent: every lod_comp_prep_create() caller now holds ldo_layout_mutex, lod_obj_for_each_stripe() is never re-entered with it unlocked, and the error paths unlock before lod_striping_free(). The open question is whether a state check that runs before the lock is taken can still trip the assertions.
