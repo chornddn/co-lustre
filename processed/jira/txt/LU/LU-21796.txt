@@ -1,0 +1,46 @@
+Key:        LU-21796
+Summary:    lfs mkdir -i loops in client reconnects if an MDT is deactivated on the MDS
+Link:       https://jira.whamcloud.com/browse/LU-21796
+Type:       Bug
+Priority:   Medium
+Status:     Open
+Resolution: Unresolved
+Assignee:   WC Triage
+Reporter:   Jian Yu
+Created:    Thu, 31 Dec 2026 06:36:49 +0000
+Updated:    Thu, 31 Dec 2026 06:36:49 +0000
+
+--- Description ---
+If the OSP for one MDT is deactivated on another MDT, creating a striped directory with a given start MDT makes the client reconnect and resend in a tight loop.  The mkdir does not return.
+
+Reproducer (4 MDTs on one node, master at f317f670a0c1):
+
+# on the node of MDT0001
+lctl set_param osp.lustre-MDT0003-osp-MDT0001.active=0
+# on the client
+lfs mkdir -i 1 -c 4 /mnt/lustre/dir
+
+The mkdir was still running when the test was stopped after more than 8 minutes.  The console repeats these messages:
+
+Lustre: lustre-MDT0001-mdc-xxx: Connection to lustre-MDT0001 (at 0@lo) was lost; in progress operations using this service will wait for recovery to complete
+Lustre: Skipped 46355 previous similar messages
+Lustre: lustre-MDT0001: Client xxx (at 0@lo) reconnecting
+Lustre: Skipped 46355 previous similar messages
+
+Cause
+
+	lod_mdt_alloc_specific() skips an MDT if ltd_active is not set.  That flag is only updated by statfs.  lod_prep_md_striped_create() calls lod_qos_statfs_update() only if the MDS chooses the MDTs (LMV_OFFSET_DEFAULT), not if the start MDT or a list of MDTs is given.  So the flag can stay stale.
+
+	dt_fid_alloc() does not notice it either.  osp_fid_alloc() takes FIDs from the sequence it already has, without an RPC.
+
+	The create then fails because the OSP is inactive.  osp_trans_trigger() returns -ENOTCONN in this case.  It looks like this error gets into the mkdir reply, and the client takes it as a lost connection to MDT0001, so it reconnects and resends.  This last step is from reading the code and the console messages, it was not traced.
+
+Each try uses up new FIDs.  With "lfs mkdir -i 1 -C 10" and a patched build for LU-21061, the loop ended after about 30 seconds and 27000 reconnects, when the sequence was used up and the allocator went on to the next MDT:
+
+LustreError: seq_client_alloc_seq()) cli-cli-lustre-MDT0003-osp-MDT0001: Cannot allocate new meta-sequence: rc = -108
+
+Possible fixes
+
+	Call lod_qos_statfs_update() also when the MDTs are given, or check the state of the OSP in the allocator.
+
+	Do not return -ENOTCONN from another MDT to the client.  lod_statfs_and_check() already changes it to -EREMOTEIO for this reason.

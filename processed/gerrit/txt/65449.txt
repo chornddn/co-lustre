@@ -1,5 +1,5 @@
 Change:     65449
-Subject:    LU-20176 osd-ldiskfs: remove priority and partial OI scrub
+Subject:    LU-20176 osd-ldiskfs: remove priority OI scrub
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/65449
 Change-Id:  I981b39e2f87b520e90418cd8d2df03b47a1edced
 Project:    fs/lustre-release
@@ -7,108 +7,61 @@ Branch:     master
 Status:     NEW
 Owner:      Lai Siyao
 Created:    2026-04-21 14:56:05.000000000
-Updated:    2026-12-29 23:53:35.000000000
-Patch Set:  15
-Insertions: +509
-Deletions:  -810
-Comments:   86 (7 unresolved)
+Updated:    2026-12-31 07:17:04.000000000
+Patch Set:  17
+Insertions: +378
+Deletions:  -168
+Comments:   96 (0 unresolved)
 Hashtags:   pw_shepherd
 
 --- Labels ---
   Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: Maloo: -1; jenkins: +1
+  Verified: (no votes)
 
 --- Reviewers ---
   CC: Nikitas Angelinas, Janitor Bot, Lustre RISC-V Builder, Gerrit AI review for Lustre
   REVIEWER: Andreas Dilger, Hongchao Zhang, Qian Yingjin, Hiroshi Nishida, patrick bot
 
 --- Commit Message ---
-LU-20176 osd-ldiskfs: remove priority and partial OI scrub
+LU-20176 osd-ldiskfs: remove priority OI scrub
 
-Remove the priority OI scrub path and simplify the scrub bookkeeping:
+Priority repairs could not find the right inode from a bad mapping,
+so requests repeatedly started OI scrub without resolving it.
+Track the FID until the whole-device scan repairs its mapping.
+Queue it under the scrub write lock and recheck the original OI
+mapping with OI_CHECK_FLD, not the inode found via REMOTE_PARENT_DIR.
+Queueing a FID also sets full speed and wakes the running scan, so a
+throttled scan does not stall its repair.
 
-1. Do not scrub inconsistent mappings in priority.  A FID queued for
-   priority scrub often could not be repaired, because there was no
-   clue in the OI mapping to what it should point at, so the mapping
-   stayed inconsistent and triggered repeated partial OI scrubs.  The
-   full_scrub_ratio and full_scrub_threshold_rate tunables which
-   controlled that partial scan are removed as well, and
-   Documentation/lfsck.txt is updated to document when OI scrub is
-   started automatically.
+A failed repair puts the FID on the stale list, so it does not start
+OI scrub again, and the lookup returns -ESTALE until a later scan
+fixes the mapping.  The object is reported as missing, so that LFSCK
+can repair a dangling name entry, only when an error-free scan of the
+whole device found no inode for it, including for OST objects.  A FID
+queued during a scan is left for the next one, as the scan may have
+passed its inode already.
 
-2. Drop osd_ldiskfs_consistency_check() from osd_ea_lookup_rec() and
-   the OI check in do_osd_stripe_dir_filldir().  They duplicate the
-   check in osd_fid_lookup() with subtly different semantics, which
-   is racy and confusing; doing the check in osd_fid_lookup() alone
-   is enough.  That check now queues any FID whose OI mapping cannot
-   be used for OI scrub, starts the scrub with SS_RESET, and only
-   looks up the remote parent for MD operative FIDs.  SS_RESET is
-   needed because a one-pass scan resumed from its checkpoint would
-   never reach a queued FID whose inode lies below it; the cost is
-   that the progress of a stopped or failed scrub is discarded.
+Drop the inode when a stale FID still maps to another object.
+Otherwise the lookup succeeded and reads returned the data of that
+object.
 
-   osd_ea_lookup_rec() now loads the inode from the name entry into
-   the per-thread OI cache for every FID, not only for local files,
-   so that osd_fid_lookup() can still find an object by name, after
-   checking its LMA, while its OI mapping is not rebuilt yet.  As
-   osd_fid_lookup() then does not see the bad OI mapping, the name
-   lookup starts OI scrub itself if the mapping is lost or points to
-   another inode, without queueing the FID.  The stale OI entry
-   found after an LMA mismatch is still deleted before OI scrub is
-   triggered, as the scan never visits it.
+Delete a wrong mapping only when the FID is queued below, otherwise
+the next lookup reports the object as missing.  An object found via
+REMOTE_PARENT_DIR starts OI scrub only while the auto trigger is due,
+like a name lookup.  Restart RPC-triggered scans from the beginning,
+at the cost of a stopped scan's progress.  Do not queue lookups while
+auto_scrub is disabled; a running manual scrub still returns
+-EINPROGRESS.  Remove the priority-list wakeup from the scrub delay
+fault.
 
-3. Move a FID that could not be fixed into the stale list in
-   osd_scrub_check_update(), which is also where the
-   OBD_FAIL_OSD_SCRUB_STALE fault injection point is checked now,
-   in addition to the iget-failure check in osd_fid_lookup().
+Add sanity-scrub test_24 for a failed repair, and test_25 for a stale
+FID that maps to the inode of another object.
 
-4. Queue the FID and hold the scrub write lock across the OI mapping
-   re-check in osd_scrub_oi_insert(), so the running scrub cannot
-   drain it in between.  Re-check the mapping with the same
-   OI_CHECK_FLD flags the caller used and compare it against the OI
-   value the caller looked up, not against @id, which the
-   remote-parent lookup may have overwritten with the agent inode.
-   Skip the re-check for an object found via REMOTE_PARENT_DIR, whose
-   inode never matches the OI mapping.
-
-   When auto_scrub is disabled, do not queue the FID at all: it
-   must not be recorded as stale, otherwise re-enabling auto_scrub,
-   or a manual lfsck_start, could no longer repair the mapping.
-   While a scrub started by hand is running, return -EINPROGRESS so
-   the client resends until the scan repairs the mapping, as before;
-   otherwise return -EREMCHG.
-
-5. Small fixes found while running the tests: reset the
-   prior_updated counter unconditionally and move leftover
-   inconsistent items to the stale list when the scrub completes.
-   Only the items that were queued before a scan of the whole
-   device started are moved: an item queued while the scan ran may
-   be behind it, so it is left for the scrub its next lookup
-   starts.  A stale FID is reported to the callers as a missing
-   object, not -ESTALE: the scan proved that no inode carries it,
-   so the namespace LFSCK can repair the dangling name entry that
-   referenced it, while the FID stays in the stale list and does
-   not trigger OI scrub again.  Skip the stale marking for an item
-   whose FID was not fetched (val < 0), the OI cache then still
-   holds the previous inode's FID.
-
-6. Fix the OBD_FAIL_OSD_SCRUB_DELAY fault injection: the wait woke
-   up at once on the non-empty inconsistent list, which an
-   RPC-triggered scrub always has, so the fault no longer slowed the
-   scan down.  Wait only for the scrub thread to be stopped.
-
-7. Update sanity-scrub.sh for the one-pass OI scrub, which may now
-   finish before a test polls its status: add scrub_start_running()
-   to start the scrub where a test needs it running, set
-   OBD_FAIL_OSD_SCRUB_DELAY only after the reads that need the scrub
-   to complete (before them on ZFS, whose scrub still repairs looked
-   up FIDs in priority), and relax the status, flag and checkpoint
-   checks that a completed scrub can no longer satisfy.  Remove the
-   full_scrub_ratio and prior_updated checks of the priority scrub.
-   In test_20 look the object up by FID, as a lookup by name now
-   finds it through the name entry.
-
+Test-Parameters: trivial
+Test-Parameters: testlist=sanity-scrub mdtcount=4 fstype=ldiskfs
+Test-Parameters: testlist=sanity-lfsck mdtcount=2 fstype=ldiskfs
+Fixes: 788d39358e2f ("LU-957 scrub: OI scrub against ldiskfs")
 Signed-off-by: Lai Siyao <lai.siyao@whamcloud.com>
 Change-Id: I981b39e2f87b520e90418cd8d2df03b47a1edced
 
@@ -737,3 +690,52 @@ Patch Set 15:
 
 Trevis Autotest is abandoning the following sessions because: Andreas Dilger abandoned with reason: Not Needed
 - Enforced review-dne-zfs-part-6 on el10.2-x86_64/zfs servers and clients
+
+--- Message (Lai Siyao, 2026-12-31 06:31:07.000000000) ---
+Uploaded patch set 16.
+
+Outdated Votes:
+* Verified+1, Verified-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-31 06:36:53.000000000) ---
+Patch Set 16:
+
+(1 comment)
+
+1 code warning(s).
+If you believe the warnings are incorrect, please leave a comment with your explanations as a reply to the warning.
+
+--- Message (wc-checkpatch, 2026-12-31 06:42:47.000000000) ---
+Patch Set 16:
+
+Looks good to me.
+
+--- Message (Lai Siyao, 2026-12-31 07:04:47.000000000) ---
+Patch Set 16:
+
+(8 comments)
+
+--- Message (Lai Siyao, 2026-12-31 07:12:36.000000000) ---
+Uploaded patch set 17.
+
+--- Message (jenkins, 2026-12-31 07:12:38.000000000) ---
+Patch Set 16: Verified-1
+
+Build Failed 
+
+https://build.whamcloud.com/job/lustre-reviews/141121/ : ABORTED
+
+--- Message (wc-checkpatch, 2026-12-31 07:13:41.000000000) ---
+Patch Set 17:
+
+Looks good to me.
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-31 07:16:19.000000000) ---
+Patch Set 17:
+
+Code-wise looks good to me.
+
+--- Message (Lai Siyao, 2026-12-31 07:17:04.000000000) ---
+Patch Set 16:
+
+(1 comment)
