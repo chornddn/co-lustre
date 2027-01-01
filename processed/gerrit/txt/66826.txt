@@ -1,5 +1,5 @@
 Change:     66826
-Subject:    LU-15864 ofd: recreate lost objects for all requests
+Subject:    LU-15864 ofd: recreate lost objects outside write replay
 Link:       https://review.whamcloud.com/c/fs/lustre-release/+/66826
 Change-Id:  I065028c2c39a3a724ff7af152e6bd5db66ccfe04
 Project:    fs/lustre-release
@@ -7,24 +7,24 @@ Branch:     master
 Status:     NEW
 Owner:      Sonia Sharma
 Created:    2026-06-23 21:25:46.000000000
-Updated:    2026-12-31 17:38:37.000000000
-Patch Set:  20
-Insertions: +731
-Deletions:  -123
-Comments:   167 (8 unresolved)
+Updated:    2026-12-31 22:31:17.000000000
+Patch Set:  22
+Insertions: +1104
+Deletions:  -124
+Comments:   179 (5 unresolved)
 Hashtags:   pw_bigfix
 
 --- Labels ---
-  Code-Review: Andreas Dilger: -1
+  Code-Review: (no votes)
   Patch-Lock: (no votes)
-  Verified: Maloo: +1; jenkins: +1
+  Verified: jenkins: +1
 
 --- Reviewers ---
   CC: Lustre RISC-V Builder, Gerrit AI review for Lustre, patrick bot
   REVIEWER: Andreas Dilger, Mikhail Pershin, Alex Zhuravlev, Patrick Farrell, Timothy Day, Praveen, Venkata Ravi Theja Reddy Venuthurla
 
 --- Commit Message ---
-LU-15864 ofd: recreate lost objects for all requests
+LU-15864 ofd: recreate lost objects outside write replay
 
 An OST restart loses the objects it had precreated but not
 committed. Precreate and write replay recreate them during OST
@@ -49,8 +49,14 @@ Do this for read, write, getattr, setattr, punch, fallocate,
 sync and fiemap, using a local transaction so that a request is
 not given a transno for it. Do not recreate while
 LFSCK rebuilds LAST_ID, nor more than OST_MAX_PRECREATE objects,
-the most that orphan cleanup destroys if the MDT never used them:
-write replay used to recreate any gap. Outside recovery, give up
+the most that orphan cleanup destroys if the MDT never used them.
+These requests and lock enqueue get -EINPROGRESS until orphan
+cleanup for an object further above LAST_ID, up to
+5 * OST_MAX_PRECREATE.
+During OST recovery, recreate up to 5 * OST_MAX_PRECREATE, the
+most that can be uncommitted, even after a create from the MDT,
+which may disconnect before it replays the rest: write replay
+used to recreate any gap. Outside recovery, give up
 with -EINPROGRESS after DISK_TIMEOUT, or at once if the
 sequence's create lock is busy, so that the client resends and
 the next attempt continues from the new LAST_ID. Orphan cleanup
@@ -61,19 +67,32 @@ this.
 Lock enqueue cannot create the object, as orphan cleanup inits
 LVBs while holding the sequence's create lock. Its -EINPROGRESS
 kept stat and chown of a lost object waiting for orphan cleanup,
-however long the MDT took to recover. Give a lost object the
-empty LVB of the object it will be recreated as instead, using
-ofd_object_lost(). Seek and ladvise answer for a lost object as
-for that empty object too, rather than recreate it. A missing
-object at or below LAST_ID was destroyed, and still gets
--ENOENT. A destroy of a lost object still makes clients discard
-their cached data, which a later write would otherwise recreate
-the object with.
+however long the MDT took to recover. Give a lost object the empty
+LVB of the object it will be recreated as instead, using
+ofd_object_lost(). Once it has created the objects the MDT used,
+orphan cleanup moves LAST_ID past the highest lost object given a
+lock, as the MDT may not know of it if it evicted the client.
+Otherwise the MDT can precreate that ID again for a new file, and
+the client write its cached data there. Seek and ladvise answer
+for a lost object as for that empty object too, rather than
+recreate it. A missing object at or below LAST_ID was destroyed,
+and still gets -ENOENT. A destroy of a lost object still makes
+clients discard their cached data, which a later write would
+otherwise recreate the object with.
 
-Add replay-ost-single tests 12c to 12m, which fail over the
-MDT and the OST together with orphan cleanup delayed and check
-that each kind of request succeeds, and that an unlink discards
-cached data. Pin their directory to MDT0000
+Check again for a stale orphan cleanup request once the create
+lock is taken. One that waited there while the MDT restarted
+passed the check of its own export, and destroyed the objects
+allocated since.
+
+Add replay-ost-single tests 12c to 12o in their own test file.
+They fail over the MDT and the OST together with orphan cleanup
+delayed and check that each kind of request succeeds, that an
+unlink discards cached data, and that orphan cleanup skips a
+locked lost object. 12n fails over the OST alone, with the
+OST_CREATE_REPLAY_SKIP fail_loc to have it ignore the MDT's
+replayed creates, and checks that replayed writes keep their data.
+Pin their directory to MDT0000
 and require OST0000 so that allocation cannot use other targets.
 Keep statfs behind the replay barrier from reporting read-only
 space, which otherwise redirects ZFS allocations to another OST.
@@ -1045,3 +1064,40 @@ Patch Set 20: Code-Review-1
 (5 comments)
 
 Separate MDS, OSS and client nodes, ldiskfs: an ordinary CREATE that arrives late did not remove or truncate objects that clients had written. But three recovery cases do worse than without the patch; details inline. Two lose write replays that the old ofd_preprw_write() code handled, and one lets a client's cached data be written into another file's object.
+
+--- Message (patrick bot, 2026-12-31 21:36:19.000000000) ---
+Uploaded patch set 21.
+
+Outdated Votes:
+* Code-Review-1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE OR changekind:TRIVIAL_REBASE OR changekind:TRIVIAL_REBASE_WITH_MESSAGE_UPDATE OR is:MIN")
+* Verified+1 (copy condition: "changekind:NO_CHANGE OR changekind:NO_CODE_CHANGE")
+
+--- Message (patrick bot, 2026-12-31 21:36:20.000000000) ---
+Patch Set 22: Commit message was updated.
+
+--- Message (patrick bot, 2026-12-31 21:36:43.000000000) ---
+Patch Set 22:
+
+(6 comments)
+
+--- Message (wc-checkpatch, 2026-12-31 21:36:48.000000000) ---
+Patch Set 22:
+
+(3 comments)
+
+3 style warning(s).
+For more details please see https://wiki.lustre.org/Lustre_Coding_Style_Guidelines
+
+--- Message (Misc Code Checks Robot (Gatekeeper helper), 2026-12-31 21:43:41.000000000) ---
+Patch Set 22:
+
+Code-wise looks good to me.
+
+--- Message (Gerrit AI review for Lustre, 2026-12-31 22:31:17.000000000) ---
+Patch Set 22:
+
+(3 comments)
+
+AI code review results below, please doublecheck
+
+Some concerns, see inline comments. The partial orphan-cleanup path still lets a locked lost object ID be reused; the other two items are minor.
